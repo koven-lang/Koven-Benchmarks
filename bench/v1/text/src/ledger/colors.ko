@@ -1,0 +1,201 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Keep named colors as strings until a report actually requests an escape.
+fun standardColor(name: String): String {
+    if (name == "black") return "30"
+    if (name == "red") return "31"
+    if (name == "green") return "32"
+    if (name == "yellow") return "33"
+    if (name == "blue") return "34"
+    if (name == "magenta") return "35"
+    if (name == "cyan") return "36"
+    if (name == "white") return "37"
+    if (name == "bold") return "1"
+    if (name == "underline") return "4"
+    if (name == "blink") return "5"
+    return ""
+}
+
+fun colorDigit(c: Char): Int {
+    if (digit(c)) return c.code-48
+    if (c >= 'a' && c <= 'f') return c.code-87
+    if (c >= 'A' && c <= 'F') return c.code-55
+    return -1
+}
+
+fun colorWord(word: String, option: String, env: MutableMap<String,Value>): String {
+    val named = standardColor(word)
+    if (named != "") return named
+    val chars = word.toCharArray()
+    if (chars.size <= 3) {
+        var numeric = true
+        for (c in chars) { if (!digit(c)) numeric = false }
+        if (numeric && integer(word) <= 255) return "38;5;${integer(word)}"
+    }
+    if (chars.size == 7 && chars[0] == '#') {
+        var i = 1
+        var rgb = "38;2"
+        while (i < 7) {
+            val hi = colorDigit(chars[i])
+            val lo = colorDigit(chars[i+1])
+            if (hi < 0 || lo < 0) break
+            rgb = rgb+";${hi*16+lo}"
+            i = i+2
+        }
+        if (i == 7) return rgb
+    }
+    if (env.contains("\0eval")) {
+        evalProblem(env)
+        evalFrames(env)
+    }
+    optionError(option,"Invalid color '"+word+"'; expected a color name, a number from 0 to 255, or #RRGGBB")
+}
+
+fun colorCodes(value: String, option: String, env: MutableMap<String,Value>): String {
+    var codes = ""
+    for (word in split(replaceText(value,"\t"," ")," ")) {
+        if (word == "") continue
+        val key = "\0color:"+word
+        val code = if (env.contains(key)) stringOf(resolve(env,key)) else colorWord(word,option,env)
+        if (code == "") continue
+        if (codes != "") codes = codes+";"
+        codes = codes+code
+    }
+    return codes
+}
+
+// The right-hand sides always refer to standard colors, even for a swap.
+fun assignColors(option: String, raw: String, inout flags: MutableMap<String,String>): Unit {
+    val defaults: MutableMap<String,Value> = mutableMapOf()
+    for (entry in split(raw,",")) {
+        val assignment = entry.trim()
+        if (assignment == "") continue
+        if (!assignment.contains("=")) optionError(option,"Invalid color assignment '"+assignment+"'; expected NAME=COLOR")
+        val name = before(assignment,"=").trim()
+        if (standardColor(name) == "") optionError(option,"Invalid color name '"+name+"'; expected black, red, green, yellow, blue, magenta, cyan, white, bold, underline or blink")
+        flags["\0color:"+name] = colorCodes(after(assignment,"="),option,defaults)
+    }
+    flags["--colors"] = "true"
+}
+
+fun ansi(s: String, codes: String): String {
+    if (codes == "") return s.clone()
+    val esc = Char(27).toString()+"["
+    return esc+codes+"m"+s+esc+"0m"
+}
+
+// Resolve only the selected style. A false condition with no alternative
+// returns null, preserving the value and type of the first argument.
+fun colorArgument(arg: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    val a = arg.toCharArray()
+    val test = locate(a," if ").at
+    if (test < 0) return evalExpression(arg,&env,depth)
+    val tail = segment(a,test+4,a.size).toCharArray()
+    val alt = locate(tail," else ").at
+    val condition = segment(tail,0,if (alt < 0) tail.size else alt)
+    if (truth(evalExpression(condition,&env,depth))) return evalExpression(segment(a,0,test),&env,depth)
+    if (alt < 0) return nothing()
+    return evalExpression(segment(tail,alt+6,tail.size),&env,depth)
+}
+
+// In eval the color is forced first. An invalid style leaves the displayed
+// expression unevaluated, even if that expression would itself fail.
+fun evalAnsify(raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    var args = pendingArgs(raw)
+    if (args.size == 0) unsupported("missing display value")
+    if (args.size == 1) return evalActual("ansify_if",0,args,&env,depth)
+    val style = evalActual("ansify_if",1,args,&env,depth)
+    args[1] = dup(style)
+    val old = pushEvalCall("ansify_if",args,&env)
+    val codes = if (style.kind == 0 || style.kind == 4) "" else colorCodes(stringOf(style),"",env)
+    env["\0frames"] = old
+    val value = evalActual("ansify_if",0,args,&env,depth)
+    return styledValue(value,codes)
+}
+
+fun ansify(x: Value, y: Value, env: MutableMap<String,Value>): Value {
+    if (y.kind == 0 || y.kind == 4) return dup(x)
+    return styledValue(x,colorCodes(stringOf(y),"",env))
+}
+
+fun styledValue(x: Value, codes: String): Value {
+    if (codes == "") return dup(x)
+    val value = if (x.kind == 4) "${x.n}" else stringOf(x)
+    return text(ansi(value,codes))
+}
+
+// ANSI parameters consume no display columns. Ignore only complete SGRs.
+fun visibleWidth(s: String): Int {
+    val chars = s.toCharArray()
+    var size = 0
+    var i = 0
+    while (i < chars.size) {
+        if (chars[i].code == 27 && i+1 < chars.size && chars[i+1] == '[') {
+            var end = i+2
+            while (end < chars.size && (digit(chars[end]) || chars[end] == ';')) { end = end+1 }
+            if (end < chars.size && chars[end] == 'm') {
+                i = end+1
+                continue
+            }
+        }
+        size = size+1
+        i = i+1
+    }
+    return size
+}
+
+// The stream width pads the opening delimiter, then each component is
+// printed with the same flags. Keep separators and padding outside SGRs.
+fun justifyElement(x: Value, width: Int, align: Boolean, red: String, env: MutableMap<String,Value>, depth: Int): String {
+    if (depth > 80) unsupported("sequence depth")
+    if (x.kind == 11) {
+        var result = alignStyled("(",width,!align)
+        var i = 0
+        while (env.contains(sequenceKey(x.n,i))) {
+            val part = resolve(env,sequenceKey(x.n,i))
+            val shown = justifyElement(part,width,align,red,env,depth+1)
+            if (result.byteLength()+shown.byteLength() > 67108864) unsupported("field length")
+            if (i > 0) result = result+", "
+            result = result+shown
+            i = i+1
+        }
+        return result+")"
+    }
+    val s = evalDisplay(x,env)
+    val negative = (x.kind == 1 || scalar(x)) && x.n < 0L && s != "0"
+    return alignStyled(if (negative) ansi(s,red) else s.clone(),width,!align)
+}
+
+fun justifyValue(x: Value, y: Value, align: Boolean, color: Boolean, env: MutableMap<String,Value>): Value {
+    if (y.kind != 1 || abs(y.n) > 10000000000000L) unsupported("field width")
+    if (x.kind == 11 && env.contains("\0eval")) {
+        val red = if (color) colorCodes("red","",env) else ""
+        return text(justifyElement(x,(y.n/1000000000L).toInt(),align,red,env,0))
+    }
+    val s = stringOf(x)
+    val padding = spaces((y.n/1000000000L).toInt()-visibleWidth(s))
+    val shown = if (color && x.kind == 1 && x.n < 0L) ansi(s,colorCodes("red","",env)) else s.clone()
+    return text(if (align) padding+shown else shown+padding)
+}
+
+fun bindPalette(flags: MutableMap<String,String>, inout env: MutableMap<String,Value>): Unit {
+    for ((key,value) in flags) {
+        if (key.startsWith("\0color:")) env[key.clone()] = text(value)
+    }
+}
+
+fun namedStyle(value: String, name: String, o: Options): String {
+    val key = "\0color:"+name
+    val codes = if (o.flags.contains(key)) o.opt(key) else standardColor(name)
+    return ansi(value,codes)
+}
+
+fun boldField(value: String, bold: Boolean, o: Options): String =
+    if (bold) namedStyle(value,"bold",o) else value.clone()
+
+fun alignStyled(value: String, width: Int, alignLeft: Boolean): String {
+    val padding = spaces(width-visibleWidth(value))
+    return if (alignLeft) value+padding else padding+value
+}

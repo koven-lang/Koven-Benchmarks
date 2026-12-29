@@ -1,0 +1,123 @@
+package ledger
+import koven.text.*
+import koven.io.*
+import koven.system.exitProcess
+
+// Valueless :tags: do not supply an amount. A second colon marks a
+// typed expression; keep the original value's case and commodity spelling.
+fun injectionValue(note: String, tag: String): String {
+    val key = lower(tag)+":"
+    var found = ""
+    // Later values replace earlier ones at the same level.
+    for (row in note.lines()) {
+        val line = row.trim()
+        if (!lower(line).startsWith(key)) continue
+        val raw = rest(line,key.byteLength())
+        if (raw.startsWith(" ") || raw.startsWith("\t") ||
+            raw.startsWith(": ") || raw.startsWith(":\t")) found = raw.trim()
+    }
+    return found
+}
+
+// The tag supplies the entire new amount, including any lot of its own.
+// Never copy the source posting's annotations or settlement cost.
+fun injectedPosting(t: Transaction, p: Posting, local: Boolean, tag: String, raw: String, names: MutableMap<String,String>,
+                    o: Options, inout styles: MutableMap<String,Style>): Posting {
+    // Balances book the injected value on the original account, but
+    // register and listing commands expose the generated account.
+    val account = if (o.command == "bal") p.account.clone() else tag.clone()
+    if (raw.startsWith(":")) {
+        var env = if (local) bindings(t,p,o) else initial(o)
+        val expr = rest(raw,1)
+        val v = if (expr.contains("/") || expr.contains("$-")) {
+            valOf(amountExpression(expr,"",o.has("--decimal-comma"),env))
+        } else evalExpression(expr,&env,0)
+        if (v.kind != 1) unsupported("non-numeric injection")
+        // Use the operand style, never the precision of a computed quotient.
+        val symbol = before(v.text,"\0")
+        remember(&styles,symbol,v.style)
+        val units = Amount(symbol,v.n,v.style)
+        return Posting(account,copyAmount(units),units,p.note.clone(),stringOf(v),
+            p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote)
+    }
+    val a = posting(tag,tag,p.line,raw,p.marker,p.note,p.separateNote,"",o.has("--decimal-comma"),names,&styles,o)
+    return Posting(account,copyAmount(a.units),copyAmount(a.weight),p.note.clone(),raw.clone(),
+        p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote)
+}
+
+fun injectionHeader(t: Transaction, p: Posting, id: Int, o: Options): Transaction {
+    val payee = if (o.command == "reg") postPayee(t,p,o) else t.payee.clone()
+    val day = if (id < 0) postDate(t,p,o) else t.date.clone()
+    val effective = if (id < 0) day.clone() else t.effective.clone()
+    return Transaction(id,day,effective,t.marker.clone(),t.code.clone(),payee,t.note.clone(),"projected")
+}
+
+fun originalRows(t: Transaction, posts: MutableList<Posting>, o: Options,
+                 inout rows: MutableList<ReportPost>): Unit {
+    for (source in posts) {
+        val header = injectionHeader(t,source,t.id,o)
+        rows.add(ReportPost("",true,header,copyPost(source)))
+    }
+}
+
+fun missingInjectionAmount(o: Options, line: Int, lines: Array<String>): Nothing {
+    var context = "While handling posting from streamed input:\n"
+    if (o.path != "/dev/stdin" && line > 0 && line <= lines.size) {
+        var last = line
+        while (last < lines.size && lines[last].trim().startsWith(";")) { last = last+1 }
+        val span = Location(line,last)
+        context = if (line != last) located("handling posting",o,lines,span)
+            else "While handling posting from \""+o.path+"\", line "+line.toString()+":\n"+excerpt(lines,span)
+    }
+    val result = stderr.write(context)
+    if (result is Err) exitProcess(2)
+    die("No quantity specified for amount")
+}
+
+fun injectTransaction(t: Transaction, posts: MutableList<Posting>, tags: MutableList<String>, lines: Array<String>,
+                      names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>,
+                      inout rows: MutableList<ReportPost>): Unit {
+    val whole = o.command == "print"
+    if (whole && !printSelection(t,posts,o,o.filters)) return
+    var printed = false
+    // Duplicate names in the argument are independent requests.
+    var used: MutableMap<Int,Boolean> = mutableMapOf()
+    for (p in posts) {
+        if (!whole && !selected(t,p,o)) continue
+        var index = 0
+        for (tag in tags) {
+            index = index+1
+            if (tag == "") continue
+            var value = injectionValue(p.note,tag)
+            val local = value != ""
+            if (value == "" && !used.contains(index)) {
+                value = injectionValue(t.note,tag)
+                if (value != "") used[index] = true
+            }
+            if (value == "") continue
+            if (!amountToken(value) && !value.contains(":")) missingInjectionAmount(o,p.line,lines)
+            val item = injectedPosting(t,p,local,tag,value,names,o,&styles)
+            val header = injectionHeader(t,p,-1-rows.size,o)
+            rows.add(ReportPost("",true,header,item))
+        }
+        if (whole) {
+            // Print emits the entire source transaction at its first
+            // posting. A later injection still follows that transaction.
+            if (!printed) {
+                originalRows(t,posts,o,&rows)
+                printed = true
+            }
+        } else {
+            val header = injectionHeader(t,p,t.id,o)
+            rows.add(ReportPost("",true,header,copyPost(p)))
+        }
+    }
+}
+
+fun injected(entries: MutableList<Entry>, lines: Array<String>, names: MutableMap<String,String>, o: Options,
+             inout styles: MutableMap<String,Style>): MutableList<Entry> {
+    val tags = split(o.opt("--inject"),",")
+    var rows: MutableList<ReportPost> = mutableListOf()
+    for (e in entries) { injectTransaction(e.transaction,e.posts,tags,lines,names,o,&styles,&rows) }
+    return groupRows(rows,"",o)
+}

@@ -1,0 +1,38 @@
+package jq
+import koven.text.*
+import wire.isByte
+import koven.io.*
+
+fun optionError(message: String): Nothing {
+    die(2,message+"\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq")
+}
+
+// Count input bytes after the optional BOM. Invalid bytes are represented
+// by marked scalars until a complete JSON string can be unescaped.
+fun fileLocation(a: Array<Char>, end: Int): String {
+    var col = 0
+    var i = if (a.size > 0 && a[0].code == 65279) 1 else 0
+    while (i < end && i < a.size) {
+        val c = a[i]
+        if (c == '\n') col = 0
+        else if (c.code < 128 || isByte(c)) col = col+1
+        else col = col+c.toString().byteLength()
+        i = i+1
+    }
+    return " at line "+lineAt(a,end).toString()+", column "+col.toString()
+}
+
+fun fileProblem(a: Array<Char>, pos: Int, reason: String): String {
+    if (reason != "") return reason+fileLocation(a,pos)
+    if (pos >= a.size) return "Unfinished JSON term at EOF"+fileLocation(a,a.size)
+    return "Invalid JSON"+fileLocation(a,pos+1)
+}
+
+// File.readBytes reports a directory as Other. A zero-entry listing
+// distinguishes an empty directory and stops at the first actual entry.
+fun fileFailure(path: String, fallback: String): String {
+    val entries = Directory.list(path,0)
+    if (entries is Ok) return "It's a directory"
+    if (entries.error.kind == IoErrorKind.LimitExceeded) return "It's a directory"
+    return fallback.clone()
+}

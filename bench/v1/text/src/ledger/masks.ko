@@ -1,0 +1,48 @@
+package ledger
+import pattern.*
+import koven.text.*
+
+// Ledger folds each Latin-1 or Extended-A scalar to one letter. Preserve
+// non-letter symbols, IJ, long s, combining marks and other scripts.
+fun foldMask(value: String): String {
+    val letters = ("AAAAAAACEEEEIIIIDNOOOOO×OUUUUYTsaaaaaaaceeeeiiiidnooooo÷ouuuuyty"+
+        "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiĲĳJjKkkLlLlLlL"+
+        "lLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzſ").toCharArray()
+    var chars = value.toCharArray()
+    var i = 0
+    while (i < chars.size) {
+        val pos = chars[i].code-192
+        if (pos >= 0 && pos < letters.size) chars[i] = letters[pos]
+        i = i+1
+    }
+    return segment(chars,0,chars.size)
+}
+
+class ReportMask(val pattern: Regex, val fold: Boolean)
+
+fun reportMask(raw: String, literal: Boolean, fold: Boolean): ReportMask =
+    ReportMask(compile(if (fold) foldMask(raw) else raw.clone(),literal,true),fold)
+
+fun accepts(mask: ReportMask, value: String): Boolean {
+    if (mask.fold) return matches(mask.pattern,foldMask(value))
+    return matches(mask.pattern,value)
+}
+
+// ==~ returns the first match and any groups. Folding preserves scalar
+// positions, so the returned text retains its original spelling.
+fun extractMask(raw: String, value: String, inout env: MutableMap<String,Value>): Value {
+    val mask = reportMask(raw,false,env.contains("\0fold"))
+    val source = value.toCharArray()
+    val hit = if (mask.fold) captures(mask.pattern,foldMask(value).toCharArray(),0,false,false,false,false)
+        else captures(mask.pattern,source,0,false,false,false,false)
+    if (hit.start < 0) return flagValue(false)
+    var parts = mutableListOf(text(segment(source,hit.start,hit.end)))
+    var i = 0
+    while (i < hit.marks.size) {
+        val start = hit.marks[i]
+        parts.add(text(if (start < 0) "" else segment(source,start,hit.marks[i+1])))
+        i = i+2
+    }
+    if (parts.size == 1) return dup(parts[0])
+    return sequenceValue(parts,&env)
+}

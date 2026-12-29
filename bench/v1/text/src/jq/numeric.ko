@@ -1,0 +1,217 @@
+package jq
+import koven.math.*
+import koven.text.*
+import pattern.segment
+import numbers.*
+
+fun isNan(p: Pool, x: Int): Boolean = p.kind(x) == 3 && p.text(x) == "null"
+fun finite(n: Double): Boolean = n == n && (n == 0.0 || n+n != n)
+fun notNumber(inout p: Pool): Int = p.save(primitive(3,"null",0.0))
+
+fun floatText(n: Double): String {
+    if (n != n) return "null"
+    if (!finite(n)) return if (n > 0.0) "1.7976931348623157e+308" else "-1.7976931348623157e+308"
+    if (n == floor(n) && abs(n) < 100000000000000000.0 && n != 0.0) return n.toLong().toString()
+    val s = decimal(n)
+    if (!s.contains("E")) return s.clone()
+    val a = s.toCharArray()
+    var i = 0
+    while (i < a.size && a[i] != 'E') { i = i+1 }
+    val digits = if (i > 2 && a[i-1] == '0' && a[i-2] == '.') i-2 else i
+    val sign = if (a[i+1] == '-' || a[i+1] == '+') "" else "+"
+    return segment(a,0,digits)+"e"+sign+segment(a,i+1,a.size)
+}
+
+// jq 1.7.1 uses decNumber's base context with 147483648 digits.
+// At Etiny = Emin - precision + 1, round discarded digits half up.
+fun roundTiny(inout digits: MutableList<Char>, drop: Long): Unit {
+    if (drop > digits.size.toLong()) {
+        digits = mutableListOf('0')
+        return
+    }
+    val keep = digits.size-drop.toInt()
+    val up = digits[keep] >= '5'
+    while (digits.size > keep) {
+        val removed = digits.removeLast()
+    }
+    if (up) {
+        var i = keep-1
+        while (i >= 0 && digits[i] == '9') {
+            digits[i] = '0'
+            i = i-1
+        }
+        if (i >= 0) digits[i] = Char(digits[i].code+1)
+        else {
+            digits.add('0')
+            digits[0] = '1'
+        }
+    } else if (keep == 0) digits.add('0')
+}
+
+// number() has checked the syntax. Preserve the decimal coefficient and
+// its trailing zeroes independently of the binary64 arithmetic value.
+fun expanded(s: String, value: Double): String {
+    val a = s.toCharArray()
+    val sign = if (a[0] == '-') "-" else ""
+    var i = if (a[0] == '+' || a[0] == '-') 1 else 0
+    var digits: MutableList<Char> = mutableListOf()
+    var fraction = false
+    var scale = 0L
+    while (i < a.size && a[i] != 'e' && a[i] != 'E') {
+        if (a[i] == '.') fraction = true
+        else {
+            if (fraction) scale = scale-1L
+            if (digits.size > 0 || a[i] != '0') digits.add(a[i])
+        }
+        i = i+1
+    }
+    if (digits.size == 0) digits.add('0')
+    if (i < a.size) {
+        val power = parseInt(segment(a,i+1,a.size))
+        when (power) {
+            is Ok -> scale = scale+power.success.toLong()
+            // Even accounting for the coefficient, this is beyond the
+            // decimal range. Never pass a non-JSON spelling through.
+            is Err -> scale = if (a[i+1] == '-') -4000000000L else 4000000000L
+        }
+    }
+    val tiny = -1147483646L
+    if (scale < tiny) {
+        roundTiny(&digits,tiny-scale)
+        scale = tiny
+    }
+    if (digits[0] == '0' && scale > 999999999L) scale = 999999999L
+    val adjusted = scale+digits.size.toLong()-1L
+    if (adjusted > 999999999L) return floatText(value)
+    val scientific = scale > 0L || adjusted < -6L
+    val point = if (scientific) 1 else adjusted.toInt()+1
+    return buildString { b ->
+        b.append(sign)
+        if (point <= 0) {
+            b.append("0.")
+            var pad = point
+            while (pad < 0) {
+                b.append('0')
+                pad = pad+1
+            }
+        }
+        var j = 0
+        while (j < digits.size) {
+            if (j == point && point > 0) b.append('.')
+            b.append(digits[j])
+            j = j+1
+        }
+        if (scientific) {
+            b.append(if (adjusted > 0L) "E+" else "E")
+            b.append(adjusted.toString())
+        } else b.append("")
+    }
+}
+
+// expanded() has already rounded at the decimal context's lower bound.
+// Keep the exponent separate: padding to it could require a billion zeroes.
+class DecimalKey(val sign: Int, val order: Long, val digits: String)
+
+fun literalKey(text: String): DecimalKey {
+    val a = text.toCharArray()
+    val sign = if (a[0] == '-') -1 else 1
+    var i = if (a[0] == '-') 1 else 0
+    var point = false
+    var order = 0L
+    var digits: MutableList<Char> = mutableListOf()
+    while (i < a.size && a[i] != 'E' && a[i] != 'e') {
+        if (a[i] == '.') point = true
+        else {
+            if (!point) order = order+1L
+            if (a[i] == '0' && digits.size == 0) order = order-1L
+            else digits.add(a[i])
+        }
+        i = i+1
+    }
+    if (digits.size == 0) return DecimalKey(0,0L,"")
+    if (i < a.size) {
+        // Lowercase e is floatText's display fallback for decimal overflow.
+        if (a[i] == 'e') return DecimalKey(sign,1000000001L,"")
+        val power = parseInt(segment(a,i+1,a.size))
+        when (power) {
+            is Ok -> order = order+power.success.toLong()
+            is Err -> unsupported("decimal exponent")
+        }
+    }
+    var end = digits.size
+    while (digits[end-1] == '0') { end = end-1 }
+    val coefficient = buildString { b ->
+        var j = 0
+        while (j < end) {
+            b.append(digits[j])
+            j = j+1
+        }
+    }
+    return DecimalKey(sign,order,coefficient)
+}
+
+fun literalOrder(a: DecimalKey, b: DecimalKey): Int {
+    if (a.sign != b.sign) return if (a.sign < b.sign) -1 else 1
+    if (a.order != b.order) return if (a.order < b.order) -a.sign else a.sign
+    if (a.digits == b.digits) return 0
+    return if (a.digits < b.digits) -a.sign else a.sign
+}
+
+fun compareNumbers(p: Pool, x: Int, y: Int): Int {
+    if (isNan(p,x) || isNan(p,y)) return if (isNan(p,x)) -1 else 1
+    if (p.precise(x) && p.precise(y)) {
+        val a = p.text(x)
+        val b = p.text(y)
+        if (a == b) return 0
+        return literalOrder(literalKey(a),literalKey(b))
+    }
+    if (p.n(x) < p.n(y)) return -1
+    if (p.n(x) > p.n(y)) return 1
+    return 0
+}
+
+fun mathOp(inout p: Pool, name: String, x: Int): Int {
+    val n = p.n(x)
+    if (name == "nan") return notNumber(&p)
+    if (name == "infinite") return p.num(number("1e309").value)
+    if (name == "isnan") return boolean(isNan(p,x))
+    if (name == "isinfinite") return boolean(p.kind(x) == 3 && !finite(n))
+    if (name == "isfinite" || name == "isnormal") {
+        return boolean(p.kind(x) == 3 && finite(n) && !isNan(p,x) && (name == "isfinite" || n != 0.0))
+    }
+    if (name != "abs" && name != "fabs" && name != "sin" && name != "cos" && name != "atan" &&
+        name != "exp" && name != "log" && name != "log2" && name != "log10" && name != "sqrt" &&
+        name != "floor" && name != "ceil" && name != "round") return moreMath(&p,name,x)
+    if (name == "abs" && (p.kind(x) != 3 || n >= 0.0)) return x
+    if (p.kind(x) != 3) return p.fail(describe(p,x)+" number required")
+    if (isNan(p,x)) return x
+    if (name == "sqrt") return if (n < 0.0) notNumber(&p) else p.num(sqrt(n))
+    if (name == "floor") return p.num(floor(n))
+    if (name == "ceil") return p.num(ceil(n))
+    if (name == "round") {
+        val whole = integerPart(n)
+        val part = n-whole
+        if (abs(part) < 0.5 || !finite(n)) return p.num(whole)
+        return p.num(if (part < 0.0) whole-1.0 else whole+1.0)
+    }
+    if (name == "fabs" || name == "abs") return p.num(abs(n))
+    if (name == "sin") return numberResult(&p,sine(n))
+    if (name == "cos") return numberResult(&p,cosine(n))
+    if (name == "atan") return p.num(arctangent(n))
+    if (name == "exp") return p.num(exponential(n))
+    if (name == "log" || name == "log2" || name == "log10") {
+        if (n < 0.0) return notNumber(&p)
+        if (n == 0.0) return p.num(-number("1e309").value)
+        val base = if (name == "log") 1.0 else if (name == "log2") 0.6931471805599453 else 2.302585092994046
+        return p.num(naturalLog(n)/base)
+    }
+    return -1
+}
+
+fun remainder(inout p: Pool, a: Double, b: Double): Int {
+    val cap = 9223372036854775807L
+    val left = if (a >= cap.toDouble()) cap else if (a <= -cap.toDouble()) -cap-1L else a.toLong()
+    val right = if (b >= cap.toDouble()) cap else if (b <= -cap.toDouble()) -cap-1L else b.toLong()
+    if (right == 1L || right == -1L) return p.int(0)
+    return p.num((left%right).toDouble())
+}

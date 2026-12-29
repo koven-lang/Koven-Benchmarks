@@ -1,0 +1,244 @@
+package csvtool
+import koven.io.*
+import koven.text.*
+import runes.width
+import wire.markedText
+import wire.isByte
+
+// Row boundaries are exclusive offsets into the flat field list. Keep input
+// byte offsets separately for the csv-index big-endian seek table.
+value class RowStart(val offset: Int, val line: Int, val start: Int, val end: Int, val reset: Boolean, val delim: Char)
+class Table(val data: MutableList<String>, val ends: MutableList<Int>, val offsets: MutableList<RowStart>, var source: Array<Char>) {
+    borrow fun rows(): Int = this.ends.size
+    borrow fun start(i: Int): Int = if (i == 0) 0 else this.ends[i-1]
+    borrow fun cols(i: Int): Int = if (i >= this.ends.size) 0 else this.ends[i] - this.start(i)
+    borrow fun get(i: Int, j: Int): String {
+        if (i < 0 || j < 0 || j >= this.cols(i)) return ""
+        return item(this.data, this.start(i) + j)
+    }
+    borrow fun field(j: Int, first: Int): String = if (first == 0) "${j}" else this.get(0,j)
+}
+
+fun separator(s: String): Char {
+    if (s == "\\t") return '\t'
+    if (s.byteLength() != 1) die("Delimiter must be one byte")
+    return s.toCharArray()[0]
+}
+
+fun parse(text: String, delim: Char, flexible: Boolean): Table =
+    readRows(text,delim,flexible,'"',-1,false)
+
+fun fieldText(field: MutableList<Char>): String = buildString { b ->
+    for (ch in field) { b.append(ch) }
+}
+
+fun readRows(text: String, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean): Table {
+    val a = text.toCharArray()
+    var t = scanRows(a,delim,flexible,quote,escape,deferLength,0)
+    if (deferLength && text.contains(Char(65279).toString())) t.source = a
+    return t
+}
+
+// A nonzero start seeks to a single indexed record. A BOM may reveal
+// a quoted field spanning multiple physical lines, so scan the actual source.
+fun scanRows(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean, from: Int): Table {
+    return scanFrom(a,delim,flexible,quote,escape,deferLength,from,from > 0)
+}
+
+// Join seeks to one record. An indexed slice keeps reading from the seek
+// point, which may reveal a BOM and a previously unrecognized quoted field.
+fun scanFrom(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean, from: Int, firstOnly: Boolean): Table {
+    var data: MutableList<String> = mutableListOf()
+    var ends: MutableList<Int> = mutableListOf()
+    var starts: MutableList<RowStart> = mutableListOf()
+    var i = from
+    var byte = 0
+    var field: MutableList<Char> = mutableListOf()
+    var quoted = false
+    var fresh = true
+    var row = false
+    var last = 0
+    var offset = 0
+    var line = 1
+    var startLine = 1
+    var start = from
+    if (from < a.size && a[from].code == 65279) {
+        i = i+1
+        byte = 3
+    }
+    while (i <= a.size) {
+        val eof = i == a.size
+        val c = if (eof) '\n' else a[i]
+        i = i + 1
+        byte = byte + (if (deferLength && isByte(c)) 1 else width(c.code))
+        if (deferLength && c == '\n') line = line+1
+        if (!eof && quoted) {
+            if (c.code == escape && i < a.size) {
+                field.add(a[i])
+                byte = byte+width(a[i].code)
+                i = i+1
+            } else if (c == quote) {
+                if (escape == -1 && i < a.size && a[i] == quote) {
+                    field.add(quote)
+                    i = i+1
+                    byte = byte+1
+                } else quoted = false
+            } else field.add(c)
+        } else if (!row && (c == '\r' || c == '\n')) {
+            // csv-core skips terminators only at the start of a record.
+            continue
+        } else if (!eof && fresh && escape != -2 && c == quote) {
+            // StartField checks the quote first, even when it is the delimiter.
+            row = true
+            quoted = true
+            fresh = false
+        } else if (!eof && c == delim) {
+            // Within a record, an explicit CR or LF delimiter wins over a
+            // terminator. The synthetic EOF newline never starts a new field.
+            row = true
+            data.add(fieldText(field))
+            field.clear()
+            fresh = true
+        } else if (c == '\r' || c == '\n') {
+            data.add(fieldText(field))
+            val unequal = !flexible && ends.size > 0 && data.size - last != ends[0]
+            if (unequal && !deferLength) die("CSV error: unequal lengths")
+            // csv 1.0.0 seeks to the byte immediately following the prior
+            // terminator, including the LF after a CR in CRLF input.
+            val bom = start > 0 && start < a.size && a[start].code == 65279
+            starts.add(RowStart(offset,startLine,start,i,bom,delim))
+            start = i
+            ends.add(data.size)
+            // Keep the first malformed row so the consumer can report it
+            // in read order after writing the preceding output.
+            if (firstOnly || unequal) break
+            startLine = line
+            last = data.size
+            offset = byte
+            field.clear()
+            row = false
+            fresh = true
+        } else {
+            row = true
+            field.add(c)
+            fresh = false
+        }
+    }
+    return Table(data, ends, starts, Array<Char>(0) { i -> Char(0) })
+}
+
+fun readRecords(file: String, inout binary: Boolean): Result<String, IoError> {
+    val bytes = File.readBytes(file,67108864)?
+    // Join uses one reversible representation for both inputs. A marker
+    // in a valid file must survive even if the other input is malformed.
+    if (binary) return Ok(markedText(bytes))
+    val text = decodeUtf8(bytes)
+    if (text is Ok) return Ok(text.success)
+    binary = true
+    return Ok(markedText(bytes))
+}
+
+fun load(path: String, o: Options): Table {
+    var binary = false
+    return loadRecords(path,o,&binary)
+}
+
+// Each input and the output have independent, case-sensitive extensions.
+fun joinDelimiter(path: String): String {
+    if (path == ".tsv" || path.endsWith("/.tsv")) return ","
+    return if (path.endsWith(".tsv")) "\t" else ","
+}
+
+fun loadRecords(path: String, o: Options, inout binary: Boolean): Table {
+    val file = if (path == "-") "/dev/stdin" else path.clone()
+    val deferLength = o.cmd == "index" || o.cmd == "slice" || o.cmd == "join" || o.cmd == "flatten" || o.cmd == "frequency"
+    binary = deferLength
+    val raw = binary || o.cmd == "select" || o.cmd == "count" ||
+              o.cmd == "fmt" || o.cmd == "input" || o.cmd == "fixlengths" ||
+              o.cmd == "sort" || o.cmd == "search"
+    val input = if (raw) readRecords(file,&binary) else File.readText(file,67108864)
+    val fallback = if (deferLength || o.cmd == "stats") joinDelimiter(path) else ","
+    val delim = separator(o.option("--delimiter",fallback))
+    val quote = if (o.cmd == "input") separator(o.option("--quote","\"")) else '"'
+    val escape = if (o.cmd != "input") -1 else if (o.has("--no-quoting")) -2 else
+        if (o.has("--escape")) separator(o.option("--escape","")).code else -1
+    return when (input) {
+        is Ok -> readRows(input.success,delim,o.cmd == "slice" || o.cmd == "fixlengths" || o.cmd == "fmt",quote,escape,deferLength)
+        is Err -> {
+            if (o.cmd == "slice" && input.error.kind == IoErrorKind.NotFound)
+                die("failed to open " + path + ": No such file or directory (os error 2)")
+            die(input.error.description)
+        }
+    }
+}
+
+fun writeIndex(t: Table, path: String, o: Options): Result<Unit, IoError> {
+    if (path == "-") die("Cannot index standard input")
+    // A malformed record leaves the prefix of offsets, without a trailing
+    // count. The deferred reader stops immediately after that record.
+    val last = t.rows()-1
+    val bad = last > 0 && t.cols(last) != t.cols(0)
+    val words = if (bad) last else t.rows()+1
+    var bytes = Array<UByte>(words*8) { i -> 0u }
+    var i = 0
+    while (i < words) {
+        var n = if (i == t.rows()) i else t.offsets[i].offset
+        var j = 7
+        while (n > 0) {
+            bytes[i*8+j] = (n%256).toUByte()
+            n = n/256
+            j = j - 1
+        }
+        i = i + 1
+    }
+    val status = File.writeBytes(o.option("--output", path + ".idx"), bytes)
+    if (bad && status is Ok) {
+        val pos = t.offsets[last]
+        val width = t.cols(0)
+        val found = t.cols(last)
+        die(lengthMessage(last,pos.line,pos.offset,found,width))
+    }
+    return status
+}
+
+fun encode(s: String, delimiter: String, force: Boolean): String {
+    return quoted(s,delimiter,force,'"','"',false)
+}
+
+fun quoted(s: String, delim: String, force: Boolean, quote: Char, escape: Char, ascii: Boolean): String {
+    val line = if (ascii) s.contains(Char(30).toString()) else s.contains("\n") || s.contains("\r")
+    if (!force && !s.contains(delim) && !s.contains(quote.toString()) && !line) return s.clone()
+    return buildString { b ->
+        b.append(quote)
+        for (ch in s.toCharArray()) {
+            if (ch == quote) b.append(escape)
+            b.append(ch)
+        }
+        b.append(quote)
+    }
+}
+
+fun records(t: Table, o: Options): String {
+    val ascii = o.has("--ascii")
+    val delim = if (ascii) Char(31).toString() else separator(o.option("--out-delimiter",",")).toString()
+    val n = if (o.cmd == "fixlengths") fixed(t,o) else 0
+    val eol = if (ascii) Char(30).toString() else if (o.has("--crlf")) "\r\n" else "\n"
+    val always = o.has("--quote-always")
+    val quote = if (o.cmd == "fmt") separator(o.option("--quote","\"")) else '"'
+    val escape = if (o.cmd == "fmt" && o.has("--escape")) separator(o.option("--escape","")) else quote
+    return buildString { b ->
+        var i = 0
+        while (i < t.rows()) {
+            var j = 0
+            val limit = if (n == 0) t.cols(i) else n
+            while (j < limit) {
+                val s = t.get(i,j)
+                if (j > 0) b.append(delim)
+                b.append(quoted(s,delim,always || (s == "" && limit == 1),quote,escape,ascii))
+                j = j+1
+            }
+            b.append(eol)
+            i = i+1
+        }
+    }
+}

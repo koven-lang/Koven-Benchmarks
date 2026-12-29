@@ -1,0 +1,229 @@
+package ledger
+import koven.text.*
+import koven.algorithms.*
+import dates.days
+
+// Assertions can see only prior postings, then exclude those dated later.
+// Keep the ordering of the source journal, not the final report sort.
+class Prior(val account: String, val day: String, val actual: String, val symbol: String, val amount: Long, val virtual: Boolean)
+
+fun record(t: Transaction, p: Posting, o: Options, inout history: MutableList<Prior>): Unit {
+    if (p.units.n == 0L) return
+    val primary = noteDay(p.note,false)
+    val actual = if (primary != "") date(primary,before(t.date,"/")) else t.date.clone()
+    history.add(Prior(p.account.clone(),postDate(t,p,o),actual,p.units.symbol.clone(),p.units.n,p.virtual))
+}
+
+fun assertionError(o: Options, line: Int, source: String, message: String): Nothing {
+    val afterEqual = after(source,"=").trimStart()
+    val col = source.toCharArray().size-afterEqual.toCharArray().size+2
+    val arrows = buildString { b ->
+        for (c in afterEqual.toCharArray()) { b.append('^') }
+    }
+    journalError(o,line,"While parsing posting:\n  "+source+"\n"+spaces(col)+arrows+"\n",message)
+}
+
+fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: String, history: MutableList<Prior>,
+                 names: MutableMap<String,String>, defaultUnit: String, comma: Boolean, inout styles: MutableMap<String,Style>): Posting {
+    // A repeated UUID still has to match the original set of postings.
+    // Its explicit assertion must not charge the same amount twice.
+    if (!p.implied && names.contains(code("seen",tagValue(t.note,"UUID")))) return copyPost(p)
+    val clause = p.raw.trim()
+    val raw = if (p.implied) clause.clone() else after(clause," =").trim()
+    val text = if (raw.startsWith("=")) rest(raw,1).trim() else raw.clone()
+    if (text == "" || text == "()") assertionError(o,row,source,"Expected balance amount")
+    val target = canonicalAmount(amount(text,defaultUnit,comma),names)
+    val date = postDate(t,p,o)
+    var prior: MutableMap<String,Long> = mutableMapOf()
+    val effective = o.has("--effective") && (before(t.header," ").contains("=") || p.note.contains("=") || t.note.contains("[="))
+    var real = false
+    for (item in history) {
+        if (item.account == p.account && !item.virtual) real = true
+    }
+    for (item in history) {
+        if (p.account != item.account || (!p.virtual && item.virtual && real)) continue
+        val day = if (effective) item.day.clone() else item.actual.clone()
+        if (day <= date || o.has("--check-in-file-order")) add(&prior,item.symbol,item.amount)
+    }
+    var symbol = target.symbol.clone()
+    if (symbol == "") {
+        for ((s,n) in prior) {
+            if (n == 0L) continue
+            if (s != "" && (target.n != 0L || symbol != "")) {
+                assertionError(o,row,source,"Cannot convert a balance with multiple commodities to an amount")
+            }
+            symbol = s.clone()
+        }
+    }
+    if (symbol == target.symbol) remember(&styles,symbol,target.style)
+    val style = styles[symbol] ?: target.style
+    val current = prior[symbol] ?: 0L
+    val delta = checkedAdd(target.n,-current)
+    if (!p.implied) {
+        val actual = if (p.units.symbol == symbol) checkedAdd(current,p.units.n) else current
+        val missing = checkedAdd(target.n,-actual)
+        if (missing != 0L && !o.has("--ignore-assertions")) {
+            val diff = display(styles,symbol,missing)
+            val expected = display(styles,symbol,actual)
+            assertionError(o,row,source,"Balance assertion off by "+diff+" (expected to see "+expected+")")
+        }
+        return copyPost(p)
+    }
+    return Posting(p.account.clone(),Amount(symbol.clone(),delta,style),Amount(symbol.clone(),delta,style),
+        p.note.clone(),"= "+text,p.marker.clone(),p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+}
+
+// A missing amount takes precedence over --permissive. For a simple
+// single-commodity imbalance, adjust the first assignment in this group.
+fun assignmentIndex(posts: MutableList<Posting>, virtual: Boolean,
+                    styles: MutableMap<String,Style>, inout amount: Long): Int {
+    var target = -1
+    var i = 0
+    for (p in posts) {
+        i = i+1
+        if (p.virtual != virtual || p.original.startsWith("(")) continue
+        if (p.implied || hasTrade(p.raw) || hasDetails(p.raw)) return -1
+        if (target == -1 && p.raw.startsWith("=")) target = i-1
+    }
+    if (target == -1) return -1
+    val p = copyPost(posts[target])
+    val symbol = p.units.symbol.clone()
+    var total = 0L
+    for (other in posts) {
+        if (other.virtual != virtual || other.original.startsWith("(")) continue
+        if (other.units.symbol != symbol) return -1
+        total = checkedAdd(total,other.units.n)
+    }
+    val style = styles[symbol] ?: unitStyle()
+    if (total == 0L || (symbol != "" && rounded(total,style.precision) == 0L)) return -1
+    amount = checkedAdd(p.units.n,-total)
+    return target
+}
+
+fun correctedAssignment(p: Posting, n: Long): Posting {
+    val amount = Amount(p.units.symbol.clone(),n,p.units.style)
+    return Posting(p.account.clone(),copyAmount(amount),amount,p.note.clone(),p.raw.clone(),p.marker.clone(),
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+}
+
+fun copyPost(p: Posting): Posting =
+    Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
+            p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+
+// A lot accepts year/month[/day] or month/day. Validate the spelling
+// before date() can reinterpret a final year as a leading one.
+fun virtualLotDay(raw: String, o: Options): String {
+    val normalized = replaceText(replaceText(raw,"-","/"),".","/")
+    val parts = split(normalized,"/")
+    if (parts.size < 2 || parts.size > 3) die("Invalid date: "+raw)
+    val full = parts[0].byteLength() == 4
+    var i = 0
+    for (part in parts) {
+        if (part == "" || (part.byteLength() > 2 && !(i == 0 && full))) die("Invalid date: "+raw)
+        for (c in part.toCharArray()) {
+            if (!digit(c)) die("Invalid date: "+raw)
+        }
+        i = i+1
+    }
+    val year = integer(parts[0])
+    if ((full || parts.size == 3) && year < 1400) die("Year is out of valid range: 1400..9999")
+    val month = integer(parts[if (full) 1 else 0])
+    val day = if (full && parts.size == 2) 1 else integer(parts[parts.size-1])
+    if (month < 1 || month > 12 || day > 31) die("Invalid date: "+raw)
+    if (day == 0) die("Day of month value is out of range 1..31")
+    if (full && day > days(year,month)) die("Day of month is not valid for year")
+    return date(normalized,journalClock(o))
+}
+
+// Keep the commodity and its value separate until both legs of a
+// swap have been collected. Only lots with the same unit price cancel.
+fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, inout totals: MutableMap<String,Long>,
+                  inout costs: MutableMap<String,Long>): Unit {
+    if (units.n == 0L) return
+    val rate = right(divide(value.n,units.n).toString(),20)
+    val day = if (raw.contains(" [")) virtualLotDay(before(after(raw," ["),"]").trim(),o) else ""
+    val tag = if (raw.contains(" (")) before(after(raw," ("),")") else ""
+    val fixed = if (raw.contains(" {=") || raw.contains(" {{=")) "1" else "0"
+    val key = code(units.symbol,code(value.symbol,code(rate,code(day,code(tag,fixed)))))
+    add(&totals,key,units.n)
+    add(&costs,key,value.n)
+}
+
+fun virtualTerms(p: Posting, o: Options, inout totals: MutableMap<String,Long>,
+                 inout costs: MutableMap<String,Long>): Unit {
+    if (!hasTrade(p.raw)) {
+        if (p.raw.contains(" {")) addVirtualLot(p.units,p.weight,p.raw,o,&totals,&costs)
+        else add(&totals,p.weight.symbol,p.weight.n)
+        return
+    }
+    val paid = settlementCost(p,o)
+    val raw = tradeText(p.raw)
+    val trade = after(raw," @")
+    if (trade.contains(" {")) {
+        val received = tradeLotValue(p,trade,o)
+        addVirtualLot(p.weight,received,trade,o,&totals,&costs)
+        if (before(raw," @").contains(" {") && received.symbol == costBasis(p,o).symbol) {
+            add(&totals,paid.symbol,checkedAdd(paid.n,-received.n))
+        }
+        return
+    }
+    add(&totals,paid.symbol,paid.n)
+}
+
+fun virtualOffset(p: Posting, key: String, n: Long, styles: MutableMap<String,Style>,
+                  costs: MutableMap<String,Long>, generated: Boolean): Posting {
+    val symbol = before(key,"\0")
+    val style = styles[symbol] ?: unitStyle()
+    val units = Amount(symbol.clone(),-n,style)
+    val unit = before(after(key,"\0"),"\0")
+    val cost = if (costs.contains(key)) Amount(unit.clone(),-amountFor(costs,key),styles[unit] ?: unitStyle())
+        else copyAmount(units)
+    return Posting(p.account.clone(),units,cost,p.note.clone(),"",p.marker.clone(),
+        true,true,p.original.clone(),p.line,generated,p.separateNote)
+}
+
+fun pairedVirtual(posts: MutableList<Posting>, styles: MutableMap<String,Style>, inout history: MutableList<Prior>,
+                  t: Transaction, o: Options): MutableList<Posting> {
+    var totals: MutableMap<String,Long> = mutableMapOf()
+    var costs: MutableMap<String,Long> = mutableMapOf()
+    for (p in posts) {
+        if (!p.original.startsWith("[") || p.implied) continue
+        virtualTerms(p,o,&totals,&costs)
+    }
+    // Preserve the zero posting when the other group supplies the amounts.
+    if (totals.size == 0) totals[""] = 0L
+    var result: MutableList<Posting> = mutableListOf()
+    var trailing: MutableList<Posting> = mutableListOf()
+    for (p in posts) {
+        if (!p.implied || !p.original.startsWith("[")) result.add(copyPost(p))
+        else {
+            // The source position equals the copied prefix. Use the same lot
+            // identity and cancellation rules as for a real blank posting.
+            val offsets = multiTransfers(t,posts,result.size,o)
+            if (offsets.size > 0) {
+                for (extra in offsets) {
+                    record(t,extra,o,&history)
+                    if (extra.generated) trailing.add(copyPost(extra)) else result.add(copyPost(extra))
+                }
+                continue
+            }
+            var keys: MutableList<String> = mutableListOf()
+            for ((key,n) in totals) {
+                if (n != 0L || totals.size == 1) keys.add(key.clone())
+            }
+            keys.sort()
+            // As with real offsets, only the first fills the written posting.
+            var generated = p.generated
+            for (s in keys) {
+                val n = amountFor(totals,s)
+                val extra = virtualOffset(p,s,n,styles,costs,generated)
+                record(t,extra,o,&history)
+                if (generated) trailing.add(extra) else result.add(extra)
+                generated = true
+            }
+        }
+    }
+    // Generated offsets follow every written posting, even for an early blank.
+    for (extra in trailing) { result.add(copyPost(extra)) }
+    return result
+}

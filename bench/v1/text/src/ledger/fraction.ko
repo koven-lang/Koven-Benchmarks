@@ -1,0 +1,93 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Keep the quotient in commodity units until the whole formula is evaluated.
+// Rounding even to billionths before a multiplication can change a cent.
+class Fraction(val symbol: String, val n: Long, val d: Long, val style: Style)
+
+fun fraction(value: Amount): Fraction {
+    val gcd = commonFactor(abs(value.n),1000000000L)
+    return Fraction(value.symbol.clone(),value.n/gcd,1000000000L/gcd,value.style)
+}
+
+fun scaledProduct(n: Long, factor: Long): Long {
+    val magnitude = factorProduct(abs(n),factor)
+    return if (n < 0L) -magnitude else magnitude
+}
+
+fun combineFraction(a: Fraction, op: String, b: Fraction): Fraction {
+    if (op == "+" || op == "-") {
+        if (a.symbol != b.symbol) unsupported("mixed expression")
+        val gcd = commonFactor(a.d,b.d)
+        val den = factorProduct(a.d,b.d/gcd)
+        val n = checkedAdd(scaledProduct(a.n,b.d/gcd),scaledProduct(if (op == "+") b.n else -b.n,a.d/gcd))
+        val scale = commonFactor(abs(n),den)
+        val style = if (a.style.precision < b.style.precision) b.style else a.style
+        return Fraction(a.symbol.clone(),n/scale,den/scale,style)
+    }
+    if (op != "/" && op != "*") unsupported("amount operator")
+    if (op == "/" && b.n == 0L) die("division by zero")
+    val unit = if (a.symbol == "") b.symbol.clone() else a.symbol.clone()
+    val style = if (a.symbol == "") b.style else a.style
+    if (a.n == 0L || b.n == 0L) return Fraction(unit,0L,1L,style)
+    val first = Ratio(abs(a.n),a.d)
+    val value = if (op == "/") chain(first,b.d,abs(b.n)) else chain(first,abs(b.n),b.d)
+    val n = if ((a.n < 0L) == (b.n < 0L)) value.num else -value.num
+    return Fraction(unit,n,value.den,style)
+}
+
+// Keep the offsets for the original slices when masking the sign in $-10.
+fun amountOperator(chars: Array<Char>, env: MutableMap<String,Value>): Split {
+    var scan = Array<Char>(chars.size) { i -> chars[i] }
+    var digits = false
+    var start = 0
+    var i = 0
+    while (i < chars.size) {
+        val ch = chars[i]
+        if (digit(ch) || ch == ')') digits = true
+        if (ch == '*' || ch == '/' || ch == '(') {
+            digits = false
+            start = i+1
+        }
+        if (ch == '-' || ch == '+') {
+            if (!digits && i+1 < chars.size && digit(chars[i+1]) &&
+                ((ch == '-' && env.contains("\0eval")) || !env.contains(segment(chars,start,i).trim()))) scan[i] = ' '
+            start = i+1
+            digits = false
+        }
+        i = i+1
+    }
+    return locate(scan,"")
+}
+
+fun expressionPart(expr: String, fallback: String, comma: Boolean, depth: Int,
+                   env: MutableMap<String,Value>): Fraction {
+    if (depth > 80) unsupported("amount expression depth")
+    val raw = expr.trim()
+    val chars = raw.toCharArray()
+    val part = amountOperator(chars,env)
+    val i = part.at
+    if (i <= 0) {
+        if (raw.startsWith("(") && raw.endsWith(")")) {
+            return expressionPart(cut(raw,1,raw.byteLength()-1),fallback,comma,depth+1,env)
+        }
+        if (env.contains(raw)) {
+            val v = resolve(env,raw)
+            if (v.kind != 1) unsupported("non-numeric amount")
+            return fraction(Amount(v.text.clone(),v.n,v.style))
+        }
+        return fraction(amount(raw,fallback,comma))
+    }
+    val op = part.op.clone()
+    val sum = op == "+" || op == "-"
+    val left = expressionPart(segment(chars,0,i),fallback,comma,depth+1,env)
+    val right = expressionPart(segment(chars,i+1,chars.size),if (sum) fallback.clone() else "",comma,depth+1,env)
+    return combineFraction(left,op,right)
+}
+
+fun amountExpression(expr: String, fallback: String, comma: Boolean, env: MutableMap<String,Value>): Amount {
+    val value = expressionPart(expr,fallback,comma,0,env)
+    val n = applyRatio(if (value.n < 0L) -1000000000L else 1000000000L,abs(value.n),value.d)
+    return Amount(value.symbol.clone(),n,value.style)
+}

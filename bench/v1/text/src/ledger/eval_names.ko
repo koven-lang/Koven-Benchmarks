@@ -1,0 +1,103 @@
+package ledger
+import koven.text.*
+
+// Session and report functions which read at least one required argument.
+// The lookup must also recognize names for which eval has no implementation.
+fun evalRequired(name: String): Boolean {
+    val names = " P U abs account account_prefix account_skip_prefix account_skip_suffix account_suffix "+
+        "ansify_if averaged_lots ceiling clear_commodity commodity commodity_price display_account "+
+        "fifo_lots floor format format_date format_datetime get_at int join justify lifo_lots market "+
+        "max min nail_down percent quantity quoted quoted_rfc round roundto set_commodity_price str "+
+        "to_amount to_balance to_boolean to_date to_datetime to_int to_mask to_sequence to_string "+
+        "top_amount truncate truncated "
+    return names.contains(" "+name+" ")
+}
+
+// Like report_t::lookup, only reach legacy names after resolving locals.
+// Option arguments accept a trailing underscore even without a CLI handler.
+fun knownEvalName(name: String): Boolean {
+    if (name == "i" || name == "A") die("The "+name+" value expression variable is no longer supported")
+    if (name == "V" || name == "v") die("The V and v value expression variables are no longer supported")
+    if (name == "I" || name == "B") die("The I and B value expression variables are no longer supported")
+    if (name == "G" || name == "g") die("The G and g value expression variables are no longer supported")
+    if (evalRequired(name) || standardColor(name) != "") return true
+    val key = "--"+replaceText(name,"_","-")
+    // CLI-only switches do not participate in expression lookup.
+    if (toggle(key)) return name != "reverse" && name != "ignore_assertions" &&
+        name != "plot_total" && name != "plot_amount"
+    val token = " "+name+" "
+    val other = " d m S t T f h Q Z true false null post amount_expr date display_amount display_total "+
+        "is_seq lot_price lot_date lot_tag now options print rounded roundto_commodity scrub "+
+        "scrubbed_display_total should_bold strip today total_expr trim unround unrounded value_date "+
+        "actual_dates align_intervals amount_data ansi aux_date average_lot_prices change cost current "+
+        "days_of_week download equity exact force_pager help "+
+        "no_color no_group_by plopen raw total_data value verbose verify_memory version wide "
+    if (other.contains(token)) return true
+    val option = if (name.endsWith("_")) drop(name,1) else name.clone()
+    if (valued("--"+replaceText(option,"_","-"))) return true
+    if (" a_ b_ d_ e_ f_ i_ l_ o_ p_ t_ y_ F_ S_ T_ X_ Z_ ".contains(token)) return true
+    val valuedOptions = " balance_format budget_format cleared_format collapse_if csv_format debug "+
+        "display_account display_amount first gain_since getquote hashes init_file last leeway lisp_date_format "+
+        "lot_matching master_account only output pager period_sort price_exp pricedb_format prices_format "+
+        "register_format revalued_total script sort_all sort_xacts trace truncate "
+    return valuedOptions.contains(" "+option+" ")
+}
+
+// An unresolved identifier on the right of a non-recursive definition is
+// looked up on use. Keep previously bound values and accumulators eager.
+fun deferAlias(name: String, target: String, env: MutableMap<String,Value>): Boolean {
+    if (name == target || !parameterName(target)) return false
+    val key = bindingKey(target,env)
+    if (key == target && sessionName(target)) return true
+    if (env.contains(key)) return resolve(env,key).kind == 16
+    return !knownEvalName(target)
+}
+
+fun evalBinding(key: String, env: MutableMap<String,Value>): Value {
+    var slot = key.clone()
+    var value = resolve(env,key)
+    var field = ""
+    var hops = 0
+    while (value.kind == 16) {
+        hops = hops+1
+        if (hops > env.size) die("Expression evaluation depth limit exceeded")
+        // A top-level alias follows the session value, never a caller's parameter.
+        var next = bindingKey(value.text,env)
+        if ((!slot.startsWith("\0") || next == value.text) && sessionName(value.text)) {
+            if (!lotField(value.text)) return bareSession(value.text,env)
+            if (field != "") die("Expression evaluation depth limit exceeded")
+            field = value.text.clone()
+            next = bindingKey("amount",env)
+            if (!env.contains(next)) missingLotAmount(field,true,env)
+        }
+        if (!env.contains(next)) evalUnknown(value.text,env)
+        value = resolve(env,next)
+        slot = next
+    }
+    if (field != "") {
+        if (value.kind == 0) missingLotAmount(field,true,env)
+        return evalLotField(field,value,env)
+    }
+    if (value.kind == 18) return text(replaceText(value.text,"\0",resolve(env,"\0option--file").text))
+    return value
+}
+
+fun evalBuiltinError(name: String, input: String, env: MutableMap<String,Value>, unround: Boolean): Unit {
+    evalProblem(env)
+    if (unround) reportEvalError("While unrounding :\n")
+    reportEvalError("While calling function '"+name+" "+input+"':\n")
+    evalFrames(env)
+    if (unround) die("Cannot unround an uninitialized value")
+    die("Too few arguments to function")
+}
+
+fun evalNeedsPair(name: String): Boolean =
+    name == "roundto" || name == "min" || name == "max" || name == "percent" || name == "justify" ||
+    name == "commodity_price" || name == "set_commodity_price"
+
+fun checkEvalArguments(name: String, args: MutableList<Value>, env: MutableMap<String,Value>): Unit {
+    if (args.size == 1 && evalNeedsPair(name))
+        evalBuiltinError(name,evalDisplay(args[0],env),env,false)
+    if ((name == "unround" || name == "unrounded") && (args.size == 0 || (args.size == 1 && args[0].kind == 0)))
+        evalBuiltinError(name,"",env,true)
+}

@@ -1,0 +1,306 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Follow evaluated children, not text matches. Two branches may contain
+// identical source, and the first occurrence may have been short-circuited.
+fun evalStep(edge: String, source: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (!env.contains("\0path")) return evalExpression(source,&env,depth)
+    val old = resolve(env,"\0path")
+    env["\0path"] = text(old.text+edge+"/")
+    val result = evalExpression(source,&env,depth)
+    env["\0path"] = old
+    return result
+}
+
+fun nextEdge(path: String, edge: String): String =
+    if (path.startsWith(edge+"/")) after(path,"/") else "#"
+
+fun evalInfix(op: String): String {
+    if (op == "&&" || op == " and ") return "&"
+    if (op == "||" || op == " or ") return "|"
+    if (op == " div ") return "/"
+    if (op == "!=") return "=="
+    if (op == "!~") return "=~"
+    return op.clone()
+}
+
+// A source argument cannot contain NUL. Mark the selected node before
+// assembling the enclosing operators, then measure the final byte span.
+fun markEval(s: String, path: String): String = if (path == "") "\0"+s+"\0" else s.clone()
+
+fun showList(source: String, depth: Int, path: String, dump: Boolean, argument: Boolean): String {
+    var tail = if (argument) evalArgumentList(source,depth) else source.trim()
+    var result = ""
+    var i = 0
+    while (tail != "") {
+        val chars = tail.toCharArray()
+        val comma = scanExpression(chars,",",true)
+        val arg = if (comma.at < 0) tail.clone() else segment(chars,0,comma.at)
+        val edge = if (argument) "a" else "v"
+        if (i > 0) result = result+", "
+        result = result+showNode(arg,depth+1,nextEdge(path,edge+i.toString()),dump)
+        i = i+1
+        if (comma.at < 0) break
+        tail = segment(chars,comma.at+1,chars.size).trim()
+    }
+    return "("+result+")"
+}
+
+fun showBinary(s: String, part: Split, depth: Int, path: String, dump: Boolean): String {
+    val op = part.op.clone()
+    if (op == ",") return markEval(showList(s,depth,path,dump,false),path)
+    if (op == "=") return markEval("null",path)
+    val a = s.toCharArray()
+    val lhs = segment(a,0,part.at).trim()
+    val rhs = segment(a,part.at+op.byteLength(),a.size).trim()
+    if (op == "?" || op == " if ") {
+        val chars = rhs.toCharArray()
+        val token = if (op == "?") ":" else " else "
+        val cutAt = scanExpression(chars,token,true).at
+        val mid = if (cutAt < 0) rhs.clone() else segment(chars,0,cutAt)
+        val last = if (cutAt < 0) "null" else segment(chars,cutAt+token.byteLength(),chars.size)
+        val test = if (op == "?") lhs.clone() else mid.clone()
+        val yes = if (op == "?") mid.clone() else lhs.clone()
+        val cond = showNode(test,depth+1,nextEdge(path,"c"),dump)
+        val chosen = showNode(yes,depth+1,nextEdge(path,"t"),dump)
+        val other = showNode(last,depth+1,nextEdge(path,"f"),dump)
+        return markEval("("+cond+" ? "+chosen+" : "+other+")",path)
+    }
+    val x = showNode(lhs,depth+1,nextEdge(path,"l"),dump)
+    val y = showNode(rhs,depth+1,nextEdge(path,"r"),dump)
+    if (op == ";") {
+        if (rhs == "") return x
+        // The evaluator splits at the last semicolon. Print the original
+        // sequence flat, but preserve explicitly grouped left operands.
+        val head = if (scanExpression(lhs.toCharArray(),"",true).op == ";") ungroup(x) else x.clone()
+        var tail = y.clone()
+        if (rhs.startsWith("(") && rhs.endsWith(")") &&
+            scanExpression(ungroup(rhs).toCharArray(),"",true).op == ";") tail = ungroup(y)
+        return markEval("("+head+"; "+tail+")",path)
+    }
+    if (op == ".") return markEval("("+x+"."+y+")",path)
+    val result = markEval("("+x+" "+evalInfix(op)+" "+y+")",path)
+    if (op == "!=" || op == "!~") return "(! "+result+")"
+    return result
+}
+
+fun ungroup(s: String): String {
+    if (s.startsWith("(") && s.endsWith(")")) return cut(s,1,s.byteLength()-1)
+    return s.clone()
+}
+
+// Keep the token's precision without converting an unevaluated branch
+// to fixed-scale money. Ledger drops the sign of a zero quantity.
+fun showSignedAmount(a: Array<Char>, dump: Boolean): String {
+    var sign = a.size-1
+    var zero = true
+    while (sign > 0 && (digit(a[sign]) || a[sign] == '.' || a[sign] == ',')) {
+        if (digit(a[sign]) && a[sign] != '0') zero = false
+        sign = sign-1
+    }
+    if (sign <= 0 || a[sign] != '-') return ""
+    val prefix = segment(a,0,sign)
+    val unit = commodityName(symbolString(prefix.trim()),true)
+    val gap = if (prefix == prefix.trim()) "" else " "
+    var start = sign+1
+    while (start+1 < a.size && a[start] == '0' && digit(a[start+1])) { start = start+1 }
+    val n = if (a[start] == '.') "0"+segment(a,start,a.size) else segment(a,start,a.size)
+    val value = unit+gap+(if (zero) "" else "-")+n
+    return if (dump) "{"+value+"}" else value
+}
+
+fun showNode(raw: String, depth: Int, path: String, dump: Boolean): String {
+    if (depth > 80) unsupported("expression depth")
+    val s = raw.trim()
+    val chars = s.toCharArray()
+    val part = scanExpression(chars,"",true)
+    if (part.at > 0) return showBinary(s,part,depth,path,dump)
+    if (s.startsWith("{") && s.endsWith("}")) {
+        val shown = showBracedToken(segment(chars,1,chars.size-1))
+        return markEval(if (dump) "{"+shown+"}" else shown,path)
+    }
+    // A signed scalar is a literal in Ledger's compiled expression.
+    if (s.startsWith("-")) {
+        val token = rest(s,1).trim()
+        if (token == "true" || token == "false") return markEval(if (token == "true") "false" else "true",path)
+        val digits = token.toCharArray()
+        val positive = scalarLiteral(digits)
+        if (positive != null) {
+            val value = if (positive.n == 0L) "0" else "-"+stringOf(positive)
+            val shown = if (dump) "{"+value+"}" else value
+            return markEval(shown,path)
+        }
+        // A minus on an amount belongs to its quantity, after the prefix.
+        if (digits.size > 0 && !token.contains("(") && !token.startsWith("[") &&
+            (digit(digits[0]) || digit(digits[digits.size-1]))) {
+            val a = amount(token,"",false)
+            val value = stringOf(Value(1,a.symbol.clone(),-a.n,a.style))
+            val shown = if (dump) "{"+value+"}" else value
+            return markEval(shown,path)
+        }
+    }
+    if (s.startsWith("!") || s.startsWith("not ") || s.startsWith("-")) {
+        val prefix = if (s.startsWith("-")) "- " else "! "
+        val n = if (s.startsWith("not ")) 4 else 1
+        val child = showNode(rest(s,n),depth+1,nextEdge(path,"u"),dump)
+        return markEval("("+prefix+child+")",path)
+    }
+    if (s.endsWith(")")) {
+        val call = scanExpression(chars,"call",true)
+        if (call.at > 0) {
+            val callee = segment(chars,0,call.at).trim()
+            val body = if (path.startsWith("b/") && callee.startsWith("(")) "r/"+after(path,"/") else "#"
+            val name = showNode(callee,depth+1,body,dump)
+            val args = segment(chars,call.at+1,chars.size-1)
+            return markEval(name+showList(args,depth,path,dump,true),path)
+        }
+        if (s.startsWith("(")) return showNode(ungroup(s),depth+1,path,dump)
+    }
+    if (s.contains("-") && digit(chars[chars.size-1])) {
+        val value = showSignedAmount(chars,dump)
+        if (value != "") return markEval(value,path)
+    }
+    if (s.startsWith("'") || s.startsWith("\"")) return markEval(quoted(literal(s)),path)
+    if (s.startsWith("[") && s.endsWith("]") && chars.size >= 10 && digit(chars[1]) &&
+        (chars[5] == '/' || chars[5] == '-' || chars[5] == '.')) {
+        val day = date(cut(s,1,s.byteLength()-1),"")
+        return markEval("["+day+"]",path)
+    }
+    val number = scalarLiteral(chars)
+    if (number != null) {
+        val shown = if (dump) "{"+stringOf(number)+"}" else stringOf(number)
+        return markEval(shown,path)
+    }
+    return markEval(s,path)
+}
+
+fun evalProblem(env: MutableMap<String,Value>): Unit {
+    val root = resolve(env,"\0eval")
+    val path = resolve(env,"\0path")
+    val line = showNode(root.text,0,path.text,false)
+    // The body of a named definition has been replaced with null in
+    // the compiled root. Ledger then omits the marker line entirely.
+    if (!line.contains("\0")) {
+        reportEvalError("While evaluating value expression:\n  "+line+"\n")
+        return
+    }
+    val start = before(line,"\0")
+    val tail = after(line,"\0")
+    val marked = before(tail,"\0")
+    evalErrorHeader(start+marked+after(tail,"\0"),marked.byteLength(),start.byteLength())
+}
+
+fun evalUnknown(name: String, env: MutableMap<String,Value>): Unit {
+    evalProblem(env)
+    evalFrames(env)
+    die("Unknown identifier '"+name+"'")
+}
+
+// Rendering an unevaluated expression must not convert a quantity to
+// fixed scale: even an unused lambda can contain a very large amount.
+fun lotNumberAt(a: Array<Char>): Int {
+    var start = 0
+    var quoted = false
+    while (start < a.size) {
+        if (a[start] == '"') quoted = !quoted
+        if (!quoted && (digit(a[start]) || a[start] == '.')) break
+        start = start+1
+    }
+    return start
+}
+
+fun showLotNumber(raw: String): String {
+    val a = raw.trim().toCharArray()
+    val start = lotNumberAt(a)
+    if (start == a.size) return raw.clone()
+    var end = start
+    while (end < a.size && (digit(a[end]) || a[end] == '.' || a[end] == ',')) { end = end+1 }
+    val prefix = segment(a,0,start).trim()
+    val tail = segment(a,end,a.size).trim()
+    val negative = prefix.startsWith("-") || prefix.endsWith("-")
+    val unit = if (tail != "") tail.clone()
+        else if (prefix.startsWith("-")) rest(prefix,1).trim()
+        else if (prefix.endsWith("-")) drop(prefix,1).trim()
+        else prefix.clone()
+    val token = segment(a,start,end)
+    val comma = !token.contains(".") && token.contains(",") && after(token,",").byteLength() != 3
+    val digits = if (comma) replaceText(token,",",".") else replaceText(token,",","")
+    val n = digits.toCharArray()
+    var first = 0
+    var last = n.size
+    while (first+1 < last && n[first] == '0' && digit(n[first+1])) { first = first+1 }
+    if (digits.contains(".")) {
+        while (last > first && n[last-1] == '0') { last = last-1 }
+        if (last > first && n[last-1] == '.') last = last-1
+    }
+    val value = (if (first < last && n[first] == '.') "0" else "")+segment(n,first,last)
+    val symbol = if (unit.startsWith("\"") && unit.endsWith("\"") && unit.byteLength() >= 2)
+        commodityName(drop(rest(unit,1),1),true) else unit.clone()
+    return symbol+(if (negative && value != "0") "-" else "")+value
+}
+
+// Compute a displayed per-unit cost only for bounded literal quantities.
+// Larger tokens stay textual and cannot raise a range error in a dead arm.
+fun shownTotal(base: String, price: String): String? {
+    val units = showLotNumber(base)
+    val total = showLotNumber(price)
+    var numerator = 0L
+    var denominator = 0L
+    var unit = ""
+    var side = 0
+    while (side < 2) {
+        val part = if (side == 0) units.clone() else total.clone()
+        val a = part.toCharArray()
+        var i = lotNumberAt(a)
+        if (i == a.size || a.size-i > 9) return null
+        if (i > 0 && a[i-1] == '-') i = i-1
+        if (side == 0) {
+            val count = parseLong(segment(a,i,a.size))
+            if (count is Err) return null
+            if (count.success == 0L) return null
+            denominator = abs(count.success)
+        } else {
+            val n = segment(a,i,a.size)
+            val digits = replaceText(n,".","")
+            val number = parseLong(digits)
+            if (number is Err) return null
+            numerator = number.success*evalScale(9-after(n,".").byteLength())
+            unit = segment(a,0,i)
+        }
+        side = side+1
+    }
+    return unit+decimal(rounded(divide(numerator,denominator*1000000000L),6),0,false,false)
+}
+
+fun showBracedToken(raw: String): String {
+    val a = raw.toCharArray()
+    val i = evalLotStart(a)
+    var shown = showLotNumber(segment(a,0,i))
+    if (i == a.size) return shown
+    val suffix = segment(a,i,a.size)
+    val cost = evalLotPart(suffix,'{')
+    if (cost != null) {
+        val price = if (cost.startsWith("{")) rest(cost,1) else cost.clone()
+        val fixed = price.startsWith("=")
+        val literal = if (fixed) rest(price,1) else price.clone()
+        val converted = if (cost.startsWith("{")) shownTotal(segment(a,0,i),literal) else null
+        if (cost.startsWith("{") && converted == null) return raw.clone()
+        val printed = if (converted == null) showLotNumber(literal) else converted.clone()
+        shown = shown+(if (fixed) " {=" else " {")+printed+"}"
+    }
+    val day = evalLotPart(suffix,'[')
+    if (day != null) {
+        val parts = split(replaceText(replaceText(day,"-","/"),".","/"),"/")
+        var canonical = day.clone()
+        if (parts.size == 3 && parts[0].byteLength() == 4) {
+            val month = if (parts[1].byteLength() == 1) "0"+parts[1] else parts[1].clone()
+            val n = if (parts[2].byteLength() == 1) "0"+parts[2] else parts[2].clone()
+            canonical = parts[0]+"/"+month+"/"+n
+        }
+        shown = shown+" ["+canonical+"]"
+    }
+    val tag = evalLotPart(suffix,'(')
+    if (tag != null) shown = shown+" ("+tag+")"
+    return shown
+}

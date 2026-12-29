@@ -1,0 +1,121 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+fun sequenceKey(id: Long, index: Int): String = "\0seq"+code(id.toString(),index.toString())
+
+fun evalDisplay(x: Value, env: MutableMap<String,Value>): String {
+    if (x.kind == 4) return x.n.toString()
+    if (x.kind == 1) {
+        val s = evalAmountText(x,env,true)
+        return if (s == "") "0" else s
+    }
+    if (x.kind == 9 && x.text == "") return "0"
+    return stringOf(x)
+}
+
+// The environment owns each component so nested sequences keep their
+// numeric values even when their printed form has fewer decimal places.
+fun sequenceValue(items: MutableList<Value>, inout env: MutableMap<String,Value>): Value {
+    // An empty sequence stores no components, so it must not reuse the
+    // ID assigned to the next nonempty sequence.
+    val id = if (items.size == 0) -1L else env.size.toLong()
+    var index = 0
+    var s = "("
+    for (x in items) {
+        if (index > 0) s = s+", "
+        s = s+evalDisplay(x,env)
+        env[sequenceKey(id,index)] = dup(x)
+        index = index+1
+    }
+    return Value(11,s+")",id,unitStyle())
+}
+
+fun evalSequence(raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    var rest = raw.clone()
+    var items: MutableList<Value> = mutableListOf()
+    while (rest != "") {
+        val a = rest.toCharArray()
+        val comma = scanExpression(a,"",true)
+        if (comma.op != ",") {
+            items.add(evalStep("v"+items.size.toString(),rest,&env,depth+1))
+            break
+        }
+        if (items.size >= 256) unsupported("sequence length")
+        items.add(evalStep("v"+items.size.toString(),segment(a,0,comma.at),&env,depth+1))
+        rest = segment(a,comma.at+1,a.size).trim()
+    }
+    // Only a bare trailing comma simplifies a one-element list.
+    if (items.size == 1) return dup(items[0])
+    return sequenceValue(items,&env)
+}
+
+fun sequenceOperation(x: Value, op: String, y: Value, inout env: MutableMap<String,Value>): Value {
+    var parts: MutableList<Value> = mutableListOf()
+    var i = 0
+    while (env.contains(sequenceKey(x.n,i))) {
+        val v = resolve(env,sequenceKey(x.n,i))
+        if (op == "*" && scalar(y) && (scalar(v) || v.kind == 1)) parts.add(evalProduct(v,op,y))
+        else if (op == "+" && y.kind != 11) parts.add(dup(v))
+        else if (op == "+" && y.kind == 11) {
+            val pair = resolve(env,sequenceKey(y.n,i))
+            if (!scalar(v) || !scalar(pair)) unsupported("sequence pair")
+            parts.add(evalProduct(v,op,pair))
+        } else unsupported("sequence operation")
+        i = i+1
+    }
+    if (op == "+" && y.kind != 11) parts.add(dup(y))
+    if (y.kind == 11 && env.contains(sequenceKey(y.n,i))) unsupported("sequence length")
+    return sequenceValue(parts,&env)
+}
+
+// Strict order requires every component to precede its counterpart.
+// Only the right sequence may have extra components.
+fun sequenceTest(a: Value, b: Value, equal: Boolean, env: MutableMap<String,Value>, depth: Int): Boolean {
+    if (depth > 80) unsupported("sequence depth")
+    val left = a.kind == 11
+    val right = b.kind == 11
+    // The caller has already reversed greater-than. A failed leaf must
+    // report the actual comparison, under the outer expression.
+    if (depth > 0) badTypes(if (equal) "==" else "<",a,b,env)
+    if (!left && !right) {
+        if (!equal) return evalLess(a,b,env)
+        if (a.kind == 1 && b.kind == 1) return evalEqual(a,b,env)
+        if (!(scalar(a) && scalar(b)) && !(a.kind == b.kind && (a.kind == 2 || a.kind == 3 || a.kind == 4)))
+            unsupported("sequence equality")
+        return compareValues(a,b) == 0
+    }
+    if (equal && left != right) unsupported("sequence equality")
+    var i = 0
+    while (!left || env.contains(sequenceKey(a.n,i))) {
+        if (right && !env.contains(sequenceKey(b.n,i))) return !left
+        val x = if (left) resolve(env,sequenceKey(a.n,i)) else dup(a)
+        val y = if (right) resolve(env,sequenceKey(b.n,i)) else dup(b)
+        if (!sequenceTest(x,y,equal,env,depth+1)) return false
+        i = i+1
+    }
+    return !equal || !env.contains(sequenceKey(b.n,i))
+}
+
+fun sequenceCompare(a: Value, op: String, b: Value, env: MutableMap<String,Value>): Value {
+    if (op == "==" || op == "!=") return flagValue(sequenceTest(a,b,true,env,0) == (op == "=="))
+    val less = if (op == ">" || op == "<=") sequenceTest(b,a,false,env,0) else sequenceTest(a,b,false,env,0)
+    return flagValue(less == (op == "<" || op == ">"))
+}
+
+// A tuple may also contain strings, dates and nested sequences. Only
+// numeric components are rounded. Leave the original binding untouched.
+fun roundSequence(x: Value, scale: Value, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (depth > 80) unsupported("sequence depth")
+    if (x.kind == 1 || x.kind == 10) return evalNumberFunction("roundto",x,scale)
+    if (x.kind == 9) return balanceOperation("roundto",x,scale,&env)
+    if (x.kind != 11) return dup(x)
+    var parts: MutableList<Value> = mutableListOf()
+    var i = 0
+    while (env.contains(sequenceKey(x.n,i))) {
+        val part = resolve(env,sequenceKey(x.n,i))
+        parts.add(roundSequence(part,scale,&env,depth+1))
+        i = i+1
+    }
+    return sequenceValue(parts,&env)
+}

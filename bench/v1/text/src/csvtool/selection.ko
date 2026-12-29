@@ -1,0 +1,286 @@
+package csvtool
+import koven.text.*
+import wire.markedText
+import pattern.segment
+
+// Match Rust usize on the pinned 64-bit hosts. A failed conversion of a
+// bare field denotes a name. In brackets the same failure is a syntax error.
+fun selectorNumber(s: String): Result<ULong,String> {
+    if (s == "") return Err("cannot parse integer from empty string")
+    val a = s.toCharArray()
+    var i = if (a[0] == '+') 1 else 0
+    if (i == a.size) return Err("invalid digit found in string")
+    var n = 0uL
+    while (i < a.size) {
+        if (a[i] < '0' || a[i] > '9') return Err("invalid digit found in string")
+        val d = (a[i].code-48).toULong()
+        if (n > (18446744073709551615uL-d)/10uL) return Err("number too large to fit in target type")
+        n = n*10uL+d
+        i = i+1
+    }
+    return Ok(n)
+}
+
+class Selector(val name: String, val positional: Boolean, val index: ULong)
+
+fun readSelector(a: Array<Char>, inout i: Int): Selector {
+    val quoted = i < a.size && a[i] == '"'
+    if (quoted) i = i+1
+    val start = i
+    if (quoted) {
+        // Upstream retains both characters of a doubled quote in the name.
+        while (i < a.size) {
+            if (a[i] != '"') i = i+1
+            else if (i+1 < a.size && a[i+1] == '"') i = i+2
+            else break
+        }
+        if (i == a.size) die("Unclosed quote, missing closing \".")
+    } else {
+        while (i < a.size && a[i] != '-' && a[i] != ',' && a[i] != '[') { i = i+1 }
+    }
+    val name = segment(a,start,i)
+    if (quoted) i = i+1
+    if (i < a.size && a[i] == '[') {
+        i = i+1
+        val begin = i
+        while (i < a.size && a[i] != ']') { i = i+1 }
+        val index = segment(a,begin,i)
+        if (i == a.size) die("Unclosed index bracket, missing closing ].")
+        i = i+1
+        val parsed = selectorNumber(index)
+        if (parsed is Err) die("Could not convert '${index}' to an integer: " + parsed.error)
+        return Selector(name,false,parsed.success)
+    }
+    val n = selectorNumber(name)
+    if (n is Ok) return Selector(name,true,n.success)
+    return Selector(name,false,0uL)
+}
+
+fun resolveSelector(t: Table, field: Selector, first: Int, binary: Boolean): Int {
+    val n = field.index
+    val count = t.cols(0)
+    if (field.positional) {
+        if (n == 0uL || n > count.toULong()) die("Selector index ${n} is out of bounds. Index must be >= 1 and <= ${count}.")
+        return n.toInt()-1
+    }
+    borrow val name = field.name
+    if (first == 0) die("Cannot use names ('${name}') in selection with --no-headers set.")
+    // Keep the original spelling for diagnostics, even for private-use scalars.
+    val key = if (binary) markedText(name.toBytes()) else name.clone()
+    var found = 0
+    var i = 0
+    while (i < count) {
+        if (t.get(0,i) == key) {
+            if (n == found.toULong()) return i
+            found = found+1
+        }
+        i = i+1
+    }
+    if (found == 0) die("Selector name '${name}' does not exist as a named header in the given CSV data.")
+    return die("Selector index '${n}' for name '${name}' is out of bounds. Must be >= 0 and <= ${found-1}.")
+}
+
+fun column(t: Table, s: String, first: Int, fallback: Int): Int {
+    if (s == "") return fallback
+    val result = columns(t,s,first)
+    if (result.size != 1) die("can only partition on one column")
+    return result[0]
+}
+
+fun columns(t: Table, spec: String, first: Int): MutableList<Int> = recordColumns(t,spec,first,false)
+
+// Preserve order, repetitions, reversed ranges and quoted delimiters.
+fun recordColumns(t: Table, spec: String, first: Int, binary: Boolean): MutableList<Int> {
+    val plan = parseColumns(spec)
+    return selectedColumns(t,plan,first,binary)
+}
+
+class ColumnRange(val left: Selector, val right: Selector, val open: Boolean, val range: Boolean, val last: Boolean)
+class ColumnPlan(val omit: Boolean, val ranges: MutableList<ColumnRange>)
+
+// xsv parses both command-line selections before resolving either header.
+fun parseColumns(spec: String): ColumnPlan {
+    val omit = spec.startsWith("!")
+    var ranges: MutableList<ColumnRange> = mutableListOf()
+    val a = spec.toCharArray()
+    var i = if (omit) 1 else 0
+    while (i < a.size) {
+        val open = a[i] == '-'
+        val left = if (open) Selector("",true,1uL) else readSelector(a,&i)
+        val range = i < a.size && a[i] == '-'
+        if (range) i = i+1
+        val last = !range || i == a.size || a[i] == ','
+        val right = if (last) Selector("",true,1uL) else readSelector(a,&i)
+        if (i < a.size && a[i] != ',') die("Expected end of field but got '${a[i]}' instead.")
+        ranges.add(ColumnRange(left,right,open,range,last))
+        i = i+1
+    }
+    return ColumnPlan(omit,ranges)
+}
+
+fun selectedColumns(t: Table, plan: ColumnPlan, first: Int, binary: Boolean): MutableList<Int> {
+    var result: MutableList<Int> = mutableListOf()
+    val count = t.cols(0)
+    var i = 0
+    if (plan.ranges.size == 0) {
+        if (plan.omit) return result
+        while (i < count) {
+            result.add(i)
+            i = i+1
+        }
+        return result
+    }
+    for (r in plan.ranges) {
+        var lo = if (r.open) 0 else resolveSelector(t,r.left,first,binary)
+        val hi = if (!r.range) lo else if (!r.last) resolveSelector(t,r.right,first,binary) else if (count == 0) 0 else count-1
+        val step = if (lo <= hi) 1 else -1
+        while (true) {
+            result.add(lo)
+            if (lo == hi) break
+            lo = lo + step
+        }
+    }
+    if (!plan.omit) return result
+    var kept: MutableList<Int> = mutableListOf()
+    i = 0
+    while (i < count) {
+        var found = false
+        for (n in result) {
+            if (n == i) found = true
+        }
+        if (!found) kept.add(i)
+        i = i + 1
+    }
+    return kept
+}
+
+fun fixed(t: Table, o: Options): Int {
+    if (o.has("--length")) return o.amount("--length", 1)
+    var size = 1
+    var i = 0
+    while (i < t.rows()) {
+        var n = t.cols(i)
+        while (n > size && t.get(i, n-1) == "") { n = n - 1 }
+        if (n > size) size = n
+        i = i + 1
+    }
+    return size
+}
+
+fun row(t: Table, i: Int, n: Int): String = buildString { b ->
+    var j = 0
+    while (j < n) {
+        val s = t.get(i, j)
+        if (j > 0) b.append(',')
+        b.append(encode(s, ",", n == 1 && s == ""))
+        j = j + 1
+    }
+}
+
+// Keep the full usize for range checks and diagnostics, even for small tables.
+fun sliceNumber(raw: String, key: String): ULong {
+    val text = if (raw == "") "0" else raw.clone()
+    val value = selectorNumber(text)
+    if (value is Err) die("Could not deserialize '" + text + "' to u64 for '" + key + "'.")
+    return value.success
+}
+
+fun appendSeek(inout b: StringBuilder, t: Table, i: Int, take: ULong, delim: String, dest: String): Unit {
+    val cursor = t.offsets[i]
+    val rows = scanFrom(t.source,cursor.delim,true,'"',-1,true,cursor.start,false)
+    var j = 0
+    val width = t.cols(0)
+    while (j < rows.rows() && j.toULong() < take) {
+        val found = rows.cols(j)
+        if (found != width) {
+            val p = rows.offsets[j]
+            val record = i+j
+            val position = cursor.offset+p.offset
+            joinLengthError(dest,b.toString(),record,p.line,position,found,width)
+        }
+        b.append(joinRow(rows,j,delim,t.cols(0)))
+        b.append('\n')
+        j = j+1
+    }
+}
+
+fun slice(t: Table, o: Options, index: Array<UByte>): String {
+    val first = o.first()
+    val dest = o.option("--output","-")
+    val delim = joinDelimiter(dest)
+    val start = sliceNumber(o.option("--index",o.option("--start","0")),"--start")
+    val end = sliceNumber(o.option("--end","18446744073709551615"),"--end")
+    val len = if (o.has("--index")) 1uL else sliceNumber(o.option("--len","18446744073709551615"),"--len")
+    return buildString { b ->
+        // The original writes the header before validating the range.
+        if (first == 1 && t.rows() > 0) {
+            b.append(joinRow(t,0,delim,t.cols(0)))
+            b.append('\n')
+        }
+        if (o.has("--index") && (o.has("--start") || o.has("--end") || o.has("--len")))
+            joinError(dest,b.toString(),"--index cannot be used with --start, --end or --len")
+        if (o.has("--end") && o.has("--len"))
+            joinError(dest,b.toString(),"--end and --len cannot be used at the same time.")
+        if (o.has("--end") && start > end)
+            joinError(dest,b.toString(),"The end of the range (${end}) must be greater than or\nequal to the start of the range (${start}).")
+        if (index.size != 0 && len != 0uL && start != end) {
+            val total = indexValue(index,index.size-8)
+            val count = if (first == 1 && total > 0uL) total-1uL else total
+            if (start >= count)
+                joinError(dest,b.toString(),"invalid record index ${start} (there are ${count} records)")
+            val slot = start + first.toULong()
+            if (slot >= (index.size/8).toULong())
+                joinError(dest,b.toString(),"failed to fill whole buffer")
+            val pos = indexValue(index,slot.toInt()*8)
+            if (slot >= t.rows().toULong() || pos != t.offsets[slot.toInt()].offset.toULong())
+                joinError(dest,b.toString(),"Index offset does not match input")
+        }
+        // skip(start) discards width errors. Only take(len) propagates them.
+        // Subtract after the lower bound to avoid overflowing start + len.
+        var i = first
+        var skippedLines = 0
+        while (i < t.rows()) {
+            val k = (i-first).toULong()
+            if (k >= end) break
+            if (k >= start) {
+                if (k-start >= len) break
+                // A seek past the reader's first record resets BOM handling.
+                // Reparse the tail: a newly revealed quote can span lines.
+                val cursor = t.offsets[i]
+                if (index.size > 0 && i > 1 && k == start && cursor.reset) {
+                    val take = if (len < end-start) len else end-start
+                    appendSeek(&b,t,i,take,delim,dest)
+                    break
+                }
+                if (index.size > 0 && i > 1 && k == start) skippedLines = cursor.line-1
+                val width = t.cols(0)
+                val found = t.cols(i)
+                if (found != width) {
+                    val line = cursor.line-skippedLines
+                    joinLengthError(dest,b.toString(),i,line,cursor.offset,found,width)
+                }
+                b.append(joinRow(t,i,delim,width))
+                b.append('\n')
+            }
+            i = i+1
+        }
+    }
+}
+
+fun select(t: Table, o: Options, binary: Boolean): String {
+    val cols = recordColumns(t,o.file(0),o.first(),binary)
+    return buildString { b ->
+        var i = 0
+        while (i < t.rows()) {
+            var j = 0
+            while (j < cols.size) {
+                if (j > 0) b.append(',')
+                val value = t.get(i, cols[j])
+                b.append(encode(value, ",", cols.size == 1 && value == ""))
+                j = j + 1
+            }
+            b.append('\n')
+            i = i + 1
+        }
+    }
+}

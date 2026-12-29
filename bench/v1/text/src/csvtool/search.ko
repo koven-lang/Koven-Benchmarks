@@ -1,0 +1,162 @@
+package csvtool
+import koven.text.*
+import pattern.*
+import runes.lower
+import runes.upperRanges
+import runes.scalar
+import runes.width
+import wire.asBytes
+
+// regex-syntax expands at most ten class members, after case folding.
+// A direct range gives a lower bound even for non-ASCII endpoints.
+// Count ASCII members of the isolated class with the existing matcher.
+// For complex Unicode escapes we retain byte search if this bound fits.
+fun classPrefix(body: String, ignore: Boolean): Boolean {
+    if (body.startsWith("[^") || body.contains("\\w") || body.contains("\\W") ||
+        body.contains("\\d") || body.contains("\\D") || body.contains("\\s") ||
+        body.contains("\\S") || body.contains("\\p") || body.contains("\\P")) return false
+    val a = body.toCharArray()
+    if (a.size == 5 && a[1] != '\\' && a[2] == '-' && a[3].code-a[1].code >= 10) return false
+    val cls = compile(body,false,ignore)
+    var count = 0
+    var i = 0
+    while (i < 128) {
+        if (requiresMultiline(cls,Char(i))) {
+            count = count+1
+            if (count > 10) return false
+        }
+        i = i+1
+    }
+    // Unicode 10 simple folding has exactly two non-ASCII members in
+    // ASCII equivalence classes. Use the same mappings for both ranges
+    // and escaped class members. Turkic-only mappings are excluded.
+    if (ignore && count >= 9) {
+        val upper = upperRanges()
+        for (c in "Kſ".toCharArray()) {
+            if (requiresMultiline(cls,Char(lower(c.code,upper)))) count = count+1
+        }
+    }
+    return count <= 10
+}
+
+// regex 1.0.0 can resume after invalid UTF-8 if every branch starts
+// with a literal. Follow capture tags and splits without unrolling loops.
+fun literalPrefix(p: Regex): Boolean {
+    borrow val ops = p.code
+    var pending = mutableListOf(p.entry)
+    var seen = Array<Boolean>(ops.size) { i -> false }
+    while (pending.size > 0) {
+        val pc = pending.removeLast()
+        if (seen[pc]) continue
+        seen[pc] = true
+        val kind = ops[pc].kind
+        val a = ops[pc].a
+        if (kind == 1) continue
+        if (kind == 6 && !"wWdDsSpP".contains(p.source[a+1].toString())) continue
+        if (kind == 5 && classPrefix(segment(p.source,a,ops[pc].end),p.ignore)) continue
+        if (kind == 9) pending.add(a)
+        else if (kind != 10 && kind != 11) return false
+        pending.add(ops[pc].next)
+    }
+    return true
+}
+
+fun boundaryScan(p: Regex): Int {
+    borrow val ops = p.code
+    var boundary = false
+    var end = false
+    var openEnd = false
+    for (op in ops) {
+        if (op.kind == 7 || op.kind == 8) boundary = true
+        if (op.kind == 3) end = true
+        else if (op.kind != 0 && op.kind != 11) {
+            var tail = op.next
+            while (ops[tail].kind == 11) { tail = ops[tail].next }
+            if (tail == 0) openEnd = true
+        }
+    }
+    if (!boundary) return 0
+    val literal = literalPrefix(p)
+    if (!end) return if (literal) 2 else 1
+    // Do not treat a malformed byte as an artificial end anchor.
+    var pc = p.entry
+    while (ops[pc].kind == 10) { pc = ops[pc].next }
+    if (literal || ops[pc].kind == 2) return 0
+    return if (openEnd) 3 else -1
+}
+
+fun binaryMatch(p: Regex, field: String, scan: Int): Boolean {
+    if (scan == 0) return wireMatch(p,field.toCharArray(),0,false,false,false).start >= 0
+    if (scan == 3) {
+        // Only some alternatives are end-anchored. Keep the real end and
+        // reject starts past the first undecodable scalar.
+        val chars = field.toCharArray()
+        val hit = wireMatch(p,chars,0,false,false,false)
+        if (hit.start < 0) return false
+        return decodeUtf8(asBytes(segment(chars,0,hit.start))) is Ok
+    }
+    val data = asBytes(field)
+    if (scan < 0) {
+        // The end-anchored DFA can finish in an ASCII suffix. On non-ASCII
+        // it falls back to the forward scan, which cannot reach the end
+        // of a malformed field. Keep one byte for the boundary's left side.
+        val text = decodeUtf8(data)
+        if (text is Ok) return matches(p,text.success)
+        var start = data.size
+        while (start > 0 && data[start-1].toInt() < 128) { start = start-1 }
+        val suffix = Array<Char>(data.size-start) { j -> Char(data[start+j].toInt()) }
+        return find(p,suffix,1,false,false).start >= 0
+    }
+    // A missing scalar counts as non-word for both \b and \B. No
+    // consuming atom can cross a malformed byte in Unicode mode.
+    var span: MutableList<Char> = mutableListOf()
+    var i = 0
+    while (i < data.size) {
+        val c = scalar(data,i)
+        if (c < 0) {
+            if (scan == 1) break
+            if (span.size > 0 && matches(p,fieldText(span))) return true
+            span.clear()
+        } else span.add(Char(c))
+        i = i+width(c)
+    }
+    return matches(p,fieldText(span))
+}
+
+fun search(t: Table, o: Options, binary: Boolean): String {
+    val pattern = o.file(0)
+    val rich = pattern.contains("\\b") || pattern.contains("\\B")
+    var p = compileMode(pattern,false,o.has("--ignore-case"),false,-1,false,rich)
+    // regex-syntax 0.6 uses Unicode 10. The interval before supplementary
+    // variation selectors has no assigned letters, digits, or word characters.
+    var j = 0
+    while (j < p.classes.size) {
+        if (p.classes[j] > 0x2fa1d && p.classes[j] < 0xe0100) {
+            p.classes[j+2] = 0
+        }
+        j = j+3
+    }
+    val scan = if (binary) boundaryScan(p) else 0
+    val first = o.first()
+    val invert = o.has("--invert-match")
+    val cols = recordColumns(t, o.option("--select", ""), first, binary)
+    return buildString { b ->
+        var i = 0
+        while (i < t.rows()) {
+            var found = false
+            for (j in cols) {
+                val field = t.get(i,j)
+                val hit = if (binary) binaryMatch(p,field,scan) else matches(p,field)
+                if (hit) {
+                    found = true
+                    break
+                }
+            }
+            if (i < first || found != invert) {
+                b.append(row(t,i,t.cols(i)))
+                b.append('\n')
+            }
+            i = i+1
+        }
+    }
+}

@@ -1,0 +1,122 @@
+package ledger
+import koven.text.*
+import pattern.segment
+import runes.space
+
+// Ledger counts tree edges, not tokens. Parentheses preserve a subtree's
+// depth. The first operator beyond the limit points at the next lookahead.
+class ScalarNode(val depth: Int, val value: Value)
+
+fun checkTreeDepth(depth: Int, a: Array<Char>, pos: Int): Unit {
+    if (depth <= 1024) return
+    val end = if (pos < a.size) pos+1 else pos
+    evalParseError("",a,pos,end,"Expression tree depth limit exceeded")
+}
+
+fun reduceScalar(op: Char, inout nodes: MutableList<ScalarNode>, a: Array<Char>, pos: Int, compute: Boolean): Unit {
+    val y = nodes.removeLast()
+    val x = nodes.removeLast()
+    val depth = 1+(if (x.depth > y.depth) x.depth else y.depth)
+    checkTreeDepth(depth,a,pos)
+    val v = if (compute) evalProduct(x.value,op.toString(),y.value) else nothing()
+    nodes.add(ScalarNode(depth,v))
+}
+
+// Iterate long numeric expressions instead of recursing down the left
+// spine. Parse before computing so depth errors precede arithmetic errors.
+// Return null for the full evaluator's other forms, including decimal commas.
+fun scalarChain(a: Array<Char>, compute: Boolean, inout env: MutableMap<String,Value>): Value? {
+    var ops: MutableList<Char> = mutableListOf()
+    var nodes: MutableList<ScalarNode> = mutableListOf()
+    var items: MutableList<Value> = mutableListOf()
+    var statement = 0
+    var previous = 0
+    var deepest = 0
+    var needValue = true
+    var i = 0
+    while (i <= a.size) {
+        val done = i == a.size
+        val c = if (done) ';' else a[i]
+        if (space(c.code)) {
+            i = i+1
+            continue
+        }
+        if (needValue) {
+            if (c == '(') {
+                ops.add(c)
+                i = i+1
+                continue
+            }
+            if (!digit(c)) return null
+            val start = i
+            while (i < a.size && digit(a[i])) { i = i+1 }
+            var comma = false
+            if (i < a.size && a[i] == '.') {
+                i = i+1
+                // A trailing thousands mark followed by a decimal comma
+                // is part of one token. A spaced comma starts a list.
+                if (i+1 < a.size && a[i] == ',' && digit(a[i+1])) {
+                    comma = true
+                    i = i+1
+                }
+                while (i < a.size && digit(a[i])) { i = i+1 }
+            }
+            if (compute) {
+                val token = segment(a,start,i)
+                val number = if (comma) replaceText(token,".,",".") else token.clone()
+                val v = scalarLiteral(number.toCharArray())
+                if (v == null) return null
+                nodes.add(ScalarNode(0,v))
+            } else nodes.add(ScalarNode(0,nothing()))
+            needValue = false
+            continue
+        }
+        if (c != '+' && c != '-' && c != '*' && c != ')' && c != ';' && c != ',') return null
+        if (c == ',' && digit(a[i-1]) && i+1 < a.size && digit(a[i+1])) return null
+        val rank = precedence(c.toString())
+        while (ops.size > 0 && ops[ops.size-1] != '(' && precedence(ops[ops.size-1].toString()) >= rank) {
+            if (nodes.size < 2) return null
+            val op = ops.removeLast()
+            reduceScalar(op,&nodes,a,i,compute)
+        }
+        needValue = c != ')'
+        if (c == ')') {
+            if (ops.size == 0) return null
+            val open = ops.removeLast()
+        } else if (c == ';' || c == ',') {
+            if (ops.size != 0 || nodes.size != 1) return null
+            val node = nodes.removeLast()
+            // Item i (one-based) is under i cons cells, including the last.
+            val level = node.depth+(if (c == ',' || items.size != 0) items.size+1 else 0)
+            checkTreeDepth(level,a,i)
+            if (level > deepest) deepest = level
+            items.add(dup(node.value))
+            if (c == ';') {
+                // The kth semicolon places both adjacent statements at k.
+                checkTreeDepth(statement+(if (previous > deepest) previous else deepest),a,i)
+                if (done) {
+                    if (!compute) return nothing()
+                    if (items.size == 1) return items.removeLast()
+                    return sequenceValue(items,&env)
+                }
+                previous = deepest
+                deepest = 0
+                statement = statement+1
+                items = mutableListOf()
+            }
+        } else ops.add(c)
+        i = i+1
+    }
+    return null
+}
+
+fun evaluateRoot(raw: String, inout env: MutableMap<String,Value>): Value {
+    if (raw.byteLength() > 80) {
+        val a = raw.toCharArray()
+        if (scalarChain(a,false,&env) != null) {
+            val result = scalarChain(a,true,&env)
+            if (result != null) return result
+        }
+    }
+    return evalExpression(raw,&env,0)
+}

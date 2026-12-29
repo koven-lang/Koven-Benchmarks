@@ -1,0 +1,259 @@
+package events
+import koven.io.*
+import koven.text.*
+import koven.time.*
+import koven.system.exitProcess
+
+fun csi(): String = Char(27).toString()+"["
+
+fun hex(c: Int): Int {
+    if (c >= 48 && c <= 57) return c-48
+    if (c >= 97 && c <= 102) return c-87
+    exitProcess(2)
+}
+
+// The host transmits untouched key bytes in one ASCII line. Key decoding,
+// screen state, document editing and save decisions live in Koven.
+fun keys(line: String): Array<UByte> {
+    val a = line.toBytes()
+    if (a.size < 2 || a.size%2 != 0) exitProcess(2)
+    return Array<UByte>((a.size-2)/2) { i -> (hex(a[i*2+2].toInt())*16+hex(a[i*2+3].toInt())).toUByte() }
+}
+
+fun number(s: String): Int {
+    val result = parseInt(s)
+    return when (result) {
+        is Ok -> result.success
+        is Err -> exitProcess(2)
+    }
+}
+
+fun fields(s: String): Array<String> {
+    val r = s.split(" ")
+    return when (r) {
+        is Ok -> r.success
+        is Err -> exitProcess(2)
+    }
+}
+
+class Timer(var remaining: Int, var active: Boolean, var quit: Boolean) {
+    inout fun key(code: Int): Unit {
+        if (code == 113 || code == 3) this.quit = true
+        else if (code == 115) this.active = !this.active
+        else if (code == 114) this.remaining = 5000
+    }
+
+    inout fun tick(): Unit {
+        this.advance(1L)
+    }
+
+    inout fun advance(ms: Long): Unit {
+        if (this.active && this.remaining > 0) {
+            this.remaining = if (ms >= this.remaining.toLong()) 0 else this.remaining-ms.toInt()
+            if (this.remaining == 0) {
+                this.active = false
+                this.quit = true
+            }
+        }
+    }
+
+    borrow fun view(): String {
+        if (this.remaining == 0) return "All done!"
+        val time = duration(this.remaining)
+        if (this.quit) return time.clone()
+        val toggle = if (this.active) "stop" else "start"
+        return "Exiting in "+time+"\r\n\r\ns "+toggle+" • r reset • q quit"
+    }
+}
+
+fun duration(ms: Int): String {
+    if (ms == 0) return "0s"
+    if (ms < 1000) return "${ms}ms"
+    val sec = ms/1000
+    if (ms%1000 == 0) return "${sec}s"
+    val digits = if (ms%100 == 0) 1 else if (ms%10 == 0) 2 else 3
+    val a = (1000+ms%1000).toString()
+    val part = a.sliceBytes(1,1+digits)
+    return when (part) {
+        is Ok -> "${sec}."+part.success+"s"
+        is Err -> exitProcess(2)
+    }
+}
+
+fun trace(events: Array<String>, verbose: Boolean): Unit {
+    var timer = Timer(5000,true,false)
+    for (event in events) {
+        if (timer.quit) break
+        if (event == "tick") timer.tick()
+        else if (event == "q") timer.key(113)
+        else if (event == "s") timer.key(115)
+        else if (event == "r") timer.key(114)
+        else if (event == "ctrl+c") timer.key(3)
+        if (verbose) println("${timer.remaining} ${timer.active} ${timer.quit} "+duration(timer.remaining))
+    }
+    if (!verbose) println("${timer.remaining}")
+}
+
+// In CSI-u, colons separate alternate key codes and key event types.
+fun timerComponent(text: String, index: Int): Int {
+    val split = text.split(":")
+    val parts = when (split) {
+        is Ok -> split.success
+        is Err -> return 0
+    }
+    if (index >= parts.size) return 0
+    val n = parseInt(parts[index])
+    return when (n) {
+        is Ok -> n.success
+        is Err -> 0
+    }
+}
+
+// Match key presses and repeats. Kitty's associated text takes precedence
+// over the key code, including Shift and Ctrl. xterm instead puts the key last.
+fun timerSequence(params: String, finalByte: Int): Int {
+    if (finalByte != 117 && finalByte != 126) return 0
+    val split = params.split(";")
+    val parts = when (split) {
+        is Ok -> split.success
+        is Err -> return 0
+    }
+    if (parts.size == 0) return 0
+    val mods = if (parts.size > 1) parts[1].clone() else "1"
+    if (timerComponent(mods,1) == 3) return 0
+    val flags = timerComponent(mods,0)
+    // Modifiers are one-based. Ignore Num Lock for letter keys.
+    val mask = if (flags > 1) (flags-1) and 127 else 0
+    var key = timerComponent(parts[0],0)
+    if (finalByte == 126) {
+        if (key != 27 || parts.size != 3) return 0
+        key = timerComponent(parts[2],0)
+    } else if (parts.size >= 3 && parts[2] != "" && parts[2] != "0") {
+        // A multi-codepoint string is not a single letter binding.
+        val text = parseInt(parts[2])
+        return when (text) {
+            is Ok -> if (text.success >= 113 && text.success <= 115) text.success else 0
+            is Err -> 0
+        }
+    }
+    if (key == 3 && finalByte == 117 && (mask == 0 || mask == 4)) return 3
+    if ((mask and 63) == 4) {
+        if (key > 127 && finalByte == 117) key = timerComponent(parts[0],2)
+        return if (key == 99) 3 else 0
+    }
+    if (mask == 1 || mask == 64 || mask == 65) {
+        // The default shifted letters are uppercase and do not match.
+        key = timerComponent(parts[0],1)
+    } else if (mask != 0) return 0
+    return if (key >= 113 && key <= 115) key else 0
+}
+
+// The relay can split one key or paste across reads. Keep the prefix, never
+// the pasted payload. Alt keys, SS3 and unknown CSI sequences are not text.
+class TimerInput(var prefix: Int, var params: String, var pasted: Boolean) {
+    inout fun decode(c: Int): Int {
+        if (c == 27) {
+            this.prefix = 1
+            return 0
+        }
+        if (this.prefix == 0) return if (this.pasted) 0 else c
+        if (this.prefix == 1) {
+            this.prefix = if (c == 91 || c == 79) c else 0
+            this.params = ""
+            return 0
+        }
+        // Ctrl+C aborts an incomplete CSI or SS3, but remains data in a paste.
+        if (c == 3) {
+            this.prefix = 0
+            return if (this.pasted) 0 else 3
+        }
+        if (c >= 32 && c <= 63) {
+            if (this.params.byteLength() < 64) this.params = this.params+Char(c).toString()
+            else this.prefix = 79
+            return 0
+        }
+        val isCsi = this.prefix == 91
+        this.prefix = 0
+        if (!isCsi) return 0
+        if (c == 126 && this.params == "200") this.pasted = true
+        else if (c == 126 && this.params == "201") this.pasted = false
+        else if (!this.pasted) return timerSequence(this.params,c)
+        return 0
+    }
+}
+
+fun liveTimer(): Result<Unit,IoError> {
+    var timer = Timer(5000,true,false)
+    var input = TimerInput(0,"",false)
+    var draw = true
+    val start = markNow()
+    var last = 0L
+    var lastKey = 0L
+    var previous = 0L
+    while (true) {
+        val now = start.elapsedNow().inWholeMilliseconds
+        if (draw || now-last >= 16L || timer.quit) {
+            stdout.write(csi()+"H"+csi()+"J"+timer.view())?
+            stdout.flush()?
+            draw = false
+            last = now
+        }
+        if (timer.quit) break
+        val line = stdin.readLine(131072)?
+        if (line == null) break
+        // Key traffic may suppress every idle pulse. Charge elapsed time
+        // before interpreting the key that pauses, resumes or resets us.
+        val elapsed = start.elapsedNow().inWholeMilliseconds
+        timer.advance(elapsed-previous)
+        previous = elapsed
+        if (!timer.quit && line.startsWith("K ")) {
+            if (!input.pasted && elapsed-lastKey >= 50L) input.prefix = 0
+            lastKey = elapsed
+            val data = keys(line)
+            for (c in data) {
+                val code = input.decode(c.toInt())
+                timer.key(code)
+                if (timer.quit) break
+                if (code == 115 || code == 114) draw = true
+            }
+        }
+    }
+    stdout.write("\r\n")?
+    return stdout.flush()
+}
+
+public fun run(args: Array<String>): Result<Unit,IoError> {
+    if (args.size == 0) exitProcess(2)
+    if (args[0] == "kilo" && args.size == 2) return liveEditor(args[1])
+    if (args[0] == "timer-live") return liveTimer()
+    if (args[0] == "countdown") {
+        var timer = Timer(5000,true,false)
+        val start = markNow()
+        var last = 0L
+        while (!timer.quit) {
+            println(timer.view())
+            sleep(1000.milliseconds)
+            val elapsed = start.elapsedNow().inWholeMilliseconds
+            timer.advance(elapsed-last)
+            last = elapsed
+        }
+        println(timer.view())
+        return stdout.flush()
+    }
+    val input = stdin.readLine(1048576)?
+    if (input == null) exitProcess(2)
+    val events = fields(input)
+    if (args[0] == "timer" || args[0] == "timer-trace") trace(events,args[0] == "timer-trace")
+    else if (args[0] == "edit" && args.size == 2) {
+        var state = editor(args[1])
+        for (item in events) {
+            if (item == "save") state.save()
+            else if (item == "backspace") state.backspace()
+            else {
+                for (c in item.toBytes()) { state.insert(c) }
+            }
+        }
+    }
+    else exitProcess(2)
+    return stdout.flush()
+}

@@ -1,0 +1,162 @@
+package csvtool
+import koven.text.*
+import koven.algorithms.*
+import runes.space
+import wire.asBytes
+
+class SortKey(val s: String, val kind: Int, val n: Double, val exact: Long)
+class SortRow(val id: Int, val keys: MutableList<SortKey>, val sign: Int)
+
+fun cmp(a: SortKey, b: SortKey): Int {
+    if (a.kind == 0 || b.kind == 0) return a.kind-b.kind
+    if (a.kind == 3) return if (a.s < b.s) -1 else if (a.s > b.s) 1 else 0
+    if (a.kind == 1 && b.kind == 1) return if (a.exact < b.exact) -1 else if (a.exact > b.exact) 1 else 0
+    return if (a.n < b.n) -1 else if (a.n > b.n) 1 else 0
+}
+
+fun compareKeys(a: MutableList<SortKey>, b: MutableList<SortKey>): Int {
+    var i = 0
+    while (i < a.size) {
+        val c = cmp(a[i], b[i])
+        if (c != 0 || a[i].kind == 0) return c
+        i = i + 1
+    }
+    return 0
+}
+
+fun compareRows(a: SortRow, b: SortRow): Int {
+    val n = compareKeys(a.keys, b.keys)
+    return if (n == 0) a.id - b.id else a.sign * n
+}
+
+fun ordered(t: Table, o: Options, binary: Boolean): String {
+    val first = o.first()
+    val cols = recordColumns(t, o.option("--select", ""), first, binary)
+    val sign = if (o.has("--reverse")) -1 else 1
+    val numeric = o.has("--numeric")
+    var order: MutableList<SortRow> = mutableListOf()
+    var i = first
+    while (i < t.rows()) {
+        var keys: MutableList<SortKey> = mutableListOf()
+        for (j in cols) {
+            val s = t.get(i,j)
+            if (numeric) {
+                val x = sampleValue(s)
+                val kind = if (x.kind == 1 || x.kind == 2) x.kind else 0
+                keys.add(SortKey(s,kind,x.x,x.n))
+            } else if (binary) {
+                // Order the original octets, not the private-use marker scalars.
+                val key = buildString { b ->
+                    for (v in asBytes(s)) { b.append(Char(v.toInt())) }
+                }
+                keys.add(SortKey(key,3,0.0,0L))
+            } else keys.add(SortKey(s,3,0.0,0L))
+        }
+        order.add(SortRow(i,keys,sign))
+        i = i + 1
+    }
+    order.sortWith { x, y -> compareRows(x, y) }
+    val n = t.cols(0)
+    return buildString { b ->
+        if (first == 1 && t.rows() > 0) {
+            b.append(row(t,0,n))
+            b.append('\n')
+        }
+        for (r in order) {
+            b.append(row(t, r.id, n))
+            b.append('\n')
+        }
+    }
+}
+
+// Rust trim follows Unicode White_Space. Koven trim also strips
+// U+001C through U+001F, which are legal CSV data.
+fun trimField(s: String): String {
+    val a = s.toCharArray()
+    var start = 0
+    var end = a.size
+    while (start < end && space(a[start].code)) { start = start + 1 }
+    while (end > start && space(a[end-1].code)) { end = end - 1 }
+    if (start == 0 && end == a.size) return s.clone()
+    return buildString { b ->
+        var i = start
+        while (i < end) {
+            b.append(a[i])
+            i = i + 1
+        }
+    }
+}
+
+class Frequency(val name: String, val count: Int, val priority: Int, val ordinal: Int)
+
+fun frequencies(t: Table, o: Options, col: Int, header: String, delim: String): String {
+    val first = o.first()
+    val limit = o.amount("--limit", 10)
+    val asc = o.has("--asc")
+    val omit = o.has("--no-nulls")
+    val noFold = Array<Int>(0) { i -> 0 }
+    var counts: MutableMap<String, Int> = mutableMapOf()
+    var i = first
+    while (i < t.rows()) {
+        val value = joinPart(t.get(i,col),noFold)
+        if (value != "" || !omit) {
+            val n = counts[value] ?: 0
+            counts[value] = n + 1
+        }
+        i = i + 1
+    }
+    var order: MutableList<Frequency> = mutableListOf()
+    for ((name, n) in counts) {
+        val ordinal = order.size
+        order.add(Frequency(name.clone(), n, if (asc) n else -n, ordinal))
+    }
+    // Rust only compares counts. Keep first-seen order within a tie,
+    // including ties that straddle the limit, even on an unstable sort.
+    order.sortWith { a, b -> if (a.priority == b.priority) a.ordinal-b.ordinal else a.priority-b.priority }
+    val label = encode(header,delim,false)
+    return buildString { b ->
+        var j = 0
+        for (pair in order) {
+            if (limit != 0 && j == limit) break
+            val name = if (pair.name == "") "(NULL)" else encode(pair.name, delim, false)
+            b.append(label)
+            b.append(delim)
+            b.append(name)
+            b.append(delim)
+            b.append(pair.count)
+            b.append('\n')
+            j = j + 1
+        }
+    }
+}
+
+fun frequency(t: Table, o: Options, plan: ColumnPlan): String {
+    val first = o.first()
+    val cols = selectedColumns(t,plan,first,true)
+    val last = t.rows()-1
+    if (last > 0 && t.cols(last) != t.cols(0)) {
+        val pos = t.offsets[last]
+        joinLengthError("-","",last,pos.line,pos.offset,t.cols(last),t.cols(0))
+    }
+    val delim = joinDelimiter(o.option("--output","-"))
+    // xsv zips labels in selector order with tables in source order.
+    // Only the tables use Selection::normal (sorted and deduplicated).
+    var selected = Array<Boolean>(t.cols(0)) { i -> false }
+    // An open range on an empty input has no table to count.
+    for (col in cols) {
+        if (col < selected.size) selected[col] = true
+    }
+    return buildString { b ->
+        b.append("field"+delim+"value"+delim+"count\n")
+        var index = 0
+        var col = 0
+        while (col < selected.size) {
+            if (selected[col]) {
+                val header = if (first == 0) "${index+1}" else t.get(0,cols[index])
+                b.append(frequencies(t,o,col,header,delim))
+                index = index+1
+            }
+            col = col+1
+        }
+    }
+}

@@ -1,0 +1,39 @@
+package ledger
+import koven.text.*
+import pattern.segment
+import runes.space
+
+// The period lexer recognizes calendar names before its own keywords.
+// A recognized period outside dayRange's subset stays unsupported.
+fun periodWord(word: String): Boolean {
+    if (monthNumber(word) != 0 || weekdayIndex(word) >= 0 || unitName(word) != "" || frequency(word) != "") return true
+    return word == "today" || word == "tday" || word == "tomorrow" || word == "tmrw" ||
+        word == "yesterday" || word == "yday" || word == "next" || word == "last" ||
+        word == "this" || word == "since" || word == "from" || word == "until" ||
+        word == "to" || word == "in" || word == "every" || word == "ago" || word == "hence" || word == "bimonthly"
+}
+
+// A digit-led date consumes the entire non-space token, whereas a period
+// word ends at punctuation. Check before evaluating even a skipped branch.
+fun dateTokenProblem(raw: String): String {
+    val a = raw.trim().toCharArray()
+    if (a.size == 0) return "Date specifier does not refer to a starting date"
+    var i = 0
+    if (digit(a[0])) {
+        var separator = false
+        var extra = false
+        while (i < a.size && !space(a[i].code)) {
+            if (a[i] == '/' || a[i] == '-' || a[i] == '.') separator = true
+            else if (!digit(a[i])) extra = true
+            i = i+1
+        }
+        val token = segment(a,0,i)
+        if (separator && (extra || token.byteLength() > 127)) return "Invalid date: "+token
+        return ""
+    }
+    while (i < a.size && (digit(a[i]) || (a[i] >= 'a' && a[i] <= 'z') || (a[i] >= 'A' && a[i] <= 'Z'))) { i = i+1 }
+    if (i == 0) return ""
+    val word = lower(segment(a,0,i))
+    if (periodWord(word)) return ""
+    return "Unexpected date period token '"+word+"'"
+}

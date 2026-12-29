@@ -1,0 +1,213 @@
+package csvtool
+import koven.text.*
+import koven.algorithms.*
+import koven.concurrent.*
+import koven.math.sqrt
+
+value class StatsPlan(val median: Boolean, val mode: Boolean, val distinct: Boolean, val include: Boolean, val first: Int, val tsv: Boolean, val chunk: Int)
+value class Observation(val value: Double, val row: Int, val segment: Int)
+
+// streaming-stats 0.2.0 scans sorted runs and resets on a tie. A later
+// repeated value may then win even when its count is below the tied count.
+fun statsMode(counts: MutableMap<String,Int>): String {
+    var repeated: MutableList<String> = mutableListOf()
+    for ((key, n) in counts) {
+        if (n > 1) repeated.add(key.clone())
+    }
+    repeated.sort()
+    var best = 0
+    var winner = "N/A"
+    for (key in repeated) {
+        borrow val n = counts.requireValue(key)
+        if (n > best) {
+            best = n
+            winner = key.clone()
+        } else if (n == best) {
+            best = 0
+            winner = "N/A"
+        }
+    }
+    return winner
+}
+
+fun summary(t: Table, col: Int, plan: StatsPlan, label: String): String {
+    val delim = if (plan.tsv) "\t" else ","
+    val median = plan.median
+    val mode = plan.mode
+    val distinct = plan.distinct
+    val include = plan.include
+    var counts: MutableMap<String, Int> = mutableMapOf()
+    var values: MutableList<Observation> = mutableListOf()
+    var kind = 0
+    var lo = ""
+    var hi = ""
+    var min = 0.0
+    var max = 0.0
+    var minLength = -1
+    var maxLength = -1
+    var n = 0
+    var sum = 0.0
+    var measured = 0
+    var integerTotal = 0L
+    var integerMin = 0L
+    var integerMax = 0L
+    var mean = 0.0
+    var variance = 0.0
+    var segment = 0
+    var numericPrefix = true
+    var i = plan.first
+    while (i < t.rows()) {
+        val s = t.get(i, col)
+        val x = sampleValue(s)
+        val len = s.byteLength()
+        if (minLength < 0 || len < minLength) minLength = len
+        if (maxLength < len) maxLength = len
+        if (s != "") {
+            if (lo == "" || s < lo) lo = s.clone()
+            if (hi == "" || s > hi) hi = s.clone()
+        }
+        if (x.kind > kind) kind = x.kind
+        // Each indexed worker starts fresh. For a mixed column the upstream
+        // median merges each chunk's numeric prefix, even after promotion to text.
+        if (plan.chunk > 0 && (i-plan.first)%plan.chunk == 0) numericPrefix = true
+        if (x.kind >= 3) numericPrefix = false
+        if (numericPrefix && (s != "" || include)) {
+            // Median parses the original spelling as f64. Range only does
+            // so after promotion to Float, so an earlier integer -0 stays +0.
+            val v = if (x.kind == 1 && x.n == 0L && s.startsWith("-")) -0.0 else x.x
+            if (median && s != "") {
+                if (v != v) segment = i+1
+                values.add(Observation(v,i,segment))
+            }
+            if (kind < 3 && s != "") {
+                val bound = if (kind == 1) x.x else v
+                if (measured == 0 || bound < min) min = bound
+                if (measured == 0 || bound > max) max = bound
+                if (kind == 1) {
+                    if (measured == 0 || x.n < integerMin) integerMin = x.n
+                    if (measured == 0 || x.n > integerMax) integerMax = x.n
+                    integerTotal = integerSum(integerTotal,x.n)
+                    sum = integerTotal.toDouble()
+                } else sum = sum+v
+                measured = measured+1
+            }
+            if (kind < 3) {
+                val prev = variance*n.toDouble()
+                n = n + 1
+                val delta = v - mean
+                mean = mean + delta / n.toDouble()
+                variance = (prev+delta*(v-mean))/n.toDouble()
+            }
+        }
+        if (mode || distinct) {
+            val cnt = (counts[s] ?: 0) + 1
+            counts[s] = cnt
+        }
+        i = i + 1
+    }
+    val typeName = when (kind) {
+        0 -> "NULL"
+        1 -> "Integer"
+        2 -> "Float"
+        else -> "Unicode"
+    }
+    val numeric = kind == 1 || kind == 2
+    var result = encode(label,delim,false) + delim + typeName + delim
+    if (kind == 1) result = result+"${integerTotal}${delim}${integerMin}${delim}${integerMax}"
+    else if (numeric) result = result+statsText(sum)+delim+statsText(min)+delim+statsText(max)
+    else result = result + delim + encode(lo,delim,false) + delim + encode(hi,delim,false)
+    if (minLength == -1) result = result + delim + delim
+    else result = result + "${delim}${minLength}${delim}${maxLength}"
+    if (numeric) result = result + delim + statsText(mean) + delim + statsText(sqrt(variance))
+    else result = result + delim + delim
+    if (median) {
+        result = result + delim
+        if (values.size > 0) {
+            // A NaN is unordered. Keep it before the following run instead
+            // of comparing across it, and preserve equal signed zeroes by row.
+            values.sortWith { x, y ->
+                if (x.segment != y.segment) x.segment-y.segment
+                else if (x.value < y.value) -1 else if (x.value > y.value) 1 else x.row-y.row
+            }
+            val a = values[(values.size-1)/2].value
+            val b = values[values.size/2].value
+            result = result + statsText(if (values.size%2 == 1) a else (a+b)/2.0)
+        }
+    }
+    if (mode) result = result + delim + encode(statsMode(counts),delim,false)
+    if (distinct) result = result + delim + counts.size.toString()
+    return result + "\n"
+}
+
+// A worker receives exactly one owned column. The original seeks into
+// row chunks and merges partial statistics. V1 cannot seek or share a
+// borrowed input, so this version trades a bounded set of copies for
+// parallel work. Results are joined in the order selected by the user.
+fun ownColumn(t: Table, col: Int): Table {
+    var data: MutableList<String> = mutableListOf()
+    var ends: MutableList<Int> = mutableListOf()
+    var i = 0
+    while (i < t.rows()) {
+        data.add(t.get(i,col))
+        ends.add(i+1)
+        i = i+1
+    }
+    return Table(data,ends,mutableListOf(),Array<Char>(0) { j -> Char(0) })
+}
+
+fun launch(own column: Table, plan: StatsPlan, own name: String): Thread<String> =
+    thread(move { return summary(column,0,plan,name) })
+
+fun parallel(t: Table, cols: MutableList<Int>, plan: StatsPlan, limit: Int): String {
+    var tasks: MutableList<Thread<String>> = mutableListOf()
+    var results: MutableList<String> = mutableListOf()
+    var i = 0
+    while (i < cols.size || tasks.size > 0) {
+        while (i < cols.size && tasks.size < limit) {
+            val col = cols[i]
+            val name = if (plan.first == 0) i.toString() else t.field(col,plan.first)
+            val column = ownColumn(t,col)
+            tasks.add(launch(column,plan,name))
+            i = i+1
+        }
+        val job = tasks.removeAt(0)
+        results.add(job.join())
+    }
+    return buildString { b ->
+        for (result in results) { b.append(result) }
+    }
+}
+
+fun stats(t: Table, o: Options): String {
+    val cols = columns(t, o.option("--select", ""), o.first())
+    val all = o.has("--everything")
+    val delim = joinDelimiter(o.option("--output","-"))
+    val indexed = indexedCount(o.file(0),o)
+    if (indexed >= 0 && indexed != t.rows()) die("Index row count differs from input")
+    val jobs = o.amount("--jobs",0)
+    // -j 0 uses a host-dependent CPU count. Only explicit row boundaries
+    // are known here. With fewer records than jobs xsv uses a single chunk.
+    val available = indexed-o.first()
+    val chunk = if (jobs > 1 && available >= jobs) available/jobs else 0
+    val plan = StatsPlan(all || o.has("--median"),all || o.has("--mode"),
+                         all || o.has("--cardinality"),o.has("--nulls"),o.first(),delim == "\t",chunk)
+    val limit = if (jobs == 0) 4 else if (jobs > 32) 32 else jobs
+    val background = indexed > 0 && limit > 1 && cols.size > 1
+    val workers = if (background) parallel(t,cols,plan,limit) else ""
+    return buildString { b ->
+        b.append("field${delim}type${delim}sum${delim}min${delim}max${delim}min_length${delim}max_length${delim}mean${delim}stddev")
+        if (plan.median) b.append("${delim}median")
+        if (plan.mode) b.append("${delim}mode")
+        if (plan.distinct) b.append("${delim}cardinality")
+        b.append('\n')
+        if (background) b.append(workers)
+        else {
+            var selected = 0
+            for (i in cols) {
+                val name = if (plan.first == 0) selected.toString() else t.field(i,plan.first)
+                b.append(summary(t,i,plan,name))
+                selected = selected+1
+            }
+        }
+    }
+}

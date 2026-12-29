@@ -1,0 +1,267 @@
+package logfile
+import binary.*
+import koven.io.*
+import koven.system.exitProcess
+import koven.text.*
+import koven.algorithms.*
+
+fun escaped(a: Array<UByte>, pos: Int, n: Int): String = buildString { b ->
+    var i = pos
+    while (i < pos+n) {
+        val c = a[i].toInt()
+        if (c >= 32 && c <= 126) b.append(Char(c))
+        else {
+            b.append("\\x")
+            b.append(digit(c/16))
+            b.append(digit(c%16))
+        }
+        i = i+1
+    }
+}
+
+fun internalKey(a: Array<UByte>, start: Int, n: Int, table: Boolean): String {
+    if (n < 8 || a[start+n-8].toInt() > 1) {
+        val prefix = if (table) "badkey '" else "(bad)"
+        return prefix+escaped(a,start,n)+(if (table) "'" else "")
+    }
+    val num = little(a,start+n-8,8)
+    val tag = (num and 255uL).toInt()
+    val kind = if (table) (if (tag == 1) "val" else "del") else tag.toString()
+    return "'"+escaped(a,start,n-8)+"' @ ${num shr 8uL} : "+kind
+}
+
+// Parsing failure sticks to this record. A bad batch does not consume the
+// following logical record or suppress earlier puts/deletes.
+class Cursor(var pos: Int, val end: Int, var ok: Boolean) {
+    inout fun varint(a: Array<UByte>): ULong {
+        var result = 0uL
+        var shift = 0
+        while (this.pos < this.end && shift <= 63) {
+            val v = a[this.pos].toULong()
+            this.pos = this.pos+1
+            result = result or ((v and 127uL) shl shift.toULong())
+            if (v < 128uL) return result
+            shift = shift+7
+        }
+        this.ok = false
+        return 0uL
+    }
+
+    inout fun size(a: Array<UByte>): Int {
+        val n = this.varint(a)
+        if (n > 67108864uL) {
+            this.ok = false
+            return 0
+        }
+        return n.toInt()
+    }
+
+    inout fun takePart(a: Array<UByte>): Int {
+        // Length-prefixed slices use GetVarint32, including its five-byte
+        // limit and unsigned truncation. Other record numbers remain 64-bit.
+        val start = this.pos
+        val n = this.varint(a) and 0xffffffffuL
+        if (!this.ok || this.pos-start > 5 || n > (this.end-this.pos).toULong()) {
+            this.ok = false
+            return 0
+        }
+        this.pos = this.pos+n.toInt()
+        return n.toInt()
+    }
+
+    inout fun batchPart(a: Array<UByte>, strict: Boolean): String {
+        val n = this.takePart(a)
+        if (!this.ok) return ""
+        if (strict) return hexText(a,this.pos-n,n)
+        return escaped(a,this.pos-n,n)
+    }
+
+    inout fun internalPart(a: Array<UByte>, strict: Boolean): String {
+        val n = this.takePart(a)
+        if (!this.ok) return ""
+        if (strict) {
+            if (n < 8 || a[this.pos-8] > 1u) this.ok = false
+            return ""
+        }
+        return internalKey(a,this.pos-n,n,false)
+    }
+}
+
+fun checkedWrite(result: Result<Unit,IoError>): Unit {
+    if (result is Err) {
+        report(result.error.description)
+        exitProcess(1)
+    }
+}
+
+fun checkedLine(text: String): Unit {
+    checkedWrite(stdout.write(text+"\n"))
+}
+
+fun batchError(strict: Boolean, message: String): Unit {
+    if (strict) writeError("Corruption: "+message)
+    checkedLine("  error: Corruption: "+message)
+}
+
+fun batch(a: Array<UByte>, offset: Int, inout state: Replay): Unit {
+    if (a.size < 12) {
+        if (state.strict) writeError("Corruption: short WriteBatch")
+        checkedLine("--- offset ${offset}; log record length ${a.size} is too small")
+        return
+    }
+    val sequence = little(a,0,8)
+    if (!state.strict) checkedLine("--- offset ${offset}; sequence ${sequence}")
+    val count = little(a,8,4)
+    // Internal keys reserve eight bits for the value type.
+    if (state.strict && (sequence > 0xffffffffffffffuL || sequence+count > 0x100000000000000uL)) {
+        writeError("Corruption: WriteBatch sequence overflow")
+    }
+    var cursor = Cursor(12,a.size,true)
+    var n = 0
+    while (cursor.pos < a.size) {
+        val tag = a[cursor.pos].toInt()
+        cursor.pos = cursor.pos+1
+        if (tag != 0 && tag != 1) {
+            batchError(state.strict,"unknown WriteBatch tag")
+            return
+        }
+        val key = cursor.batchPart(a,state.strict)
+        val value = if (tag == 1) cursor.batchPart(a,state.strict) else ""
+        if (!cursor.ok) {
+            batchError(state.strict,if (tag == 1) "bad WriteBatch Put" else "bad WriteBatch Delete")
+            return
+        }
+        if (state.strict) {
+            val id = sequence+n.toULong()
+            remember(&state.seen,id,if (tag == 0) key.clone() else key+"="+value)
+            apply(&state.latest,key,value,tag == 0,id)
+        }
+        else if (tag == 1) checkedLine("  put '"+key+"' '"+value+"'")
+        else checkedLine("  del '"+key+"'")
+        n = n+1
+    }
+    if (n.toULong() != count) batchError(state.strict,"WriteBatch has wrong count")
+    // Recovery advances the visible sequence once per complete batch. An
+    // empty batch starting at N still confirms all versions through N-1.
+    if (state.strict && sequence+count > 0uL) {
+        val last = sequence+count-1uL
+        if (last > state.meta.last) state.meta.last = last
+    }
+}
+
+// VersionEdit stores the deleted files in a set ordered by (level, id).
+value class Removed(val level: ULong, val id: ULong)
+
+fun compareFile(a: Removed, b: Removed): Int {
+    if (a.level != b.level) return if (a.level < b.level) -1 else 1
+    if (a.id == b.id) return 0
+    return if (a.id < b.id) -1 else 1
+}
+
+fun deletionList(files: MutableList<Removed>): String {
+    return buildString { builder ->
+        var i = 0
+        for (file in files) {
+            if (i == 0 || compareFile(files[i-1],file) != 0) {
+                builder.append("\n  RemoveFile: ${file.level} ${file.id}")
+            }
+            i = i+1
+        }
+    }
+}
+
+fun edit(a: Array<UByte>, offset: Int, strict: Boolean, inout meta: Descriptor): Unit {
+    var added: MutableList<LiveFile> = mutableListOf()
+    var cursor = Cursor(0,a.size,true)
+    var fields = Array<String>(10) { i -> "" }
+    var comparator = -1
+    var length = 0
+    var removed: MutableList<Removed> = mutableListOf()
+    var message = ""
+    while (cursor.pos < a.size && cursor.ok) {
+        val tag = cursor.size(a)
+        if (!cursor.ok) {
+            message = "invalid tag"
+            break
+        }
+        if (tag == 1) {
+            message = "comparator name"
+            length = cursor.takePart(a)
+            comparator = cursor.pos-length
+        } else if (tag == 2 || tag == 3 || tag == 4 || tag == 9) {
+            val value = cursor.varint(a)
+            if (strict) {
+                if (tag == 2) {
+                    meta.log = value
+                    meta.hasLog = true
+                } else if (tag == 3) meta.hasNext = true
+                else if (tag == 4) {
+                    if (value > 0xffffffffffffffuL) cursor.ok = false
+                    meta.last = value
+                    meta.hasLast = true
+                } else meta.previous = value
+            } else if (tag == 2) {
+                message = "log number"
+                fields[2] = "\n  LogNumber: ${value}"
+            } else if (tag == 3) {
+                message = "next file number"
+                fields[3] = "\n  NextFile: ${value}"
+            } else if (tag == 4) {
+                message = "last sequence number"
+                fields[4] = "\n  LastSeq: ${value}"
+            } else {
+                message = "previous log number"
+                fields[9] = "\n  PrevLogNumber: ${value}"
+            }
+        } else if (tag == 5 || tag == 6 || tag == 7) {
+            val level = cursor.varint(a)
+            if (level >= 7uL) cursor.ok = false
+            if (tag == 5) {
+                message = "compaction pointer"
+                val pointer = cursor.internalPart(a,strict)
+                if (!strict) fields[5] = fields[5]+"\n  CompactPointer: ${level} "+pointer
+            } else {
+                val id = cursor.varint(a)
+                if (tag == 6) {
+                    message = "deleted file"
+                    removed.add(Removed(level,id))
+                } else {
+                    message = "new-file entry"
+                    val size = cursor.varint(a)
+                    val low = cursor.internalPart(a,strict)
+                    val high = cursor.internalPart(a,strict)
+                    if (strict) added.add(LiveFile(level,id,size))
+                    else fields[7] = fields[7]+"\n  AddFile: ${level} ${id} ${size} "+low+" .. "+high
+                }
+            }
+        } else {
+            cursor.ok = false
+            message = "unknown tag"
+        }
+    }
+    if (strict) {
+        if (!cursor.ok) writeError("Corruption: VersionEdit: "+message)
+        if (comparator >= 0 && escaped(a,comparator,length) != "leveldb.BytewiseComparator")
+            writeError("Corruption: unsupported comparator")
+        updateFiles(&meta.live,removed,added)
+        return
+    }
+    if (!cursor.ok) checkedLine("--- offset ${offset}; Corruption: VersionEdit: "+message)
+    else {
+        removed.sortWith { a,b -> compareFile(a,b) }
+        fields[6] = deletionList(removed)
+        var result = "--- offset ${offset}; VersionEdit {"
+        // VersionEdit appends the comparator verbatim, unlike escaped keys.
+        // Wait for a valid edit so a later error suppresses the whole name.
+        if (comparator >= 0) {
+            val start = comparator
+            checkedWrite(stdout.write(result+"\n  Comparator: "))
+            checkedWrite(stdout.writeBytes(Array<UByte>(length) { i -> a[start+i] }))
+            result = ""
+        }
+        for (i in arrayOf(2,9,3,4,5,6,7)) {
+            result = result+fields[i]
+        }
+        checkedWrite(stdout.write(result+"\n}\n"))
+    }
+}

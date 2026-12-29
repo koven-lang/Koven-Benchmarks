@@ -1,0 +1,557 @@
+package ledger
+import koven.io.*
+import koven.text.*
+import koven.system.exitProcess
+import koven.time.systemNow
+import pattern.*
+
+fun die(reason: String): Nothing {
+    val result = stderr.write("Error: "+reason+"\n")
+    if (result is Err) exitProcess(2)
+    exitProcess(1)
+}
+
+fun optionError(option: String, reason: String): Nothing {
+    if (option != "") {
+        val status = stderr.write("While parsing option '"+option+"'\n")
+        if (status is Err) exitProcess(2)
+    }
+    die(reason)
+}
+
+fun unsupported(reason: String): Nothing {
+    val result = stderr.write("unsupported: "+reason+"\n")
+    if (result is Err) exitProcess(2)
+    exitProcess(64)
+}
+
+fun cut(s: String, start: Int, end: Int): String {
+    val result = s.sliceBytes(start,end)
+    return when (result) {
+        is Ok -> result.success
+        is Err -> die("invalid range")
+    }
+}
+
+fun rest(s: String, start: Int): String = cut(s,start,s.byteLength())
+fun drop(s: String, last: Int): String = cut(s,0,s.byteLength()-last)
+fun before(s: String, marker: String): String {
+    val i = s.indexOfBytes(marker)
+    return if (i < 0) s.clone() else cut(s,0,i)
+}
+fun after(s: String, marker: String): String {
+    val i = s.indexOfBytes(marker)
+    return if (i < 0) "" else rest(s,i+marker.byteLength())
+}
+
+fun split(s: String, sep: String): MutableList<String> {
+    val r = s.split(sep)
+    var result: MutableList<String> = mutableListOf()
+    when (r) {
+        is Ok -> {
+            for (p in r.success) { result.add(p.clone()) }
+        }
+        is Err -> die("invalid separator")
+    }
+    return result
+}
+
+fun printText(text: String): Unit {
+    val result = stdout.write(text)
+    if (result is Err) exitProcess(2)
+}
+
+fun integer(text: String): Int {
+    val n = parseInt(text)
+    return when (n) {
+        is Ok -> n.success
+        is Err -> die("invalid number "+text)
+    }
+}
+
+fun get(m: MutableMap<String,String>, k: String): String {
+    if (!m.contains(k)) return ""
+    borrow val v = m.requireValue(k)
+    return v.clone()
+}
+
+class Options(val command: String, val path: String, var flags: MutableMap<String,String>, var filters: MutableList<Filter>,
+              var facts: Facts, var related: MutableMap<Int,Boolean>, var lotStyles: MutableMap<String,Style>,
+              var payees: MutableMap<String,String>, var settlements: MutableMap<String,DecimalPrice>,
+              var actualLots: MutableMap<String,String>) {
+    inout fun prepare(names: MutableMap<String,String>, entries: MutableList<Entry>, styles: MutableMap<String,Style>): Unit {
+        var known = collectLotStyles(entries,styles,wideLotReport(this))
+        // A declared precision overrides extra digits on unrelated postings.
+        if (this.has("lot-total")) {
+            for ((symbol,style) in styles) {
+                if (names.contains(code("format",symbol))) known[symbol.clone()] = style
+            }
+        }
+        this.lotStyles = known
+        if (this.has("--lots-actual")) {
+            val actual = collectActualLots(entries,this)
+            this.actualLots = actual
+        }
+        for ((key,value) in names) {
+            if (key.startsWith(code("payee",""))) this.payees[key.clone()] = value.clone()
+        }
+        if (this.has("--no-aliases")) {
+            val none: MutableMap<String,String> = mutableMapOf()
+            this.filters = queryProgram(this.flags,none)
+        } else this.filters = queryProgram(this.flags,names)
+        val proof = quantify(entries,this.flags,this)
+        this.facts = proof
+        if (this.has("--related") || this.has("--related-all")) this.related = relatedIds(entries,this)
+    }
+    borrow fun opt(k: String): String = get(this.flags,k)
+    borrow fun has(k: String): Boolean = this.opt(k) != ""
+}
+
+fun op(s: String): String {
+    if (s == "bal" || s == "b" || s == "balance") return "bal"
+    if (s == "reg" || s == "r" || s == "register") return "reg"
+    if (s == "period" || s == "select" || s == "source" || s == "echo" || s == "eval") return s.clone()
+    if (s == "xact" || s == "entry" || s == "draft") return "xact"
+    if (s == "budget") return "budget"
+    if (s == "convert") return "convert"
+    if (s == "template") return "template"
+    if (s == "pricesdb") return "pricedb"
+    if (s == "p" || s == "print") return "print"
+    if (s == "accounts" || s == "payees" || s == "commodities" || s == "tags" || s == "csv") return s.clone()
+    if (s == "equity" || s == "cleared" || s == "stats" || s == "prices" || s == "pricedb") return s.clone()
+    unsupported("command "+s)
+}
+
+fun flag(s: String): String {
+    if (s == "--actual-dates") return "--primary-date"
+    if (s == "-E") return "--empty"
+    if (s == "-n") return "--collapse"
+    if (s == "-w") return "--wide"
+    if (s == "-c") return "--current"
+    if (s == "-C") return "--cleared"
+    if (s == "-U") return "--uncleared"
+    if (s == "-r") return "--related"
+    if (s == "-y") return "--date-format"
+    if (s == "--first") return "--head"
+    if (s == "--last") return "--tail"
+    if (s == "-A") return "--average"
+    if (s == "-Q") return "--quarterly"
+    if (s == "-%") return "--percent"
+    if (s == "-J") return "--plot-total"
+    if (s == "-j") return "--plot-amount"
+    if (s == "-P") return "--by-payee"
+    if (s == "-R") return "--real"
+    if (s == "-B" || s == "--cost") return "--basis"
+    if (s == "-G" || s == "--change") return "--gain"
+    if (s == "-V") return "--market"
+    if (s == "-I") return "--price"
+    if (s == "-H") return "--historical"
+    if (s == "-O") return "--quantity"
+    if (s == "--budget-format" || s == "--prices-format" || s == "--pricedb-format" || s == "--balance-format" || s == "--register-format" || s == "--csv-format") return "--format"
+    if (s == "-b") return "--begin"
+    if (s == "-e") return "--end"
+    if (s == "-X") return "--exchange"
+    if (s == "-t") return "--amount"
+    if (s == "-T") return "--total"
+    if (s == "-F") return "--format"
+    if (s == "-f") return "--file"
+    if (s == "-d") return "--display"
+    if (s == "-l") return "--limit"
+    if (s == "-S") return "--sort"
+    if (s == "-s") return "--subtotal"
+    if (s == "-p") return "--period"
+    if (s == "-M") return "--monthly"
+    if (s == "-Y") return "--yearly"
+    if (s == "-D") return "--daily"
+    if (s == "-W") return "--weekly"
+    return s.clone()
+}
+
+fun valued(k: String): Boolean {
+    return k == "--script" || k == "--lot-matching" || k == "--colors" || k == "--bold-if" || k == "--plot-total-format" || k == "--plot-amount-format" || k == "--forecast" || k == "--forecast-while" || k == "--csv-separator" || k == "--time-round" || k == "--period-shift" || k == "--start-of-week" || k == "--decimal-places" || k == "--seed" || k == "--abbrev-len" || k == "--forecast-years" || k == "--input-date-format" || k == "--account" || k == "--payee" || k == "--date" || k == "--payee-rewrite" || k == "--account-rewrite" ||
+        k == "--inject" || k == "--group-by" || k == "--group-title-format" || k == "--pivot" || k == "--pivot-only" || k == "--meta" || k == "--date-width" || k == "--meta-width" || k == "--prepend-width" || k == "--account-width" || k == "--amount-width" || k == "--total-width" || k == "--payee-width" ||
+        k == "--prepend-format" || k == "--append-format" || k == "--unrealized-gains" || k == "--unrealized-losses" || k == "--value-expr" ||
+        k == "--account-value-expr" || k == "--commodity-value-expr" || k == "--datetime-format" || k == "--price-db" || k == "--now" || k == "--columns" || k == "--file" || k == "--depth" ||
+        k == "--format" || k == "--exchange" || k == "--begin" || k == "--end" || k == "--date-format" ||
+        k == "--sort" || k == "--limit" || k == "--display" || k == "--period" ||
+        k == "--head" || k == "--tail" || k == "--amount" || k == "--total" || k == "--display-total"
+}
+
+fun toggle(k: String): Boolean {
+    return k == "--anon" || k == "--ignore-diacritics" || k == "--average" || k == "--deviation" || k == "--percent" || k == "--by-payee" ||
+        k == "--subtotal" || k == "--collapse" || k == "--collapse-if-zero" || k == "--dow" ||
+        k == "--plot-total" || k == "--plot-amount" || k == "--add-budget" || k == "--budget" || k == "--unbudgeted" || k == "--strict-commodity" || k == "--pedantic" || k == "--pedantic-commodity" || k == "--check-payees" || k == "--auto-match" || k == "--rich-data" || k == "--detail" || k == "--invert" || k == "--strict" || k == "--time-report" || k == "--time-colon" || k == "--day-break" || k == "--base" || k == "--related" || k == "--related-all" || k == "--generated" || k == "--group-by-cumulative" || k == "--no-titles" || k == "--dc" || k == "--no-revalued" || k == "--revalued-only" || k == "--revalued" || k == "--gain" || k == "--unrealized" || k == "--unround" || k == "--round" || k == "--market" || k == "--historical" || k == "--immediate" || k == "--price" || k == "--quantity" ||
+        k == "--both-directions" || k == "--latest" || k == "--check-in-file-order" || k == "--verify" || k == "--permissive" || k == "--ignore-assertions" || k == "--no-aliases" || k == "--recursive-aliases" || k == "--primary-date" ||
+        k == "--daily" || k == "--monthly" || k == "--yearly" || k == "--weekly" || k == "--quarterly" ||
+        k == "--lots-actual" || k == "--lots-fifo" || k == "--lots-lifo" || k == "--lots" || k == "--lot-prices" || k == "--lot-dates" || k == "--lot-tags" || k == "--lot-notes" || k == "--args-only" || k == "--empty" || k == "--no-total" || k == "--flat" ||
+        k == "--cleared" || k == "--uncleared" || k == "--pending" ||
+        k == "--effective" || k == "--real" || k == "--actual" || k == "--count" ||
+        k == "--values" || k == "--color" || k == "--force-color" || k == "--no-pager" || k == "--basis" ||
+        k == "--reverse" || k == "--decimal-comma" || k == "--no-rounding" || k == "--explicit"
+}
+
+fun checkNumber(flag: String, key: String, raw: String): Unit {
+    if (key == "--meta" && raw.contains(":")) {
+        checkNumber("","--meta-width",after(raw,":"))
+        return
+    }
+    if (key != "--period-shift" && key != "--depth" && key != "--head" && key != "--tail" &&
+        key != "--columns" && key != "--decimal-places" && key != "--forecast-years" &&
+        key != "--seed" && key != "--abbrev-len" && !key.endsWith("-width")) return
+    val value = if (raw.startsWith("+")) rest(raw,1) else raw.clone()
+    val n = parseInt(value)
+    if (n is Ok && (n.success >= 0 || key.endsWith("-width") || key == "--columns" || key == "--head" || key == "--tail" || key == "--period-shift" || key == "--seed")) return
+    if (flag != "") {
+        val state = stderr.write("While parsing option '"+flag+"'\n")
+        if (state is Err) exitProcess(2)
+    }
+    die("Invalid value for "+key+": "+raw)
+}
+
+// Bare alphanumeric --amount names set the base expression. Compound
+// expressions are applied afterwards, even when given before --dc.
+fun bareAmount(expr: String): Boolean {
+    for (c in expr.toCharArray()) {
+        if (c.code >= 128 || c == '_' || !word(c.code)) return false
+    }
+    return true
+}
+
+fun restrictCurrent(inout flags: MutableMap<String,String>, raw: String): Unit {
+    val day = date(raw,"2030")
+    val prior = get(flags,"--current")
+    if (prior == "" || day < prior) flags["--current"] = day
+}
+
+fun parse(args: Array<String>, scriptLine: Boolean): Options {
+    var flags: MutableMap<String,String> = mutableMapOf()
+    var filters: MutableList<Filter> = mutableListOf()
+    var cmd = ""
+    var path = ""
+    if (args.size == 2 && (args[0] == "balance" || args[0] == "accounts") && !args[1].startsWith("-")) {
+        flags["legacy"] = "true"
+        return Options(op(args[0]),args[1].clone(),flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+    }
+    var i = 0
+    var terms: MutableList<String> = mutableListOf()
+    var overrideBasis = false
+    var overrideAmount = false
+    var revaluing = false
+    // Ledger resolves a leading --current using the first --now anywhere in
+    // the options, then freezes each subsequent bound when it is encountered.
+    var pendingCurrent = false
+    var operands = false
+    var evalFile = ""
+    var valueOptions: MutableList<String> = mutableListOf()
+    // A bundle queues short options in order. Valued options still
+    // consume the next argument, even if that value looks like a bundle.
+    var bundle = arrayOf<Char>()
+    var at = 0
+    while (i < args.size || at < bundle.size) {
+        var arg = ""
+        if (at < bundle.size) {
+            arg = "-"+bundle[at].toString()
+            at = at+1
+        } else {
+            arg = args[i].clone()
+            i = i+1
+        }
+        if (!operands && arg == "--" && (cmd == "eval" || cmd == "xact" ||
+            (cmd == "" && i < args.size && op(args[i]) == "xact"))) {
+            operands = true
+            continue
+        }
+        if (cmd == "convert" && !arg.startsWith("-")) flags["csv-input"] = arg.clone()
+        else if ((cmd == "template" || cmd == "xact") && (operands || !arg.startsWith("-"))) {
+            val prev = get(flags,"draft")
+            flags["draft"] = if (prev == "") arg.clone() else prev+"\0"+arg
+        } else if ((cmd == "period" || cmd == "echo" || cmd == "select") && !arg.startsWith("--") ||
+                   (cmd == "eval" && (operands || !arg.startsWith("-")))) {
+            val prev = get(flags,"expr")
+            flags["expr"] = if (prev == "") arg.clone() else prev+" "+arg
+        } else if (arg.startsWith("-")) {
+            if (!arg.startsWith("--") && arg.byteLength() > 2 && (cmd == "eval" || !arg.contains("="))) {
+                val chars = arg.toCharArray()
+                if (chars.size > 2) {
+                    // Short -f takes the following argv. Neither '=' nor '-'
+                    // is an option in the rest of the short-option bundle.
+                    if (cmd == "eval" && chars[1] == 'f' && (chars[2] == '=' || chars[2] == '-'))
+                        die("Illegal option -"+chars[2].toString())
+                    bundle = chars
+                    at = 1
+                    continue
+                }
+            }
+            val key = flag(before(arg,"="))
+            if (cmd == "eval" && arg == "-") die("illegal option --")
+            if (key == "--no-subtotal") die("Illegal option "+arg)
+            if (key == "--quantity") revaluing = false
+            else if (key == "--market" || key == "--exchange" || key == "--historical" ||
+                     key == "--basis" || key == "--gain" || key == "--revalued") revaluing = true
+            if (key == "--plopen") {
+                if (arg.contains("=")) unsupported("option "+arg)
+                // Both modes use the same (amount, cost) display pair.
+                // --plopen marks it to today's prices, without a quote stream.
+                flags["--gain"] = "true"
+                flags["--plopen"] = "true"
+            } else if (key == "--wide") {
+                if (arg.contains("=")) unsupported("option "+arg)
+                flags["--columns"] = "132"
+            } else if (key == "--current") {
+                if (arg.contains("=")) unsupported("option "+arg)
+                if (flags.contains("--now")) {
+                    val clock = get(flags,"--now")
+                    restrictCurrent(&flags,clock)
+                }
+                else pendingCurrent = true
+            } else if (key == "--no-group-by") flags["--group-by"] = ""
+            else if (key == "--no-color") flags["--color"] = ""
+            else if (valued(key) || key == "--display-account") {
+                var value = after(arg,"=")
+                if (!arg.contains("=")) {
+                    if (i >= args.size && (key == "--lot-matching" || key == "--script"))
+                        optionError(arg,"No argument provided for "+key)
+                    if (i >= args.size && cmd == "eval" && key == "--file")
+                        optionError(arg,"No argument provided for --file")
+                    if (i >= args.size) die("missing value for "+key)
+                    value = args[i].clone()
+                    i = i+1
+                }
+                if ((cmd == "" || cmd == "eval") &&
+                    (key == "--value-expr" || key == "--account-value-expr" || key == "--commodity-value-expr")) {
+                    valueOptions.add(arg+"\0"+value)
+                }
+                if (key == "--script" && value == "") die("No argument provided for --script")
+                if (key == "--lot-matching" && value != "fifo" && value != "lifo" && value != "none")
+                    optionError(arg,"Unknown lot-matching policy '"+value+"': must be 'fifo', 'lifo', or 'none'")
+                if (key == "--time-round") {
+                    val seconds = timeRound(value,arg,"")
+                }
+                if ((key == "--begin" || key == "--end" || key == "--now") && value.contains(":")) {
+                    val expr = replaceText(value,"@"," ")
+                    val time = after(expr," ").trim()
+                    flags[key+"-clock"] = timeOptions(arg,time)
+                    value = before(expr," ")
+                }
+                if (key == "--now" || key == "--end") flags["position-date"] = key.clone()
+                if (key == "--now" && pendingCurrent) {
+                    restrictCurrent(&flags,value)
+                    pendingCurrent = false
+                }
+                if (key == "--amount") {
+                    overrideAmount = false
+                    if (value == "amount") overrideBasis = flags.contains("--basis")
+                }
+                checkNumber(arg,key,value)
+                if (key == "--abbrev-len" || key == "--seed" || key == "--decimal-places") unsupported("option "+key)
+                if (key == "--colors") assignColors(arg,value,&flags)
+                else if (key == "--file") {
+                    if (cmd == "" || cmd == "eval") evalFile = value.clone()
+                    if (path == "") path = value
+                    else {
+                        val previous = get(flags,"extra-files")
+                        flags["extra-files"] = previous+"\0"+value
+                    }
+                } else if ((key == "--account-rewrite" || key == "--payee-rewrite") && flags.contains(key)) {
+                    val old = get(flags,key)
+                    flags[key.clone()] = old+"\0"+value
+                } else flags[key] = value
+            } else if (toggle(key)) {
+                // Like bundled flags, separate interval switches take
+                // effect in argv order, including repeated switches.
+                val interval = frequency(rest(key,2))
+                if (interval != "") flags["interval"] = interval
+                if (key == "--basis") {
+                    overrideBasis = false
+                    overrideAmount = get(flags,"--amount") == "amount"
+                }
+                if (key == "--quantity") overrideBasis = flags.contains("--basis")
+                if (key == "--dc") {
+                    overrideBasis = flags.contains("--basis")
+                    overrideAmount = flags.contains("--amount") && bareAmount(get(flags,"--amount"))
+                }
+                if (key == "--lots-fifo" || key == "--lots-lifo") {
+                    flags["--lot-prices"] = "true"
+                    flags["--lot-dates"] = "true"
+                    flags["lot-order"] = key.clone()
+                }
+                flags[key] = "true"
+            } else if (cmd == "eval" && !arg.startsWith("--")) die("Illegal option "+arg)
+            else unsupported("option "+key)
+        } else if (flags.contains("--script")) continue
+        else if (cmd == "") cmd = op(arg)
+        else terms.add(arg.clone())
+    }
+    // A value expression option is parsed but never evaluated by the
+    // eval precommand. Retain its original spelling for error context.
+    if (cmd == "eval") {
+        flags["--file"] = evalFile
+        for (item in valueOptions) {
+            val option = before(item,"\0")
+            val value = after(item,"\0")
+            if (value == "") optionError(option,"No argument provided for "+before(option,"="))
+            checkEvalSyntax(value,option)
+        }
+    }
+    // --revalued-only does not enable revaluation. A later -O restores
+    // quantities and turns it off, while --no-revalued wins in either order.
+    if (cmd == "reg" && flags.contains("--revalued-only") && !revaluing) {
+        flags["--no-revalued"] = "true"
+        flags["--basis"] = ""
+    }
+    if (cmd == "bal" && flags.contains("--quantity") && !revaluing) flags["--no-revalued"] = "true"
+    // --dc and --basis both replace the balance amount expression.
+    if (cmd == "bal" && overrideBasis) flags["--basis"] = ""
+    if (cmd == "bal" && overrideAmount) flags["--amount"] = ""
+    if (flags.contains("--script")) cmd = "script"
+    // An option-only script line changes the session without drafting.
+    else if (scriptLine && cmd == "" && flags.contains("--lot-matching")) cmd = "xact"
+    queryArgs(terms,&flags)
+    if ((path == "" && cmd != "period" && cmd != "eval" && cmd != "echo") || cmd == "") unsupported("journal and command required")
+    if (path == "-") path = "/dev/stdin"
+    if (pendingCurrent) {
+        val now = systemNow()
+        // The replay runs under TZ=UTC, matching the fixed upstream harness.
+        flags["--current"] = shifted("1970/01/01",(now.epochSeconds / 86400L).toInt())
+    }
+    normalizeRange(&flags)
+    if (cmd == "bal" && flags.contains("--percent")) flags["--no-total"] = "true"
+    if (flags.contains("--plot-total") && flags.contains("--plot-total-format")) flags["--format"] = get(flags,"--plot-total-format")
+    if (flags.contains("--plot-amount") && flags.contains("--plot-amount-format")) flags["--format"] = get(flags,"--plot-amount-format")
+    if (cmd != "eval" && flags.contains("--display-account")) unsupported("option --display-account")
+    if (flags.contains("--display-total") && (cmd != "reg" || get(flags,"--display-total") != "total_expr")) unsupported("option --display-total")
+    if (cmd == "reg" && flags.contains("--format") && readsDisplayTotal(get(flags,"--format")) &&
+        !flags.contains("--total") && !flags.contains("--amount") && !flags.contains("--average") &&
+        !flags.contains("--deviation") && !flags.contains("--percent")) flags["lot-total"] = "true"
+    if (cmd == "select") cmd = selectReport(&flags)
+    return Options(cmd,path,flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+}
+
+public fun run(args: Array<String>): Result<Unit,IoError> {
+    var o = parse(args,false)
+    if (o.has("--anon")) anonymousReport(o.command,o.flags)
+    // The bare identity keeps the default market report, including its
+    // cost basis and display options. Even (amount) is a custom expression.
+    if (scalarMarket(o) && o.opt("--amount") == "amount") o.flags["--amount"] = ""
+    if (o.command == "empty") return stdout.flush()
+    if (o.command == "echo") {
+        println(o.opt("expr"))
+        return stdout.flush()
+    }
+    if (o.command == "period") {
+        periodCommand(o)
+        return stdout.flush()
+    }
+    if (o.command == "eval") {
+        evaluate(o)
+        return stdout.flush()
+    }
+    if (o.has("--reverse")) die("Illegal option --reverse")
+    val pending = arrayOf("--revalued-only","--display","--head","--tail","--sort","--amount","--total")
+    for (key in pending) {
+        if (!o.has(key) || o.command == "reg") continue
+        if (o.command == "bal" && (key == "--display" || key == "--sort" || key == "--total" || key == "--amount")) continue
+        if (o.command == "csv" && key == "--display") continue
+        unsupported(key)
+    }
+    if (o.has("--format") && o.command != "budget" && o.command != "bal" && o.command != "csv" && o.command != "reg" && o.command != "prices" && o.command != "pricedb") unsupported("--format "+o.command)
+    var input = File.readText(o.path,67108864)?
+    if (o.has("--anon")) input = anonymousJournal(input)
+    if (o.has("extra-files")) {
+        val extra = split(o.opt("extra-files"),"\0")
+        for (path in extra) {
+            if (path == "") continue
+            val file = if (path == "-") "/dev/stdin" else path.clone()
+            val data = File.readText(file,67108864)?
+            input = input+"\n"+expandFiles(data,file,0)
+        }
+    }
+    if (o.has("--price-db")) {
+        val file = o.opt("--price-db")
+        val data = File.readText(file,16777216)?
+        input = expandFiles(data,file,0)+"\n"+input
+    }
+    localOptions(input,&o.flags)
+    // A scalar inline price sets a quote at the report terminus. Pass
+    // only the commodity to the existing exchange and display logic.
+    val exchange = o.opt("--exchange")
+    // Keep the open-ended register unpriced. Its sentinel cutoff does
+    // not identify a real day on which to display a first quote.
+    val dated = !plainRegister(o) || o.has("--now") || o.has("--end")
+    if (dated && exchange.contains("=") && !exchange.contains(",") && !exchange.contains(":") && !exchange.contains("!")) {
+        o.flags["inline-price"] = exchange.clone()
+        o.flags["--exchange"] = before(exchange,"=").trim()
+    }
+    var book = journal(input,o)
+    if (book.styles.contains("\0wide")) o.settlements = isolatedSettlements(book,o,o.flags)
+    o.prepare(book.names,book.entries,book.styles)
+    // When no transaction needs collapsing, keep the ordinary register
+    // pipeline, including changes of denomination at the first quote.
+    if (directCollapse(o) && !o.has("--dc") && !repeating(o) && allSingle(book.entries,o)) o.flags["--collapse"] = ""
+    if (o.has("--verify")) verify(book.entries)
+    if (o.command == "convert") return convertFile(book,o)
+    if (o.command == "source") return stdout.flush()
+    if (o.command == "script") return draftScript(&book,o)
+    if (o.command == "xact" || o.command == "template") {
+        var stock = draftStock(book.entries,o)
+        draft(&book,o,&stock)
+        return stdout.flush()
+    }
+    if (o.command == "prices" || o.command == "pricedb") prices(book.rates,book.styles,book.names,o)
+    else if (o.has("--inject")) {
+        val active = injected(book.entries,book.lines,book.names,o,&book.styles)
+        if (wantPrices(o) || o.has("--basis") || o.has("--price")) {
+            val valued = valuedEntries(active,book,o)
+            render(valued,book,o)
+        } else render(active,book,o)
+    } else if (scheduledMarket(o)) {
+        // Generated holdings participate in the same valuation as actuals.
+        val active = scheduled(book.entries,book,o)
+        val valued = valuedEntries(active,book,o)
+        if (projects(o,book.rewrites)) groupedReports(valued,book,o)
+        else report(valued,book,o)
+    } else if (projectedBalance(o) || groupedQuote(o) || (onlyRevaluations(o) && projects(o,book.rewrites))) {
+        // A group owns its opening balance. Valuing first would put
+        // synthetic rows in a separate group named after the adjustment.
+        render(book.entries,book,o)
+    } else if (wantPrices(o) || o.has("--basis") || o.has("--price")) {
+        val valued = valuedEntries(book.entries,book,o)
+        render(valued,book,o)
+    } else render(book.entries,book,o)
+    return stdout.flush()
+}
+
+fun render(entries: MutableList<Entry>, book: Book, o: Options): Unit {
+    if (repeating(o)) {
+        val active = scheduled(entries,book,o)
+        if (projects(o,book.rewrites)) groupedReports(active,book,o)
+        else report(active,book,o)
+    } else if (projects(o,book.rewrites)) groupedReports(entries,book,o)
+    else report(entries,book,o)
+}
+
+fun report(entries: MutableList<Entry>, book: Book, o: Options): Unit {
+    if (o.command == "budget" || o.command == "bal" || o.command == "equity" || o.command == "cleared") {
+        val displayed = balance(entries,book.styles,book.names,o,false,"")
+    } else if (o.command == "reg") register(entries,book,o)
+    else if (o.command == "print") printBook(entries,book.styles,o,book.lines)
+    else if (o.command == "stats") stats(entries,o)
+    else listing(entries,o)
+}
+
+fun verify(entries: MutableList<Entry>): Unit {
+    var id = 0
+    for (e in entries) {
+        if (e.transaction.id != id || e.transaction.date.byteLength() != 10) die("invalid transaction sequence")
+        verifyPosts(e.posts)
+        id = id+1
+    }
+}
+
+fun verifyPosts(posts: MutableList<Posting>): Unit {
+    for (p in posts) {
+        if (p.account == "" || p.units.style.precision < 0 || p.units.style.precision > 9) die("invalid posting")
+    }
+}
+
+fun wantPrices(o: Options): Boolean = o.command == "prices" || o.command == "pricedb" || o.has("--market") || o.has("--exchange") || o.has("--historical") || o.has("--gain")

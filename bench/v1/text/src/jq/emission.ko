@@ -1,0 +1,294 @@
+package jq
+import koven.text.*
+
+// Deliver each value through the remaining pipeline before reading another
+// input. Only the terminal raw string can reject the current record.
+value class Receiver(val node: Int, val env: Int, val source: Int, val next: Int, val secondOperand: Boolean)
+value class RangeInput(val env: Int, val lower: Int, val upper: Int)
+class Emission(var pending: MutableList<Receiver>, var values: MutableList<Int>, var rejected: Boolean,
+               var stopped: Int, var failed: Int, val raw: Boolean, var ranges: MutableList<RangeInput>)
+
+fun finished(p: Pool, out: Emission): Boolean = out.rejected || out.stopped >= 0 || halted(p)
+
+// Each bound can itself be a stream. Keep earlier bounds until the
+// whole downstream pipeline has consumed this value.
+fun rangeArgument(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+                  lower: Int, upper: Int, inout out: Emission): Unit {
+    val pos = if (lower < 0 || arity(t,id) == 1) 0 else if (upper < 0) 1 else 2
+    val at = out.pending.size
+    out.pending.add(Receiver(id,out.ranges.size,x,next,true))
+    out.ranges.add(RangeInput(env,lower,upper))
+    generate(t,argAt(t,id,pos),&p,x,env,at,&out)
+    val frame = out.ranges.removeLast()
+    val removed = out.pending.removeLast()
+}
+
+fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: Emission): Unit {
+    if (v < 0 || out.rejected) return
+    if (next < 0) {
+        if (out.raw && p.kind(v) == 4 && p.text(v).contains(Char(0).toString())) out.rejected = true
+        else out.values.add(v)
+        return
+    }
+    val step = out.pending[next]
+    val id = step.node
+    val env = step.env
+    val tail = step.next
+    val x = step.source
+    // A node-less receiver belongs to IN. Its continuation is the
+    // left filter, or -1 to compare immediately with the saved value.
+    if (id < 0) {
+        if (tail < 0) {
+            if (compare(p,x,v) == 0) out.stopped = next
+        } else if (scalarLiteral(t[tail].kind)) {
+            // Wait for the first right value. Only a literal can switch to
+            // the saved-value receiver without consuming another input.
+            val literal = eval(t,tail,&p,x,env)
+            if (literal.size == 1) {
+                out.pending[next] = Receiver(-1,env,literal[0],-1,false)
+                if (compare(p,literal[0],v) == 0) out.stopped = next
+            }
+        } else {
+            val at = out.pending.size
+            out.pending.add(Receiver(-1,env,v,-1,false))
+            generate(t,tail,&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+            if (p.error >= 0 && (out.failed < 0 || out.failed > next)) out.failed = next
+        }
+        return
+    }
+    val kind = kindAt(t,id)
+    if (kind == "def") {
+        val param = nameAt(t,argAt(t,id,0))
+        val local = p.bind(env,param.clone(),v,-1,-1)
+        generate(t,left(t,id),&p,x,local,tail,&out)
+    } else if (kind == "bind") {
+        val local = destructure(t,right(t,id),&p,v,env)
+        generate(t,t[id].c,&p,x,local,tail,&out)
+    } else if (kind == "if") {
+        generate(t,if (truth(v)) right(t,id) else t[id].c,&p,x,env,tail,&out)
+    } else if (kind == "foreach") {
+        val local = destructure(t,right(t,id),&p,v,env)
+        val updates = eval(t,argAt(t,id,1),&p,x,local)
+        if (updates.size == 0) out.pending[next] = Receiver(id,env,0,tail,false)
+        for (acc in updates) {
+            out.pending[next] = Receiver(id,env,acc,tail,false)
+            if (arity(t,id) == 3) generate(t,argAt(t,id,2),&p,acc,local,tail,&out)
+            else deliver(t,&p,acc,tail,&out)
+            if (finished(p,out)) break
+        }
+    } else if (kind == "each") {
+        for (item in iterate(&p,v)) {
+            deliver(t,&p,item,tail,&out)
+            if (finished(p,out)) break
+        }
+    } else if (kind == "call" && nameAt(t,id) == "select") {
+        if (truth(v)) deliver(t,&p,x,tail,&out)
+    } else if (kind == "call" && nameAt(t,id) == "range") {
+        val bounds = out.ranges[env]
+        if (bounds.lower < 0) rangeArgument(t,id,&p,x,bounds.env,tail,v,-1,&out)
+        else if (bounds.upper < 0 && arity(t,id) == 3) rangeArgument(t,id,&p,x,bounds.env,tail,bounds.lower,v,&out)
+        else {
+            var value = p.n(bounds.lower)
+            val end = p.n(if (bounds.upper < 0) v else bounds.upper)
+            val delta = if (bounds.upper < 0) 1.0 else p.n(v)
+            var count = 0
+            while ((delta > 0.0 && value < end) || (delta < 0.0 && value > end)) {
+                if (count >= 1000000 || value+delta == value) unsupported("range limit")
+                val item = p.num(value)
+                deliver(t,&p,item,tail,&out)
+                if (finished(p,out)) break
+                value = value+delta
+                count = count+1
+            }
+        }
+    } else if (kind == "call" && step.secondOperand) {
+        // Drive this count's stream before requesting another count. A
+        // downstream match can cancel both producers, leaving inputs unread.
+        val count = integer(p,v)
+        if (count > 0) {
+            val at = out.pending.size
+            out.pending.add(Receiver(id,env,count,tail,false))
+            generate(t,argAt(t,id,arity(t,id)-1),&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+            if (out.stopped == at) out.stopped = -1
+        }
+    } else if (kind == "call") {
+        // A bounded receiver stops its own producer only after every
+        // downstream consumer has seen the last permitted value.
+        out.pending[next] = Receiver(id,env,x-1,tail,false)
+        deliver(t,&p,v,tail,&out)
+        if (x == 1 && !finished(p,out)) out.stopped = next
+    } else if (nameAt(t,id) == "and" || nameAt(t,id) == "or") {
+        if (step.secondOperand || truth(v) == (nameAt(t,id) == "or")) {
+            deliver(t,&p,boolean(truth(v)),tail,&out)
+        } else {
+            val at = out.pending.size
+            out.pending.add(Receiver(id,env,x,tail,true))
+            generate(t,right(t,id),&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+        }
+    } else if (nameAt(t,id) == "//") {
+        if (truth(v)) {
+            out.pending[next] = Receiver(id,env,1,tail,false)
+            deliver(t,&p,v,tail,&out)
+        }
+    } else if (nameAt(t,id) == "|") generate(t,right(t,id),&p,v,env,tail,&out)
+    else if (step.secondOperand) {
+        val value = if (kind == "index") index(&p,v,x) else binary(&p,nameAt(t,id),v,x)
+        deliver(t,&p,value,tail,&out)
+    } else {
+        // A Cartesian operator requests its left filter for each right value.
+        val at = out.pending.size
+        out.pending.add(Receiver(id,env,v,tail,true))
+        generate(t,left(t,id),&p,x,env,at,&out)
+        val removed = out.pending.removeLast()
+    }
+    // Errors cross receiver boundaries on their way back to the producer.
+    // A try inside that producer cannot handle downstream errors.
+    if (p.error >= 0 && (out.failed < 0 || out.failed > next)) out.failed = next
+}
+
+fun generate(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+             inout out: Emission): Unit {
+    if (id < 0 || x < 0 || finished(p,out)) return
+    if (p.depth >= 512 || p.steps >= 2000000) unsupported("generator limit")
+    p.depth = p.depth+1
+    p.steps = p.steps+1
+    produce(t,id,t[id],&p,x,env,next,&out)
+    p.depth = p.depth-1
+}
+
+fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int, next: Int,
+            inout out: Emission): Unit {
+    if (n.kind == "op" && n.name == ",") {
+        generate(t,n.a,&p,x,env,next,&out)
+        generate(t,n.b,&p,x,env,next,&out)
+        return
+    }
+    // Bindings and conditionals resume on the original input. A pipe
+    // resumes on its result. Subscripts evaluate keys before the base.
+    val alternative = n.kind == "op" && n.name == "//"
+    val cartesian = n.kind == "index" || (n.kind == "op" && precedence(n.name) >= 8)
+    val logical = n.kind == "op" && (n.name == "and" || n.name == "or")
+    if (alternative || cartesian || logical || (n.kind == "op" && n.name == "|") || n.kind == "if" ||
+        n.kind == "each" || n.kind == "foreach" ||
+        (n.kind == "bind" && kindAt(t,n.b) != "alt")) {
+        val sources = if (n.kind == "foreach") eval(t,arg(n,0),&p,x,env)
+                      else one(if (alternative) 0 else x)
+        for (source in sources) {
+            val at = out.pending.size
+            out.pending.add(Receiver(id,env,source,next,false))
+            generate(t,if (cartesian) n.b else n.a,&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+            if (finished(p,out)) break
+            if (alternative && removed.source == 0) generate(t,n.b,&p,x,env,next,&out)
+        }
+        return
+    }
+    if (n.kind == "label") {
+        val label = p.bind(env,"*"+n.name,-1,-1,-1)
+        generate(t,n.a,&p,x,label,next,&out)
+        if (p.special == label) p.special = -1
+        return
+    }
+    if (n.kind == "try") {
+        generate(t,n.a,&p,x,env,next,&out)
+        if (p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > next)) {
+            out.failed = -1
+            val error = p.error
+            p.error = -1
+            generate(t,n.b,&p,error,env,next,&out)
+        }
+        return
+    }
+    if (n.kind == "def") {
+        val local = p.bind(env,signature(n.name,argc(n)),-1,id,env)
+        generate(t,n.b,&p,x,local,next,&out)
+        return
+    }
+    val limited = next >= 0 && !out.pending[next].secondOperand && out.pending[next].node >= 0 &&
+        kindAt(t,out.pending[next].node) == "call" &&
+        nameAt(t,out.pending[next].node) != "select"
+    if (n.kind == "call") {
+        var slot = p.lookup(env,signature(n.name,argc(n)))
+        if (slot >= 0 && p.value(slot) == -3) slot = p.closure(slot)
+        if (slot >= 0) {
+            val code = p.function(slot)
+            if (p.value(slot) == -2) {
+                val captured = p.closure(slot)
+                generate(t,code,&p,x,captured,next,&out)
+            } else if (argc(n) == 1 && nameAt(t,argAt(t,code,0)).startsWith("$")) {
+                // Bind each argument value before requesting another. The body
+                // keeps the caller's input and the definition's lexical scope.
+                val at = out.pending.size
+                out.pending.add(Receiver(code,slot,x,next,false))
+                generate(t,arg(n,0),&p,x,env,at,&out)
+                val removed = out.pending.removeLast()
+            } else {
+                for (local in scopes(t,n,&p,x,env,slot)) {
+                    generate(t,left(t,code),&p,x,local,next,&out)
+                    if (finished(p,out)) break
+                }
+            }
+            return
+        }
+        if (n.name == "select" && argc(n) == 1) {
+            val at = out.pending.size
+            out.pending.add(Receiver(id,env,x,next,false))
+            generate(t,arg(n,0),&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+            return
+        }
+        val firstOnly = n.name == "first" && argc(n) == 1
+        if (firstOnly || (n.name == "limit" && argc(n) == 2)) {
+            val at = out.pending.size
+            out.pending.add(Receiver(id,env,x,next,true))
+            if (firstOnly) {
+                val oneValue = p.int(1)
+                deliver(t,&p,oneValue,at,&out)
+            } else generate(t,arg(n,0),&p,x,env,at,&out)
+            val removed = out.pending.removeLast()
+            return
+        }
+        if (n.name == "range" && argc(n) >= 1 && argc(n) <= 3) {
+            val start = if (argc(n) == 1) p.int(0) else -1
+            rangeArgument(t,id,&p,x,env,next,start,-1,&out)
+            return
+        }
+        // Cancellation can come from IN or a pipeline through a filter.
+        if (n.name == "repeat" && argc(n) == 1) {
+            while (!finished(p,out)) {
+                generate(t,arg(n,0),&p,x,env,next,&out)
+            }
+            return
+        }
+        if (n.name == "inputs" && argc(n) == 0) {
+            while (p.cursor < p.data.size && !finished(p,out)) {
+                val item = consume(&p)
+                deliver(t,&p,item,next,&out)
+            }
+            return
+        }
+    }
+    // A failed fold or collection traversal can leave a provisional
+    // accumulator. Check the error before take could count it as a result.
+    val aggregate = n.kind == "reduce" || (n.kind == "call" &&
+        ((n.name == "last" && argc(n) == 1) || n.name == "isempty" || n.name == "any" ||
+         n.name == "all" || n.name == "IN" || n.name == "add" || n.name == "map" ||
+         n.name == "map_values" || n.name == "with_entries" || n.name == "to_entries" ||
+         n.name == "keys" || n.name == "keys_unsorted" || n.name == "sort" || n.name == "sort_by" ||
+         n.name == "group_by" || n.name == "unique" || n.name == "unique_by" ||
+         n.name == "min" || n.name == "max" || n.name == "min_by" || n.name == "max_by"))
+    val values = if (limited && !aggregate) take(t,id,&p,x,env,out.pending[next].source)
+                 else evaluate(t,id,n,&p,x,env)
+    if (aggregate && p.error >= 0) return
+    // Other filters may already have yielded a prefix before a later error.
+    val pendingError = p.error
+    p.error = -1
+    for (v in values) {
+        deliver(t,&p,v,next,&out)
+        if (finished(p,out)) return
+    }
+    p.error = pendingError
+}

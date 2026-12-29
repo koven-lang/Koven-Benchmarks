@@ -1,0 +1,120 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Session names take priority over top-level definitions, but local
+// parameters and definitions still bind before the session.
+fun fileOption(name: String): Boolean =
+    name == "f" || name == "file" || name == "f_" || name == "file_"
+
+// A top-level definition captures the file option handler, not its text.
+// Only combine literal strings and file reads. No user code runs here.
+// NUL cannot occur in argv and marks a read in the stored text (kind 18).
+fun fileTextBinding(raw: String, env: MutableMap<String,Value>, depth: Int): Value? {
+    if (depth > 80) return null
+    val s = evalArgumentList(raw,depth)
+    if (depth == 0 && env.contains(s)) {
+        val prior = resolve(env,s)
+        if (prior.kind == 18) return prior
+        return null
+    }
+    val chars = s.toCharArray()
+    val split = scanExpression(chars,"",true)
+    if (split.op == "+") {
+        val x = fileTextBinding(segment(chars,0,split.at),env,depth+1)
+        if (x == null) return null
+        val y = fileTextBinding(segment(chars,split.at+1,chars.size),env,depth+1)
+        if (y == null) return null
+        return text(x.text+y.text)
+    }
+    if (split.at < 0 && ((s.startsWith("\"") && s.endsWith("\"")) ||
+                         (s.startsWith("'") && s.endsWith("'")))) return text(literal(s))
+    val member = s.startsWith("options.") || s.startsWith("options().")
+    if (member && env.contains("options")) return null
+    val read = if (member) after(s,".").trim() else s.clone()
+    val name = if (read.endsWith("()")) drop(read,2).trim() else read.clone()
+    if (fileOption(name)) return text("\0")
+    return null
+}
+
+fun sessionName(name: String): Boolean =
+    fileOption(name) || name == "int" || name == "str" || name == "min" || name == "max" ||
+    name == "account" || lotField(name)
+
+// A reference to a builtin without parentheses has no call frame.
+fun bareSession(name: String, env: MutableMap<String,Value>): Value {
+    if (fileOption(name)) return resolve(env,"\0option--file")
+    val root = resolve(env,"\0eval")
+    reportEvalError("While evaluating value expression:\n  "+showNode(root.text,0,"#",false)+"\n")
+    evalFrames(env)
+    die("Too few arguments to function")
+}
+
+// The option only stores the spelling for eval. It does not open a file.
+// The hidden context argument belongs in diagnostics, not the source path.
+fun evalFileOption(name: String, raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    var args = pendingArgs(evalArgumentList(raw,depth))
+    if (args.size == 0) return resolve(env,"\0option--file")
+    args.insertAt(0,text("?expr"))
+    val old = pushEvalCall(name,args,&env)
+    if (args.size != 2) {
+        evalProblem(env)
+        evalFrames(env)
+        die("Too many arguments provided for --file")
+    }
+    val value = evalStep("a0",args[1].text,&env,depth+1)
+    env["\0frames"] = old
+    if (value.kind == 13 || value.kind == 14) {
+        args[1] = dup(value)
+        val previous = pushEvalCall(name,args,&env)
+        evalProblem(env)
+        reportEvalError("While converting "+stringOf(value)+":\n")
+        evalFrames(env)
+        val source = if (value.kind == 13) "an expr" else "a scope"
+        die("Cannot convert "+source+" to a string")
+    }
+    val spelling = builtin("str",value,nothing(),env)
+    env["\0option--file"] = spelling
+    return flagValue(true)
+}
+
+fun evalSessionCall(name: String, raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (fileOption(name)) return evalFileOption(name,raw,&env,depth)
+    // Parenthesized comma lists still supply separate, lazy arguments.
+    val tail = evalArgumentList(raw,depth)
+    val args = builtinArgs(name,tail,&env,depth)
+    if (lotField(name)) return evalLot(name,args,&env)
+    if (args.size == 0) evalBuiltinError(name,"",env,false)
+    checkEvalArguments(name,args,env)
+    if (name == "account") return evalAccount(args,env)
+    if (name == "min" || name == "max") {
+        if (args[0].kind == 0) return dup(args[1])
+        if (args[1].kind == 0) return dup(args[0])
+        // Both session functions compare the second operand to the first.
+        // On ties min keeps the first operand and max keeps the second.
+        val old = pushEvalCall(name,args,&env)
+        badTypes("<",args[1],args[0],env)
+        val less = evalLess(args[1],args[0],env)
+        env["\0frames"] = old
+        return if (less == (name == "min")) dup(args[1]) else dup(args[0])
+    }
+    if (args[0].kind == 14) return evalScopeCall(name,args[0],env)
+    return function(name,args,env)
+}
+
+// Explicit options members bypass same-named locals.
+fun evalMember(raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    val name = before(raw,"(").trim()
+    if (!sessionName(name)) return evalReportOption(raw,env)
+    val bare = !raw.endsWith(")")
+    if (bare && !lotField(name)) return bareSession(name,env)
+    val old = resolve(env,"\0path")
+    env["\0path"] = text(old.text+"r/")
+    val member = if (env.contains("\0member")) resolve(env,"\0member") else nothing()
+    env["\0member"] = text(callFrame(env))
+    val value = if (bare) evalBareLot(name,&env)
+        else evalSessionCall(name,drop(after(raw,"("),1),&env,depth)
+    env["\0member"] = member
+    env["\0path"] = old
+    return value
+}

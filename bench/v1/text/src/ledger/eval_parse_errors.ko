@@ -1,0 +1,137 @@
+package ledger
+import koven.text.*
+import pattern.segment
+import runes.space
+
+// Ledger marks the lookahead in bytes. At EOF the marker line is empty.
+fun evalParseError(option: String, a: Array<Char>, at: Int, end: Int, reason: String): Nothing {
+    val marker = if (at == end) "" else spaces(2+segment(a,0,at).byteLength())+
+        replaceText(spaces(segment(a,at,end).byteLength())," ","^")
+    reportEvalError("While parsing value expression:\n  "+segment(a,0,a.size)+"\n"+marker+"\n")
+    optionError(option,reason)
+}
+
+fun evalLiteralEnd(option: String, a: Array<Char>, start: Int): Int {
+    val c = a[start]
+    val close = if (c == '[') ']' else if (c == '{') '}' else c
+    var i = start+1
+    var quoted = false
+    var braces = 0
+    while (i < a.size) {
+        if (c == '{' && a[i] == '"') quoted = !quoted
+        if (!quoted && c == '{' && a[i] == '{') braces = braces+1
+        if (!quoted && a[i] == close) {
+            if (braces == 0) return i+1
+            braces = braces-1
+        }
+        if (a[i] == '\\') i = i+1
+        i = i+1
+    }
+    if (c != '/') evalParseError(option,a,0,0,"Missing '"+close.toString()+"'")
+    if (i > a.size) evalParseError(option,a,0,0,"Unexpected '\\' at end of pattern")
+    evalParseError(option,a,0,0,"Expected '/' at end of pattern")
+}
+
+// A reserved word inside a bare commodity symbol is not an operator.
+fun evalBare(c: Char): Boolean =
+    !digit(c) && !space(c.code) && !"!\"&'()*+,-./:;<=>?@[]^{}|~".contains(c.toString())
+
+fun evalOperator(token: String): String {
+    if (token == "and" || token == "&&") return "&"
+    if (token == "or" || token == "||") return "|"
+    if (token == "div") return "/"
+    if (token == "not") return "!"
+    if (token == "if" || token == "else" || token == "!" || token == "." || token == ":") return token.clone()
+    if (precedence(token) > 0 && token != ";" && token != "=") return token.clone()
+    return ""
+}
+
+// A short-circuited branch still needs a right operand. Check the original
+// eval source once, before splitting it into subexpressions for evaluation.
+// Keep literals opaque and leave precedence and amount conversion to eval.
+fun checkEvalSyntax(input: String, option: String): Unit {
+    val a = input.toCharArray()
+    var i = 0
+    var depth = 0
+    var queries = 0
+    var pending = ""
+    var prefix = true
+    while (i < a.size) {
+        val start = i
+        val c = a[i]
+        i = i+1
+        if (space(c.code)) continue
+        if (c == '"' || c == '\'' || c == '[' || c == '{' || (prefix && c == '/')) {
+            i = evalLiteralEnd(option,a,start)
+            if (c == '[' && option == "") {
+                val reason = dateTokenProblem(segment(a,start+1,i-1))
+                if (reason != "") evalParseError(option,a,start,if (start == 0) 0 else i,reason)
+            }
+            pending = ""
+            prefix = false
+            continue
+        }
+        if (c == '(') {
+            depth = depth+1
+            if (depth > 128) evalParseError(option,a,start,i,"Expression nesting depth limit exceeded")
+        }
+        if (c == ')') {
+            if (pending != "") evalParseError(option,a,start,i,") operator not followed by argument")
+            if (depth == 0) evalParseError(option,a,if (prefix) i else start,i,"Unexpected expression token ')'")
+            depth = depth-1
+        }
+        if (digit(c)) {
+            while (i < a.size && digit(a[i])) { i = i+1 }
+            var prev = start
+            while (prev > 0 && space(a[prev-1].code)) { prev = prev-1 }
+            var next = i
+            while (next < a.size && space(a[next].code)) { next = next+1 }
+            if (prev > 0 && prev < start && (digit(a[prev-1]) || (prev > 1 && a[prev-1] == '.' && digit(a[prev-2]))) && (next == a.size || a[next] == ')')) {
+                val number = parseLong(segment(a,start,i))
+                if (number is Ok) {
+                    val value = "value '"+number.success.toString()+"'"
+                    val message = if (depth == 0) "Unexpected "+value else "Invalid token '<"+value+">' (wanted ')')"
+                    evalParseError(option,a,start,i,message)
+                }
+            }
+        } else if (evalBare(c)) {
+            // Escaped punctuation belongs to the commodity even at
+            // the start of its name. Do not parse it as an operator.
+            i = start
+            while (i < a.size && evalBare(a[i])) {
+                if (a[i] == '\\' && i+1 < a.size) i = i+1
+                i = i+1
+            }
+            // A dollar prefix needs a quantity. A detached sign fails
+            // during parsing, even in a branch that will never be read.
+            if (option == "" && prefix && c == '$' && i == start+1) {
+                var sign = i
+                while (sign < a.size && space(a[sign].code)) { sign = sign+1 }
+                if (sign < a.size && a[sign] == '-' && !quantityStart(a,sign+1)) {
+                    val pad = if (start == 0) "" else spaces(2+segment(a,0,start).byteLength())
+                    reportEvalError("While parsing value expression:\n  "+input+"\n"+pad+"\n")
+                    die("Invalid char '$'")
+                }
+            }
+        } else if (i < a.size && (precedence(segment(a,start,i+1)) > 0 || (c == '-' && a[i] == '>'))) {
+            i = i+1
+            if (i < a.size && a[i] == '~' && segment(a,start,i) == "==") i = i+1
+        }
+        val token = segment(a,start,i)
+        val op = if (c == '.' && start > 0 && digit(a[start-1])) "" else evalOperator(token)
+        if (pending != "" && (op == "+" || op == "*" || op == ":" || op == "?"))
+            evalParseError(option,a,start,i,op+" operator not followed by argument")
+        if ((op == "!" && !prefix) || (op == ":" && queries == 0)) {
+            val pos = if (op == "!" && i == a.size) i else start
+            evalParseError(option,a,pos,i,"Unexpected expression token '"+op+"'")
+        }
+        if (op == "?") queries = queries+1
+        if (op == ":" && queries > 0) queries = queries-1
+        pending = op.clone()
+        prefix = op != "" || c == '(' || c == ';' || c == ',' || token == "=" || token == "->"
+    }
+    if (pending == "if" || pending == "else") evalParseError(option,a,0,0,"'"+pending+"' keyword not followed by argument")
+    if (pending != "") evalParseError(option,a,0,0,pending+" operator not followed by argument")
+    if (queries > 0) evalParseError(option,a,0,0,"Invalid token '<end of input>' (wanted ':')")
+    if (depth > 0) evalParseError(option,a,0,0,"Invalid token '<end of input>' (wanted ')')")
+}

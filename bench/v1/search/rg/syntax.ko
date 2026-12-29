@@ -1,0 +1,143 @@
+package rg
+import pattern.*
+import wire.*
+import koven.text.*
+
+fun hexDigit(c: Char): Int {
+    if (c >= '0' && c <= '9') return c.code-48
+    if (c >= 'a' && c <= 'f') return c.code-87
+    if (c >= 'A' && c <= 'F') return c.code-55
+    return fatal("invalid hex escape")
+}
+
+// Byte-mode Unicode literals still denote the full UTF-8 sequence.
+// A quantifier belongs to the entire literal, not its last byte.
+fun asByteText(bytes: Array<UByte>): String = buildString { b ->
+    for (v in bytes) { b.append(asByte(v.toInt())) }
+}
+
+fun rawLiteral(c: Char): String {
+    return "(?:" + asByteText(c.toString().toBytes()) + ")"
+}
+
+fun invalidEscape(source: String, start: Int, end: Int, message: String): Nothing {
+    val underline = buildString { b ->
+        var i = 0
+        while (i < end) {
+            b.append(if (i < start) ' ' else '^')
+            i = i+1
+        }
+    }
+    return fatal("regex parse error:\n    (?:"+source+")\n       "+underline+"\nerror: "+message)
+}
+
+// Lower scoped dot-all groups without changing the capture numbering.
+// The grep caller encloses each alternative in a non-capturing group.
+fun grepRegex(source: String, skip: Int, raw: Boolean, allowNul: Boolean): String {
+    val a = source.toCharArray()
+    return buildString { b ->
+        var stack: MutableList<Boolean> = mutableListOf()
+        var depth = 0
+        var dots = false
+        var cls = false
+        var i = skip
+        b.append("(?:")
+        while (i < a.size) {
+            val c = a[i]
+            i = i+1
+            if (raw && c.code >= 128) {
+                if (cls) invalidEscape(source,i-1,i,"Unicode not allowed here")
+                b.append(rawLiteral(c))
+            }
+            else if (c == '\\' && i < a.size) {
+                if (a[i].code >= 128) invalidEscape(source,i-1,i+1,"unrecognized escape sequence")
+                val braced = i+1 < a.size && a[i+1] == '{'
+                if (a[i] == 'x' && i+2 < a.size && !braced) {
+                    val n = hexDigit(a[i+1])*16+hexDigit(a[i+2])
+                    if (!allowNul && n == 0) fatal("NUL byte in pattern requires --text")
+                    if (raw && n >= 128) b.append(asByte(n))
+                    else b.append(segment(a,i-1,i+3))
+                    i = i+3
+                } else if (a[i] == 'U' || a[i] == 'u' || (braced && a[i] == 'x')) {
+                    val digits = if (a[i] == 'u') 4 else 8
+                    val start = if (braced) i+2 else i+1
+                    var end = start
+                    var code = 0
+                    while (end < a.size && (if (braced) a[end] != '}' else end-start < digits)) {
+                        val digit = hexDigit(a[end])
+                        if (code <= 1114111) code = code*16+digit
+                        end = end+1
+                    }
+                    if (end == start || (if (braced) end == a.size else end-start != digits)) fatal("invalid hex escape")
+                    if (code > 1114111 || (code >= 55296 && code <= 57343)) {
+                        invalidEscape(source,start,end,"hexadecimal literal is not a Unicode scalar value")
+                    }
+                    if (raw && code >= 128) {
+                        if (cls) invalidEscape(source,i-1,if (braced) end+1 else end,"Unicode not allowed here")
+                        b.append(rawLiteral(Char(code)))
+                    }
+                    else b.append("\\x{"+segment(a,start,end)+"}")
+                    i = if (braced) end+1 else end
+                } else {
+                    b.append(c)
+                    b.append(a[i])
+                    i = i+1
+                }
+            } else if (!cls && c == '(') {
+                stack.add(dots)
+                depth = depth+1
+                if (i+2 < a.size && a[i] == '?' && (a[i+1] == 's' || a[i+1] == 'm')) {
+                    var j = i+1
+                    while (j < a.size && (a[j] == 's' || a[j] == 'm')) {
+                        if (a[j] == 's') dots = true
+                        j = j+1
+                    }
+                    if (j == a.size || a[j] != ':') fatal("expected scoped modifiers")
+                    b.append("(?:")
+                    i = j+1
+                } else b.append(c)
+            } else if (!cls && c == ')' && depth > 0) {
+                depth = depth-1
+                dots = stack.removeLast()
+                b.append(c)
+            } else if (!cls && c == '.' && dots) b.append("\\p{Any}")
+            else {
+                if (c == '[') cls = true
+                if (c == ']') cls = false
+                b.append(c)
+            }
+        }
+        b.append(')')
+    }
+}
+
+fun grepPattern(source: String, o: Config, ignore: Boolean, literal: Boolean): Regex {
+    var fold = ignore
+    var raw = o.has("no-unicode")
+    var dots = o.has("multiline-dotall")
+    var lines = o.has("multiline")
+    var text = source.clone()
+    if (!literal) {
+        while (text.startsWith("(?i)") || text.startsWith("(?-i)") || text.startsWith("(?-u)") || text.startsWith("(?s)") || text.startsWith("(?m)") || text.startsWith("(?-m)")) {
+            if (text.startsWith("(?-u)")) raw = true
+            if (text.startsWith("(?-m)")) lines = false
+            if (text.startsWith("(?m)")) lines = true
+            if (text.startsWith("(?-i)")) fold = false
+            if (text.startsWith("(?i)")) fold = true
+            if (text.startsWith("(?s)")) dots = true
+            text = cut(text,if (text.startsWith("(?-")) 5 else 4,text.byteLength())
+        }
+        // The stripped modifiers are ASCII. Keep the full source for diagnostics.
+        text = grepRegex(source,source.byteLength()-text.byteLength(),raw,o.has("text") || o.has("null-data"))
+    } else if (raw) text = asByteText(text.toBytes())
+    val delim = if (!lines) -1 else if (o.has("null-data")) 0 else if (o.has("crlf")) 13 else 10
+    val rich = (!o.has("no-unicode") && o.has("word-regexp")) || (!raw && !literal && (text.contains("\\w") || text.contains("\\W") ||
+        text.contains("\\d") || text.contains("\\D") || text.contains("\\b") || text.contains("\\B") ||
+        text.contains("\\p{") || text.contains("\\P{")))
+    val re = compileMode(text,literal,fold,dots,delim,raw,rich)
+    // Limit the payload of the actual compiled program and property tables.
+    // The Rust automata have a different layout, so limits can differ.
+    val size = re.code.size.toLong()*16L + (re.source.size+re.table.size+re.classes.size).toLong()*4L
+    if (size > sizeLimit(o.get("regex-size-limit",""))) fatal("compiled expression exceeds size limit")
+    return re
+}

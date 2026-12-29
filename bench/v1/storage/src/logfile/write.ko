@@ -1,0 +1,149 @@
+package logfile
+import binary.*
+import koven.io.*
+import koven.system.exitProcess
+import koven.text.*
+
+fun writeError(reason: String): Nothing {
+    report(reason)
+    exitProcess(1)
+}
+
+fun nibble(c: Int): Int {
+    if (c >= 48 && c <= 57) return c-48
+    if (c >= 65 && c <= 70) return c-55
+    if (c >= 97 && c <= 102) return c-87
+    return writeError("invalid hex digit")
+}
+
+// Both WriteBatch keys and values have a varint32 byte length.
+fun putSlice(inout body: MutableList<UByte>, a: Array<UByte>, start: Int, end: Int): Unit {
+    if ((end-start)%2 != 0) writeError("odd hex length")
+    var n = (end-start)/2
+    while (n >= 128) {
+        body.add((128+n%128).toUByte())
+        n = n/128
+    }
+    body.add(n.toUByte())
+    var i = start
+    while (i < end) {
+        val hi = nibble(a[i].toInt())
+        val lo = nibble(a[i+1].toInt())
+        body.add((hi*16+lo).toUByte())
+        i = i+2
+    }
+}
+
+fun operation(inout body: MutableList<UByte>, a: Array<UByte>, start: Int, end: Int): Unit {
+    if (a[start] == 68u) {
+        body.add(0u)
+        putSlice(&body,a,start+1,end)
+    } else if (a[start] == 80u) {
+        var eq = start+1
+        while (eq < end && a[eq] != 61u) { eq = eq+1 }
+        if (eq == end) writeError("put requires '='")
+        body.add(1u)
+        putSlice(&body,a,start+1,eq)
+        putSlice(&body,a,eq+1,end)
+    } else writeError("expected P or D")
+}
+
+fun fixed(inout data: MutableList<UByte>, at: Int, width: Int, num: ULong): Unit {
+    var i = 0
+    while (i < width) {
+        data[at+i] = ((num shr (8*i).toULong()) and 255uL).toUByte()
+        i = i+1
+    }
+}
+
+fun addRecord(inout out: MutableList<UByte>, body: MutableList<UByte>): Unit {
+    var pos = 0
+    var first = true
+    while (pos < body.size) {
+        var space = 32768-out.size%32768
+        // Exactly seven bytes means an empty FIRST, not trailer padding.
+        if (space < 7) {
+            while (space > 0) {
+                out.add(0u)
+                space = space-1
+            }
+            space = 32768
+        }
+        val last = body.size-pos <= space-7
+        val n = if (last) body.size-pos else space-7
+        val tag = if (first) (if (last) 1 else 2) else (if (last) 4 else 3)
+        val start = pos
+        val frame = Array<UByte>(n+1) { i -> if (i == 0) tag.toUByte() else body[start+i-1] }
+        val at = out.size
+        if (at > 67108864-7-n) writeError("log exceeds 64 MiB")
+        while (out.size < at+6) { out.add(0u) }
+        fixed(&out,at,4,checksum(frame,0,frame.size).toULong())
+        fixed(&out,at+4,2,n.toULong())
+        for (b in frame) { out.add(b) }
+        first = false
+        pos = pos+n
+    }
+}
+
+fun encodeLog(a: Array<UByte>): Array<UByte> {
+    var out: MutableList<UByte> = mutableListOf()
+    var body: MutableList<UByte> = mutableListOf()
+    var sequence = 1uL
+    var count = 0
+    var start = 0
+    while (start <= a.size) {
+        var next = start
+        while (next < a.size && a[next] != 10u) { next = next+1 }
+        var end = next
+        if (end > start && a[end-1] == 13u) end = end-1
+        if (start < end) {
+            if (count == 0) {
+                while (body.size < 12) { body.add(0u) }
+            }
+            operation(&body,a,start,end)
+            count = count+1
+        }
+        if (count > 0 && (start == end || next == a.size)) {
+            fixed(&body,0,8,sequence)
+            fixed(&body,8,4,count.toULong())
+            addRecord(&out,body)
+            sequence = sequence+count.toULong()
+            body = mutableListOf<UByte>()
+            count = 0
+        }
+        start = next+1
+    }
+    return Array<UByte>(out.size) { i -> out[i] }
+}
+
+// Private directories only. V1 has no exclusive create. A spelling alias can
+// resolve to a dangling link or block the read probe on a named pipe.
+fun newLog(path: String, data: Array<UByte>): Result<Unit,IoError> {
+    val bytes = path.toBytes()
+    var i = bytes.size
+    while (i > 0 && bytes[i-1] != 47u) { i = i-1 }
+    val parent = if (i == 0) "." else field(bytes,0,i)
+    val name = field(bytes,i,bytes.size-i)
+    if (name == "" || name == "." || name == "..") writeError("output file required")
+    val entries = Directory.list(parent,100000)?
+    for (entry in entries) {
+        if (entry.name == name) writeError("output exists")
+        if (entry.kind == DirectoryEntryKind.Symlink || entry.kind == DirectoryEntryKind.Other) {
+            writeError("output directory contains a link or special file")
+        }
+    }
+    val probe = File.readBytes(path,0)
+    val absent = when (probe) {
+        is Ok -> false
+        is Err -> probe.error.kind == IoErrorKind.NotFound
+    }
+    if (!absent) writeError("output exists or cannot be checked")
+    return File.writeBytes(path,data)
+}
+
+public fun write(args: Array<String>): Result<Unit,IoError> {
+    if (args.size != 2) writeError("usage: write script new-log")
+    val script = File.readBytes(args[0],67108864)?
+    val data = encodeLog(script)
+    return newLog(args[1],data)
+}

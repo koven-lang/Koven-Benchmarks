@@ -1,0 +1,24 @@
+package ledger
+import koven.text.*
+
+// Batch eval is a precommand. Even with -f, the session journal contains
+// only its unnamed root. String lookup searches children, while a mask
+// searches the root first. A failed lookup still returns a scope value.
+fun evalAccount(args: MutableList<Value>, env: MutableMap<String,Value>): Value {
+    if (args.size == 0 || (args.size == 1 && args[0].kind == 0))
+        evalCallError(env,"account","",false,"Too few arguments to function")
+    val key = if (args.size == 1 && args[0].kind == 11) resolve(env,sequenceKey(args[0].n,0)) else dup(args[0])
+    if (key.kind == 2) {
+        if (key.text == "" || key.text.startsWith(":"))
+            evalCallError(env,"account",key.text,false,"Account name contains an empty sub-account name")
+    } else if (key.kind != 5) return nothing()
+    val root = key.kind == 5 && accepts(reportMask(key.text,false,env.contains("\0fold")),"")
+    return Value(14,"",if (root) 1L else 0L,unitStyle())
+}
+
+fun evalScopeCall(name: String, scope: Value, env: MutableMap<String,Value>): Value {
+    if (name == "to_boolean") return flagValue(truth(scope))
+    if (name == "str" || name == "to_string")
+        evalCallError(env,name,stringOf(scope),true,"Cannot convert a scope to a string")
+    unsupported("scope argument to "+name)
+}

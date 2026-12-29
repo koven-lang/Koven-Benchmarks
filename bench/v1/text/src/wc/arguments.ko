@@ -1,0 +1,116 @@
+package wc
+import koven.text.*
+import koven.io.*
+
+// Each GNU counting option has a unique initial. Local input hints
+// (--utf8 and --regular-stdin) are recognized only by their full names.
+fun expanded(arg: String): String {
+    if (!arg.startsWith("--") || arg == "--") return arg.clone()
+    val bytes = arg.toBytes()
+    var end = 2
+    while (end < bytes.size && bytes[end].toInt() != 61) { end = end + 1 }
+    if (end == 2) return arg.clone()
+    val cut = arg.sliceBytes(0,end)
+    if (cut is Err) return arg.clone()
+    val key = cut.success
+    val options = arrayOf("--lines","--words","--chars","--bytes","--max-line-length",
+                          "--files0-from","--total","--debug","--version","--help")
+    for (name in options) {
+        if (!name.startsWith(key)) continue
+        if (end == bytes.size) return name.clone()
+        if (name != "--files0-from" && name != "--total")
+            usage("option '"+name+"' doesn't allow an argument")
+        return name+suffix(arg,end)
+    }
+    return arg.clone()
+}
+
+fun totalMode(value: String): String {
+    val modes = arrayOf("auto","always","only","never")
+    var found = ""
+    for (mode in modes) {
+        if (mode.startsWith(value)) {
+            if (found != "") totalError("ambiguous",value)
+            found = mode.clone()
+        }
+    }
+    if (found == "") totalError("invalid",value)
+    return found
+}
+
+fun totalError(reason: String, value: String): Nothing {
+    usage(reason+" argument "+quotedName(value,true)+" for '--total'\n"+
+          "Valid arguments are:\n  - 'auto'\n  - 'always'\n  - 'only'\n  - 'never'")
+}
+
+fun escapedByte(n: Int): String = when (n) {
+    7 -> "\\a"
+    8 -> "\\b"
+    9 -> "\\t"
+    10 -> "\\n"
+    11 -> "\\v"
+    12 -> "\\f"
+    13 -> "\\r"
+    else -> "\\"+(n/64).toString()+(n/8%8).toString()+(n%8).toString()
+}
+
+// Reproduce C-locale file diagnostics. Consecutive nonprinting bytes
+// form one escaped segment, including all bytes of one UTF-8 character.
+fun quotedName(path: String, force: Boolean): String {
+    val bytes = path.toBytes()
+    var quote = force || path == "" || path == "{" || path == "}" || path.startsWith("#") || path.startsWith("~")
+    var simple = true
+    for (byte in bytes) {
+        val n = byte.toInt()
+        if (n < 32 || n >= 127 || n == 34 || n == 36 || n == 96 || n == 92) {
+            simple = false
+            quote = true
+        }
+        else {
+            val ch = Char(n).toString()
+            if (" !&'()*:;<=>?[^|".contains(ch)) quote = true
+            if ("!#&()*;<=>?[^|~{}".contains(ch)) simple = false
+        }
+    }
+    if (!quote) return path.clone()
+    if (simple && path.contains("'")) return "\""+path+"\""
+    return buildString { b ->
+        b.append('\'')
+        var escaped = false
+        for (byte in bytes) {
+            val n = byte.toInt()
+            if (n < 32 || n >= 127) {
+                if (!escaped) b.append("'\$'")
+                b.append(escapedByte(n))
+                escaped = true
+            } else {
+                if (escaped && n != 39) b.append("''")
+                escaped = false
+                if (n == 39) b.append("'\\''")
+                else b.append(Char(n))
+            }
+        }
+        b.append('\'')
+    }
+}
+
+// File.readBytes conflates a missing path and a file in parent position.
+// Only label a parent as a regular file after confirming its directory entry.
+fun readReason(path: String, err: IoError): String {
+    if (err.kind == IoErrorKind.PermissionDenied) return "Permission denied"
+    if (err.kind == IoErrorKind.NotFound) {
+        val bytes = path.toBytes()
+        var i = bytes.size
+        while (i > 0) {
+            i = i-1
+            if (i == 0 || bytes[i].toInt() != 47) continue
+            val prefix = path.sliceBytes(0,i)
+            if (prefix is Ok && fileSize(prefix.success) >= 0L) return "Not a directory"
+        }
+        return "No such file or directory"
+    }
+    val entries = Directory.list(path,0)
+    if (entries is Ok) return "Is a directory"
+    if (entries.error.kind == IoErrorKind.LimitExceeded) return "Is a directory"
+    return err.description.clone()
+}

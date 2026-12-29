@@ -1,0 +1,124 @@
+package ledger
+import koven.text.*
+
+// Only consume a fixation marker next to a lot or cost delimiter. Keep
+// the separator in front of a following balance assertion unchanged.
+fun fixedTradeText(raw: String): String {
+    if (!raw.contains(" =")) return raw.clone()
+    val head = before(raw," =").trim()
+    if (!head.endsWith(" {") && !head.endsWith(" {{")) return fixedTradeMarker(raw)
+    val body = after(raw," =")
+    if (!body.contains("}")) return raw.clone()
+    val tail = after(body,"}")
+    return head+"="+before(body,"}")+"}"+fixedTradeMarker(tail)
+}
+
+fun fixedTradeMarker(raw: String): String {
+    if (!raw.contains(" =")) return raw.clone()
+    val head = before(raw," =")
+    val token = head.trim()
+    if (!token.endsWith("@") && !token.endsWith("(@)") && !token.endsWith("(@@)")) return raw.clone()
+    return head+"="+after(raw," =")
+}
+
+// Base symbol remains the primary key. Only annotated lots receive a date key.
+// With LIFO, dated positions precede undated ones and ties still sort by price.
+fun lotOrder(day: String, o: Options): String {
+    if (o.opt("lot-order") == "--lots-fifo") return day.clone()
+    if (day == "") return "~"
+    return buildString { b ->
+        for (c in day.toCharArray()) {
+            if (digit(c)) b.append(Char(57-(c.code-48)))
+            else b.append(c)
+        }
+    }
+}
+
+// The first posting that established a lot also established which details
+// came from the journal. A later sale can refer to that same lot explicitly.
+fun rememberActual(t: Transaction, posts: MutableList<Posting>, o: Options,
+                   inout actual: MutableMap<String,String>): Unit {
+    for (p in posts) {
+        if (!hasTrade(p.raw) && !hasDetails(p.raw) && !inferredLot(p,o)) continue
+        val lot = details(t,p,o)
+        val key = annotated(p.units.symbol,lot,o,true)
+        if (actual.contains(key)) continue
+        val units = before(tradeText(p.raw)," @")
+        if ((hasTrade(p.raw) || inferredLot(p,o)) && !units.contains(" {") && lot.tag == "") {
+            val day = if (units.contains(" [")) lot.day.clone() else ""
+            actual[key] = annotated(p.units.symbol,Lot(nothing(),false,day,"",""),o,o.command == "print")
+        } else actual[key] = annotated(p.units.symbol,lot,o,o.command == "print")
+    }
+}
+
+fun collectActualLots(entries: MutableList<Entry>, o: Options): MutableMap<String,String> {
+    var actual: MutableMap<String,String> = mutableMapOf()
+    for (entry in entries) {
+        rememberActual(entry.transaction,entry.posts,o,&actual)
+    }
+    return actual
+}
+
+fun wideLotReport(o: Options): Boolean =
+    showLots(o) && (o.command == "reg" || o.command == "bal") && !wantPrices(o) && !o.has("--basis")
+
+// Retain up to nine additional unit-price digits for display and identity.
+fun wideLotText(price: Value, digits: String): String {
+    val style = price.style
+    val value = decimal(price.n,9,style.grouped,style.comma)+digits
+    val pad = if (style.spaced) " " else ""
+    return if (style.prefix) price.text+pad+value else value+pad+price.text
+}
+
+fun justifyTotal(sum: String, first: Value, next: Value, align: Boolean, env: MutableMap<String,Value>): String {
+    var result = ""
+    val rows = sum.lines()
+    for (line in rows) {
+        val width = if (result == "") dup(first) else dup(next)
+        val part = justifyValue(text(line),width,align,false,env)
+        if (result != "") result = result+"\n"
+        result = result+part.text
+    }
+    return result
+}
+
+fun lotTail(n: Long, scale: Long): String {
+    val digits = (scale+n%scale).toString()
+    var extra = rest(digits,1)
+    while (extra.endsWith("0")) { extra = drop(extra,1) }
+    return extra
+}
+
+// Round from the original rational, avoiding a second rounding at nine places.
+fun displayRate(wide: DecimalPrice, precision: Int): DecimalPrice {
+    val shift = wide.style.precision-precision-6
+    var factor = 1L
+    var i = 0
+    while (i < shift) {
+        factor = factor*10L
+        i = i+1
+    }
+    val amount = wide.n/factor+(if (wide.n%factor*2L >= factor) 1L else 0L)
+    val base = wide.basis/factor
+    val scale = if (base < 1000000000L) 1000000000L/base else 1L
+    return DecimalPrice(wide.symbol.clone(),scaledProduct(amount,scale),base*scale,wide.style)
+}
+
+// Unit-price rounding uses the commodity precision at the end of this
+// transaction. Subsequent postings can change display precision only.
+fun rememberTradeScale(posts: MutableList<Posting>, inout styles: MutableMap<String,Style>): Unit {
+    for (p in posts) {
+        if (hasTrade(p.raw)) {
+            val style = priceStyle(styles,p.weight.symbol)
+            styles["\0trade"+p.line.toString()] = style
+        }
+    }
+}
+
+fun pricePrecision(p: Posting, style: Style, o: Options): Int {
+    val scale = o.lotStyles["\0trade"+p.line.toString()] ?: style
+    return scale.precision
+}
+
+fun inputDay(day: String, o: Options): String =
+    if (o.opt("--input-date-format") == "%Y:%m:%d") replaceText(day,":","/") else day.clone()

@@ -1,0 +1,59 @@
+package ledger
+import koven.text.*
+import koven.io.*
+import koven.system.exitProcess
+
+// Report options (including options in the journal) precede directives.
+// Keep regexes compiled once and never match against a replacement.
+class Rewrite(val payee: Boolean, val option: Boolean, val pattern: ReportMask, val replacement: String)
+
+fun rewriteOption(key: String, assignment: String, o: Options, inout rules: MutableList<Rewrite>): Unit {
+    if (!assignment.contains("=")) optionError(key,key+" requires PATTERN=REPLACEMENT")
+    rules.add(Rewrite(key == "--payee-rewrite",true,reportMask(before(assignment,"="),false,o.has("--ignore-diacritics")),after(assignment,"=")))
+}
+
+fun rewriteLine(line: String, no: Int, o: Options, inout rules: MutableList<Rewrite>): Boolean {
+    val key = before(before(line," "),"\t")
+    val option = before(key,"=")
+    if (option == "--account-rewrite" || option == "--payee-rewrite") {
+        val raw = if (line.startsWith(option+"=")) after(line,"=") else rest(line,option.byteLength())
+        rewriteOption(option,unquote(raw.trim()),o,&rules)
+        return true
+    }
+    if (key != "account-rewrite" && key != "payee-rewrite") return false
+    val args = rest(line,key.byteLength()).trim()
+    if (args == "") journalError(o,no,"","Directive '"+key+"' requires an argument")
+    val at = separator(args)
+    if (at < 0) journalError(o,no,"",key+" directive requires a pattern and a replacement")
+    val pattern = reportMask(cut(args,0,at).trim(),false,o.has("--ignore-diacritics"))
+    rules.add(Rewrite(key == "payee-rewrite",false,pattern,rest(args,at).trim()))
+    return true
+}
+
+fun rewritten(value: String, payee: Boolean, rules: MutableList<Rewrite>): String {
+    val target = rewriteTarget(value,payee,rules)
+    return if (target == "") value.clone() else target
+}
+
+fun rewriteTarget(value: String, payee: Boolean, rules: MutableList<Rewrite>): String {
+    if (rules.size == 0) return ""
+    for (option in arrayOf(true,false)) {
+        for (rule in rules) {
+            if (rule.option == option && rule.payee == payee && accepts(rule.pattern,value)) {
+                return rule.replacement.clone()
+            }
+        }
+    }
+    return ""
+}
+
+fun invalidReportAccount(o: Options, line: Int, lines: Array<String>): Nothing {
+    var context = "streamed input:\n"
+    if (o.path != "/dev/stdin" && line > 0 && line <= lines.size) {
+        val source = lines[line-1].clone()
+        context = "\""+o.path+"\", line "+line.toString()+":\n> "+source+"\n"
+    }
+    val result = stderr.write("While handling posting from "+context+"Error: Account name contains an empty sub-account name\n")
+    if (result is Err) exitProcess(2)
+    exitProcess(1)
+}

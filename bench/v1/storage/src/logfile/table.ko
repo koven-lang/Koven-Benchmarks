@@ -1,0 +1,172 @@
+package logfile
+import binary.*
+import koven.text.*
+
+// User keys sort bytewise, with decreasing packed sequence/type for equal
+// keys. Keep the previous entry across data blocks, not across files.
+class BlockScan(var pos: Int, val end: Int, var previous: String, var tag: ULong)
+
+enum class BlockKind { Data, Index, Meta }
+
+fun compressed(a: Array<UByte>, offset: Int, size: Int): BlockData {
+    val codec = a[offset+size].toInt()
+    if (codec == 1) return snappy(a,offset,offset+size)
+    if (codec == 2) return zstd(a,offset,offset+size)
+    return BlockData(arrayOf<UByte>(),"bad block type")
+}
+
+// Every length and offset allowed by the 64 MiB input cap fits four
+// varint bytes. Reject overlong encodings before trusting the result.
+fun tableSize(a: Array<UByte>, inout cursor: Cursor, strict: Boolean): Int {
+    val start = cursor.pos
+    val n = cursor.size(a)
+    if (strict && cursor.pos-start > 1 && (cursor.pos-start > 4 || a[cursor.pos-1] == 0u)) cursor.ok = false
+    return n
+}
+
+// SSTable trailers cover the stored payload followed by its codec byte.
+fun verifyBlock(a: Array<UByte>, offset: Int, size: Int): Unit {
+    val end = offset+size+1
+    if (little(a,end,4).toUInt() != checksum(a,offset,end)) writeError("Corruption: block checksum mismatch")
+}
+
+fun readBlock(a: Array<UByte>, offset: Int, size: Int, kind: BlockKind, inout blocks: BlockScan, inout state: Replay): String {
+    if (offset < 0 || size < 0 || offset > a.size-size-5) return "truncated block read"
+    if (state.strict) verifyBlock(a,offset,size)
+    var status = ""
+    if (a[offset+size].toInt() == 0) status = block(a,a,offset,size,kind,&blocks,&state)
+    else {
+        val decoded = compressed(a,offset,size)
+        if (decoded.problem != "") return decoded.problem.clone()
+        status = block(a,decoded.bytes,0,decoded.bytes.size,kind,&blocks,&state)
+    }
+    // leveldbutil reports iterator failures on stdout after opening the index.
+    if (!state.strict && kind == BlockKind.Index && status != "") {
+        checkedLine("iterator error: Corruption: "+status)
+        return ""
+    }
+    return status
+}
+
+fun extendKey(old: Array<UByte>, shared: Int, a: Array<UByte>, start: Int, fresh: Int): Array<UByte> =
+    Array<UByte>(shared+fresh) { i -> if (i < shared) old[i] else a[start+i-shared] }
+
+fun replayEntry(key: Array<UByte>, a: Array<UByte>, pos: Int, len: Int, inout blocks: BlockScan, inout state: Replay): Unit {
+    val tag = little(key,key.size-8,8)
+    val deleted = (tag and 255uL) == 0uL
+    if (deleted && len != 0) writeError("Corruption: nonempty deletion")
+    val sequence = tag shr 8uL
+    val user = hexText(key,0,key.size-8)
+    if (user < blocks.previous || (user == blocks.previous && tag >= blocks.tag))
+        writeError("Corruption: invalid internal key order")
+    blocks.previous = user.clone()
+    blocks.tag = tag
+    if (sequence > state.meta.last) return
+    val value = hexText(a,pos,len)
+    remember(&state.seen,sequence,if (deleted) user.clone() else user+"="+value)
+    apply(&state.latest,user,value,deleted,sequence)
+}
+
+// The footer points to a restart-compressed index. Its values point to
+// restart-compressed data blocks. Only data block payloads are user values.
+fun block(file: Array<UByte>, a: Array<UByte>, start: Int, size: Int, kind: BlockKind, inout blocks: BlockScan, inout state: Replay): String {
+    if (size < 4) return "bad block contents"
+    val restarts = little(a,start+size-4,4)
+    if (restarts > ((size-4)/4).toULong()) return "bad block contents"
+    if (restarts == 0uL) return if (state.strict) "missing restart" else ""
+    val end = start+size-4-restarts.toInt()*4
+    var restart = end
+    if (state.strict) {
+        if (little(a,end,4) != 0uL) return "bad first restart"
+        if (start == end && (kind == BlockKind.Data || restarts != 1uL)) return "empty block"
+    }
+    var cursor = Cursor(start,end,true)
+    var key = Array<UByte>(0) { i -> 0u.toUByte() }
+    var first = ""
+    while (cursor.pos < end) {
+        val entry = cursor.pos
+        val shared = tableSize(a,&cursor,state.strict)
+        val fresh = tableSize(a,&cursor,state.strict)
+        val len = tableSize(a,&cursor,state.strict)
+        if (!cursor.ok || shared > key.size || fresh+len > end-cursor.pos) return "bad entry in block"
+        if (state.strict && restart < start+size-4 && little(a,restart,4) == (entry-start).toULong()) {
+            if (shared != 0) return "shared restart key"
+            restart = restart+4
+        }
+        key = extendKey(key,shared,a,cursor.pos,fresh)
+        cursor.pos = cursor.pos+fresh
+        if (state.strict && kind != BlockKind.Meta && (key.size < 8 || key[key.size-8].toInt() > 1)) return "bad internal key"
+        if (kind != BlockKind.Data) {
+            var handle = Cursor(cursor.pos,cursor.pos+len,true)
+            val offset = tableSize(a,&handle,state.strict)
+            val bytes = tableSize(a,&handle,state.strict)
+            if (!handle.ok) return "bad block handle"
+            // LevelDB writes contiguous data blocks, then optional filter
+            // blocks. Check coverage so a missing index entry cannot lose rows.
+            if (state.strict) {
+                if (handle.pos != handle.end || offset != blocks.pos || offset > blocks.end-bytes-5) return "bad block extent"
+                blocks.pos = offset+bytes+5
+            }
+            if (kind == BlockKind.Meta) {
+                if (file[offset+bytes] != 0u) return "bad filter block type"
+                verifyBlock(file,offset,bytes)
+            } else {
+                val nested = readBlock(file,offset,bytes,BlockKind.Data,&blocks,&state)
+                if (state.strict && nested != "") return nested
+                if (first == "") first = nested
+            }
+        } else if (state.strict) {
+            replayEntry(key,a,cursor.pos,len,&blocks,&state)
+        } else {
+            val k = internalKey(key,0,key.size,true)
+            val value = escaped(a,cursor.pos,len)
+            checkedLine(k+" => '"+value+"'")
+        }
+        cursor.pos = cursor.pos+len
+    }
+    if (state.strict && start != end && restart != start+size-4) return "bad restart offset"
+    return first
+}
+
+fun readTable(a: Array<UByte>, inout state: Replay): String {
+    if (a.size < 48) return "file is too short to be an sstable"
+    if (little(a,a.size-8,8) != 0xdb4775248b80fb57uL) return "not an sstable (bad magic number)"
+    var footer = Cursor(a.size-48,a.size-8,true)
+    var meta = 0
+    var metaLength = 0
+    if (state.strict) {
+        meta = tableSize(a,&footer,true)
+        metaLength = tableSize(a,&footer,true)
+    } else {
+        val ignoredOffset = footer.varint(a)
+        val ignoredSize = footer.varint(a)
+    }
+    val index = tableSize(a,&footer,state.strict)
+    val len = tableSize(a,&footer,state.strict)
+    if (!footer.ok) return "bad block handle"
+    if (state.strict) {
+        if (meta+metaLength+5 != index || index+len+5 != a.size-48) return "bad footer extent"
+        while (footer.pos < footer.end) {
+            if (a[footer.pos] != 0u) return "bad footer padding"
+            footer.pos = footer.pos+1
+        }
+    }
+    var blocks = BlockScan(0,meta,"",0xffffffffffffffffuL)
+    val status = readBlock(a,index,len,BlockKind.Index,&blocks,&state)
+    if (!state.strict || status != "") return status
+    val metadata = readBlock(a,meta,metaLength,BlockKind.Meta,&blocks,&state)
+    if (metadata != "") return metadata
+    if (blocks.pos != blocks.end) return "unindexed block"
+    return ""
+}
+
+// leveldbutil uses default ReadOptions (no table block CRC verification).
+fun table(a: Array<UByte>): String {
+    var state = replay(false)
+    return readTable(a,&state)
+}
+
+fun restoreTable(a: Array<UByte>, inout state: Replay): Unit {
+    val status = readTable(a,&state)
+    if (status != "") writeError("Corruption: "+status)
+}

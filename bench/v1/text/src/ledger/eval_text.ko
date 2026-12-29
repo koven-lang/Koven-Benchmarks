@@ -1,0 +1,135 @@
+package ledger
+import koven.text.*
+import koven.io.stderr
+import koven.system.exitProcess
+import dates.*
+
+// In eval scope date is the calendar day, while d and value_date are
+// instants. Keep the latter distinct from a user-supplied string.
+fun evalInstant(s: String): Value = Value(12,s.clone(),0L,unitStyle())
+
+fun bindEvalClock(o: Options, inout env: MutableMap<String,Value>): Unit {
+    val today = resolve(env,"today")
+    val time = if (o.has("--now-clock")) o.opt("--now-clock") else "00:00:00"
+    val now = evalInstant(today.text+" "+time)
+    env["date"] = dup(today)
+    env["d"] = dup(now)
+    env["value_date"] = dup(now)
+    env["now"] = now
+}
+
+// After the option terminator a second leading dash is an expression
+// token. Ledger requires parentheses for nested unary minus.
+fun checkEvalSign(input: String): Unit {
+    val s = input.trim()
+    if (!s.startsWith("-")) return
+    val arg = rest(s,1).trim()
+    if (arg != "" && !arg.startsWith("-")) return
+    val index = input.indexOfBytes("-")+1+rest(s,1).indexOfBytes("-")
+    val marker = if (arg == "" || index+1 >= input.byteLength()) "" else spaces(index+2)+"^"
+    reportEvalError("While parsing value expression:\n  "+input+"\n"+marker+"\n")
+    die("- operator not followed by argument")
+}
+
+// Constant dates are negated during parsing. Clock bindings are resolved
+// later, so Ledger identifies the evaluated operand instead.
+fun negateDate(s: String, v: Value, env: MutableMap<String,Value>): Nothing {
+    val name = rest(s,1).trim()
+    val context = "While negating "+v.text+":\n"
+    if (env.contains(name)) {
+        val expr = "(- "+name+")"
+        val underline = replaceText(spaces(expr.byteLength())," ","^")
+        reportEvalError("While evaluating value expression:\n  "+expr+"\n  "+underline+"\n"+context)
+    } else {
+        val expr = resolve(env,"\0eval")
+        reportEvalError(context+"While parsing value expression:\n  "+expr.text+"\n\n")
+    }
+    die(if (v.kind == 3) "Cannot negate a date" else "Cannot negate a date/time")
+}
+
+fun evalTextCall(name: String, args: MutableList<Value>): Boolean {
+    if (name == "join" || name == "quoted" || name == "quoted_rfc" || name == "format" ||
+        name == "format_date" || name == "format_datetime" || name == "to_date" || name == "to_datetime") return true
+    if (args.size == 0) return name == "to_mask" || name == "to_string"
+    return (name == "to_int" || name == "to_amount") && (args[0].kind == 3 || args[0].kind == 12)
+}
+
+fun evalCallError(env: MutableMap<String,Value>, name: String, input: String, converting: Boolean, reason: String): Unit {
+    val expr = resolve(env,"\0eval")
+    val underline = replaceText(spaces(expr.text.byteLength())," ","^")
+    val context = if (converting) "While converting "+input+":\n" else ""
+    reportEvalError("While evaluating value expression:\n  "+expr.text+"\n  "+underline+"\n"+
+                              context+"While calling function '"+name+" "+input+"':\n")
+    die(reason)
+}
+
+fun reportEvalError(message: String): Unit {
+    val status = stderr.write(message)
+    if (status is Err) exitProcess(2)
+}
+
+// Ledger normalizes separators even with --input-date-format. The seconds
+// field consumes at most two digits and ignores trailing bytes up to the
+// datetime reader's 127-byte limit.
+fun readEvalInstant(raw: String, name: String, env: MutableMap<String,Value>): String {
+    if (raw.byteLength() > 127) evalCallError(env,name,raw,false,"Invalid date: "+raw)
+    val normalized = replaceText(replaceText(raw,"-","/"),".","/")
+    val day = before(normalized," ")
+    val clock = after(normalized," ").trim()
+    val parts = split(day,"/")
+    val time = split(clock,":")
+    val invalid = "Invalid date/time: "+raw
+    if (parts.size != 3 || time.size < 3 || parts[0].byteLength() != 4) evalCallError(env,name,raw,false,invalid)
+    val sec = time[2].toCharArray()
+    if (sec.size == 0 || !digit(sec[0])) evalCallError(env,name,raw,false,invalid)
+    var second = sec[0].code-48
+    if (sec.size > 1 && digit(sec[1])) second = second*10+sec[1].code-48
+    val numbers = arrayOf(parts[0].clone(),parts[1].clone(),parts[2].clone(),time[0].clone(),time[1].clone())
+    var values = arrayOf(0,0,0,0,0)
+    var i = 0
+    while (i < numbers.size) {
+        val n = parseInt(numbers[i])
+        if (i != 0 && numbers[i].byteLength() > 2) evalCallError(env,name,raw,false,invalid)
+        if (n is Ok) values[i] = n.success
+        else evalCallError(env,name,raw,false,invalid)
+        i = i+1
+    }
+    if (values[1] >= 1 && values[1] <= 12 && values[2] <= 31 && values[2] > days(values[0],values[1]))
+        evalCallError(env,name,raw,false,"Day of month is not valid for year")
+    val fields = fields(values[0],values[1],values[2],values[3],values[4],second)
+    if (fields.size == 0) evalCallError(env,name,raw,false,invalid)
+    val stamp = if (second == 60) utc(epoch(fields)) else fields
+    if (stamp.size == 0) evalCallError(env,name,raw,false,invalid)
+    return formatUtc(stamp,"%Y/%m/%d %H:%M:%S")
+}
+
+fun evalTextFunction(name: String, args: MutableList<Value>, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (args.size == 0) evalCallError(env,name,"",false,"Too few arguments to function")
+    val x = dup(args[0])
+    val s = stringOf(x)
+    if (name == "join") return text(replaceText(s,"\n","\\n"))
+    if (name == "quoted" || name == "quoted_rfc") {
+        val escape = if (name == "quoted") "\\\"" else "\"\""
+        return text("\""+replaceText(s,"\"",escape)+"\"")
+    }
+    if (name == "format") return text(renderTemplate(s,&env,depth+1))
+    if (name == "to_int" || name == "to_amount") {
+        val source = if (x.kind == 3) "a date" else "a date/time"
+        val target = if (name == "to_int") "an integer" else "an amount"
+        evalCallError(env,name,s,true,"Cannot convert "+source+" to "+target)
+    }
+    val timed = name == "to_datetime" || name == "format_datetime"
+    if (x.kind == 0 || x.kind == 1 || x.kind == 4 || x.kind == 9) {
+        val input = errorOperand(x)
+        val source = if (x.kind == 0) "an uninitialized value" else typeLabel(x)
+        val target = if (timed) "a date/time" else "a date"
+        evalCallError(env,name,input,true,"Cannot convert "+source+" to "+target)
+    }
+    val fmt = if (args.size > 1) stringOf(args[1]) else if (timed) "%y-%b-%d %H:%M:%S" else ""
+    if (timed) {
+        val stamp = if (x.kind == 3) s+" 00:00:00" else if (x.kind == 12) s.clone() else readEvalInstant(s,name,env)
+        return if (name == "format_datetime") text(formatClock(stamp,fmt)) else evalInstant(stamp)
+    }
+    val day = if (x.kind == 12) before(s," ") else date(s,"2030")
+    return if (name == "format_date") text(shortDate(day,fmt)) else calendar(day)
+}

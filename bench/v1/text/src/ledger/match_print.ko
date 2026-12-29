@@ -1,0 +1,113 @@
+package ledger
+import koven.text.*
+import koven.algorithms.*
+
+// A written cost retains its own decimals even if no posting establishes
+// a precision for the currency. On a split sale it is already the leg's
+// share, so do not multiply a rounded unit price to recover a total.
+fun printedTrade(p: Posting, raw: String, o: Options): String {
+    val total = raw.contains(" @@")
+    val op = if (total) "@@" else "@"
+    val body = after(raw," "+op).trim()
+    val cost = amount(body,p.weight.symbol,o.has("--decimal-comma"))
+    val style = priceStyle(o.lotStyles,cost.symbol)
+    val digits = if (style.precision > cost.style.precision) style.precision else cost.style.precision
+    val shown = Style(digits,style.prefix,style.spaced,style.grouped,style.comma)
+    val marker = if (virtualTrade(p.raw)) "("+op+")" else op.clone()
+    return " "+marker+(if (body.startsWith("=")) "= " else " ")+stringOf(Value(1,cost.symbol.clone(),abs(cost.n),shown))
+}
+
+// A format declaration can round a nonzero split to signed zero.
+// It still carries its commodity and lot when printed.
+fun printedQuantity(a: Amount, styles: MutableMap<String,Style>): String {
+    val style = styles[a.symbol] ?: a.style
+    val n = rounded(a.n,style.precision)
+    val symbol = commodityName(a.symbol,true)
+    if (n == 0L && a.n < 0L) {
+        val zero = "-"+decimal(0L,style.precision,false,style.comma)
+        val gap = if (style.spaced) " " else ""
+        return if (style.prefix) symbol+gap+zero else zero+gap+symbol
+    }
+    return stringOf(Value(1,symbol,n,style))
+}
+
+fun printedLot(t: Transaction, p: Posting, units: String, o: Options, origins: MutableMap<String,String>, typed: Boolean): String {
+    val lot = details(t,p,o)
+    val key = annotated(p.units.symbol,lot,o,true)
+    if (!o.has("--generated")) {
+        if (!typed && p.units.n < 0L && origins.contains(key)) return after(get(origins,key),"\n")
+        if (hasTrade(p.raw) && !units.contains(" {") && lot.tag == "") {
+            if (!units.contains(" [")) return ""
+            return " ["+after(key," [")
+        }
+    }
+    return after(key,"\n")
+}
+
+fun printedPosition(t: Transaction, p: Posting, styles: MutableMap<String,Style>, o: Options, original: String, origins: MutableMap<String,String>, typed: Boolean): String {
+    if (p.implied && p.units.n == 0L && o.has("--generated") && p.units.symbol != "")
+        return printedQuantity(p.units,styles)
+    if (p.implied && !o.has("--generated")) {
+        if (matching(o)) return writtenAmount(p)
+        return original.clone()
+    }
+    if (p.generated || o.has("--inject") || p.units.symbol == "" || p.raw.startsWith("(") ||
+        p.raw.contains(" ((") || p.raw.contains(" {{") || p.raw.contains(" =")) return original.clone()
+    val raw = tradeText(p.raw)
+    val trade = after(raw," @")
+    if (trade.contains(" {") || trade.contains(" [") || trade.contains(" (")) return original.clone()
+    val units = before(raw," @")
+    val suffix = printedLot(t,p,units,o,origins,typed)
+    val cost = if (trade == "") "" else printedTrade(p,raw,o)
+    return printedQuantity(p.units,styles)+suffix+cost
+}
+
+// A fully paid undated purchase also establishes a computed, dated lot.
+// A later purchase may name it explicitly, but a sale inherits its origin.
+fun rememberPrintExchange(t: Transaction, posts: MutableList<Posting>, o: Options,
+                          inout origins: MutableMap<String,String>): Unit {
+    if (posts.size != 2 || posts[0].implied || posts[1].implied) return
+    val first = if (posts[1].raw.contains(" {")) 1 else 0
+    printedExchangePair(t,posts[first],posts[1-first],o,&origins)
+}
+
+fun printedExchangePair(t: Transaction, p: Posting, other: Posting, o: Options,
+                        inout origins: MutableMap<String,String>): Unit {
+    if (!p.raw.contains(" {") || p.raw.contains(" [") || fixedLot(p.raw) || hasTrade(p.raw) ||
+        p.virtual || other.virtual || hasDetails(other.raw) || hasTrade(other.raw) ||
+        p.weight.symbol != other.units.symbol || p.weight.n != -other.units.n) return
+    val lot = details(t,p,o)
+    val dated = Lot(dup(lot.price),false,postDate(t,p,o),"","")
+    val key = annotated(p.units.symbol,dated,o,true)
+    if (!origins.contains(key)) origins[key] = p.units.symbol.clone()
+}
+
+// A zero scalar drops out before the next component arrives. Once a
+// balance contains several commodities, cancelled lots stay visible in
+// generated print output without changing the journal's inventory.
+fun printCancelledLots(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<String,Style>,
+                       o: Options, account: String): Unit {
+    var totals: MutableMap<String,Long> = mutableMapOf()
+    var labels: MutableMap<String,String> = mutableMapOf()
+    var first = ""
+    for (p in posts) {
+        if (p.virtual || p.implied || p.units.n == 0L) continue
+        val lot = !hasTrade(p.raw) && p.raw.contains(" {")
+        val key = if (lot) annotated(p.units.symbol,details(t,p,o),o,true) else p.weight.symbol.clone()
+        if (totals.size == 1 && key != first && amountFor(totals,first) == 0L) {
+            val removed = totals.remove(first) ?: 0L
+        }
+        if (totals.size == 0) first = key.clone()
+        add(&totals,key,if (lot) p.units.n else p.weight.n)
+        if (lot) {
+            val zero = Amount(p.units.symbol.clone(),0L,p.units.style)
+            labels[key.clone()] = printedQuantity(zero,styles)+after(key,"\n")
+        }
+    }
+    var keys: MutableList<String> = mutableListOf()
+    for ((key,n) in totals) {
+        if (n == 0L && labels.contains(key)) keys.add(key.clone())
+    }
+    keys.sort()
+    for (key in keys) { println(draftLine(account,get(labels,key),"")) }
+}

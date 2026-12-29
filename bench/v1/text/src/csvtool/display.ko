@@ -1,0 +1,205 @@
+package csvtool
+import koven.text.*
+import runes.intervalOffset
+import runes.width
+import wire.asByte
+import wire.asBytes
+import wire.byteSize
+import wire.markedText
+
+fun pad(s: String, width: Int): String {
+    var padded = s.clone()
+    while (padded.byteLength() < width) { padded = padded + " " }
+    return padded
+}
+
+fun shorten(s: String, limit: Int): String {
+    if (limit == 0 || s.byteLength() <= limit) return s.clone()
+    val a = s.toCharArray()
+    if (a.size <= limit) return s.clone()
+    return buildString { b ->
+        var i = 0
+        while (i < limit) {
+            b.append(a[i])
+            i = i + 1
+        }
+        b.append("...")
+    }
+}
+
+fun displayWidth(text: String, table: Array<Int>): Int {
+    var n = 0
+    for (c in text.toCharArray()) {
+        val index = intervalOffset(table,c.code,3)
+        n = n+(if (index < 0) 1 else table[index+2])
+    }
+    return n
+}
+
+fun showTable(t: Table, o: Options): String {
+    val padBy = o.amount("--pad", 2)
+    val minimum = o.amount("--width",2)
+    val table = widths()
+    val limit = o.amount("--condense", 0)
+    val n = t.cols(0)
+    var sizes = Array<Int>(n) { i -> minimum }
+    var i = 0
+    while (i < t.rows()) {
+        var j = 0
+        while (j < n) {
+            val size = displayWidth(encode(shorten(t.get(i,j),limit),"\t",false),table)
+            if (sizes[j] < size) sizes[j] = size
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return buildString { b ->
+        var r = 0
+        while (r < t.rows()) {
+            var c = 0
+            while (c < n) {
+                val s = encode(shorten(t.get(r,c),limit),"\t",false)
+                if (c < n-1) b.append(pad(s,s.byteLength()+sizes[c]+padBy-displayWidth(s,table)))
+                else b.append(s)
+                c = c + 1
+            }
+            b.append('\n')
+            r = r + 1
+        }
+    }
+}
+
+// Condense on Unicode scalars only for a wholly valid field. A malformed
+// field is shortened on raw bytes, even if this splits a UTF-8 sequence.
+fun flatValue(s: String, limit: Int): String {
+    if (limit < 0 || s.byteLength() <= limit) return s.clone()
+    if (limit == 0) return "..."
+    if (byteSize(s) == s.byteLength()) return shorten(s,limit)
+    val bytes = asBytes(s)
+    if (bytes.size <= limit) return s.clone()
+    val text = decodeUtf8(bytes)
+    if (text is Ok) return markedText(shorten(text.success,limit).toBytes())
+    return buildString { b ->
+        var i = 0
+        while (i < limit) {
+            b.append(asByte(bytes[i].toInt()))
+            i = i+1
+        }
+        b.append("...")
+    }
+}
+
+fun flatWidth(s: String, table: Array<Int>): Int {
+    if (byteSize(s) == s.byteLength()) return displayWidth(s,table)
+    val bytes = asBytes(s)
+    val text = decodeUtf8(bytes)
+    return if (text is Ok) displayWidth(text.success,table) else bytes.size
+}
+
+value class Tab(val at: Int, val block: Int, val size: Int)
+
+// Tabwriter aligns each column only across consecutive lines containing
+// that tab. Headers, values and separators can all contain tabs or newlines.
+fun alignFlat(text: String, failed: Boolean): String {
+    val table = widths()
+    var tabs: MutableList<Tab> = mutableListOf()
+    var blocks: MutableList<Int> = mutableListOf()
+    var sizes: MutableList<Int> = mutableListOf()
+    var start = 0
+    var at = 0
+    var col = 0
+    var flushed = 0
+    for (c in text.toCharArray()) {
+        if (c == '\t') {
+            if (col == blocks.size) {
+                blocks.add(sizes.size)
+                sizes.add(2)
+            }
+            val id = blocks[col]
+            val size = flatWidth(part(text,start,at),table)
+            if (sizes[id] < size) sizes[id] = size
+            tabs.add(Tab(at,id,size))
+            col = col+1
+            start = at+1
+        } else if (c == '\n') {
+            // TabWriter flushes automatically on a line with no tabs.
+            // A read error skips the final explicit flush.
+            if (col == 0) flushed = at+1
+            while (blocks.size > col) { val old = blocks.removeLast() }
+            col = 0
+            start = at+1
+        }
+        at = at+width(c.code)
+    }
+    val end = if (failed) flushed else text.byteLength()
+    return buildString { b ->
+        var pos = 0
+        for (tab in tabs) {
+            if (tab.at >= end) break
+            b.append(part(text,pos,tab.at))
+            var count = sizes[tab.block]+2-tab.size
+            while (count > 0) {
+                b.append(' ')
+                count = count-1
+            }
+            pos = tab.at+1
+        }
+        b.append(part(text,pos,end))
+    }
+}
+
+fun flatten(t: Table, o: Options): String {
+    val divider = markedText(o.option("--separator", "#").toBytes())
+    val limit = o.amount("--condense", -1)
+    val first = o.first()
+    val n = t.cols(0)
+    val text = buildString { b ->
+        var r = first
+        while (r < t.rows()) {
+            if (r > first && divider != "") {
+                b.append(divider)
+                b.append('\n')
+            }
+            // Upstream writes the separator before checking this record.
+            if (t.cols(r) != n) {
+                val pos = t.offsets[r]
+                joinLengthError("-",alignFlat(b.toString(),true),r,pos.line,pos.offset,t.cols(r),n)
+            }
+            var j = 0
+            while (j < n) {
+                b.append(t.field(j,first))
+                b.append('\t')
+                b.append(flatValue(t.get(r,j),limit))
+                b.append('\n')
+                j = j + 1
+            }
+            r = r + 1
+        }
+    }
+    return alignFlat(text,false)
+}
+
+fun headers(t: Table, o: Options): String {
+    var seen: MutableMap<String, Int> = mutableMapOf()
+    val multiple = o.args.size > 1
+    val names = multiple || o.has("--just-names")
+    val unique = o.has("--intersect")
+    var result = ""
+    var i = 0
+    while (i == 0 || i < o.args.size) {
+        val other = if (i == 0) Table(mutableListOf(),mutableListOf(),mutableListOf(),Array<Char>(0) { j -> Char(0) }) else load(o.file(i),o)
+        val n = if (i == 0) t.cols(0) else other.cols(0)
+        var j = 0
+        while (j < n) {
+            val s = if (i == 0) t.get(0,j) else other.get(0,j)
+            if (!unique || !seen.contains(s)) {
+                if (!names) result = result + pad("${j + 1}", "${n}".byteLength() + 3)
+                result = result + s + "\n"
+                seen[s] = 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return result
+}

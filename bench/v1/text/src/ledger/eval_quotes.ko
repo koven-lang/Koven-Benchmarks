@@ -1,0 +1,31 @@
+package ledger
+import koven.text.*
+
+// A standalone eval has no loaded journal. Store one direct quote per
+// commodity and instant for the lifetime of this expression only.
+fun sessionQuote(name: String, args: MutableList<Value>, inout env: MutableMap<String,Value>): Value {
+    val write = name == "set_commodity_price"
+    if (args.size != (if (write) 3 else 2) || args[0].kind != 1 || args[0].text == "")
+        unsupported("commodity price arguments")
+    if (args[1].kind != 3 && args[1].kind != 12) unsupported("commodity price instant")
+    val key = code("\0quote",before(args[0].text,"\0"))+"\0"
+    val whenText = if (args[1].kind == 3) args[1].text+" 00:00:00" else args[1].text.clone()
+    val limit = key+whenText
+    if (write) {
+        if (args[2].kind != 1 && !scalar(args[2])) unsupported("commodity quote value")
+        env[limit] = dup(args[2])
+        return nothing()
+    }
+    return findQuote(key,limit,env)
+}
+
+// Iterating an inout map currently fails lowering. Borrow it for lookup.
+fun findQuote(key: String, limit: String, env: MutableMap<String,Value>): Value {
+    // Including the full commodity and a separator prevents prefix matches.
+    var latest = ""
+    for ((slot,price) in env) {
+        if (slot.startsWith(key) && slot <= limit && slot > latest) latest = slot.clone()
+    }
+    if (latest == "") die("Cannot strip commodity annotations from an uninitialized amount")
+    return resolve(env,latest)
+}

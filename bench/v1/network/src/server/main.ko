@@ -1,0 +1,342 @@
+package server
+import koven.net.*
+import koven.text.*
+import koven.io.*
+import koven.time.*
+import koven.system.exitProcess
+
+// Rust Book listing 21-09 reads only the request line, compares it exactly
+// and responds with a document from the working directory.
+fun book(line: String): Response {
+    val home = line == "GET / HTTP/1.1"
+    val status = if (home) "200 OK" else "404 NOT FOUND"
+    val data = File.readBytes(if (home) "hello.html" else "404.html",1048576)
+    return when (data) {
+        is Ok -> Response(status,"",data.success)
+        is Err -> notFound()
+    }
+}
+
+fun staticPage(request: String, path: String, args: Array<String>): Response {
+    val url = decodeUrl(before(path,"?"))
+    if (!url.startsWith("/")) return message("400 Bad Request","Invalid path")
+    if (url == "/upload") return message("403 Forbidden","Denied: file upload directory not set\n")
+    var ssi = ".html"
+    var resource = rest(url,1)
+    var fallback = ""
+    for (arg in args) {
+        if (arg.startsWith("--ssi=")) ssi = after(arg,"=")
+        else if (arg.startsWith("--mount=")) {
+            val option = after(arg,"=")
+            val prefix = before(option,":")
+            if (url.startsWith(prefix+"/")) {
+                resource = rest(url,prefix.byteLength()+1)
+                fallback = after(option,":")
+            }
+        } else if (arg.startsWith("--unmapped=") && url == after(arg,"=")) return message("400 Bad Request","Invalid path")
+    }
+    return serveFile(request,resource,fallback,ssi)
+}
+
+fun responseHeader(r: Response): Array<UByte> {
+    val header = "HTTP/1.1 "+r.status+"\r\n"+r.headers+"Content-Length: ${r.data.size}\r\n\r\n"
+    return header.toBytes()
+}
+
+fun writeResponse(stream: TcpStream, r: Response, head: Boolean): Boolean {
+    val sent = stream.writeAll(responseHeader(r),5.seconds)
+    if (sent is Err) return false
+    if (!head && r.data.size > 0) {
+        val body = stream.writeAll(r.data,5.seconds)
+        if (body is Err) return false
+    }
+    return true
+}
+
+fun requestText(buf: Array<UByte>, n: Int): String {
+    val text = decodeUtf8(copy(buf,0,n))
+    return when (text) {
+        is Ok -> text.success
+        is Err -> ""
+    }
+}
+
+// A timed write reports exactly the accepted prefix. On a short timeout
+// it has sent nothing, so the next visit can retry the same interval.
+fun writePart(stream: TcpStream, data: Array<UByte>, start: Int, began: TimeMark): Int {
+    val remaining = 5.seconds.inWholeNanoseconds-began.elapsedNow().inWholeNanoseconds
+    if (remaining <= 0L) return -1
+    val slice = 200.microseconds
+    val wait = if (remaining < slice.inWholeNanoseconds) remaining.nanoseconds else slice
+    val end = if (data.size-start > 65536) start+65536 else data.size
+    val result = stream.write(data,start,end,wait)
+    return when (result) {
+        is Ok -> result.success
+        is Err -> if (timeout(result.error)) 0 else -1
+    }
+}
+
+// At most one outstanding response. As with writeResponse, the header
+// and the body each have one five-second deadline across all short writes.
+class HttpOutput(var header: Array<UByte>, var page: Response, var offset: Int,
+                 var keep: Boolean, var began: TimeMark) {
+    fun pending(): Boolean = this.header.size > 0 || this.page.data.size > 0
+
+    inout fun prepare(own page: Response, head: Boolean, keep: Boolean): Unit {
+        this.header = responseHeader(page)
+        if (!head) this.page = page
+        this.keep = keep
+        this.began = markNow()
+    }
+
+    inout fun send(stream: TcpStream): Boolean {
+        if (this.header.size > 0) {
+            val n = writePart(stream,this.header,this.offset,this.began)
+            if (n < 0) return false
+            this.offset = this.offset+n
+            if (this.offset < this.header.size) return true
+            this.offset = 0
+            this.header = emptyBytes()
+            this.began = markNow()
+        }
+        if (this.page.data.size > 0) {
+            val n = writePart(stream,this.page.data,this.offset,this.began)
+            if (n < 0) return false
+            this.offset = this.offset+n
+            if (this.offset < this.page.data.size) return true
+            this.offset = 0
+            this.page = Response("","",emptyBytes())
+        }
+        return this.keep
+    }
+}
+
+fun sendPage(stream: TcpStream, request: String, args: Array<String>, body: Array<UByte>,
+             inout output: HttpOutput): Boolean {
+    val line = before(before(request,"\n"),"\r")
+    if (args[0] == "web") {
+        val sent = writeResponse(stream,book(line),false)
+        return false
+    }
+    val tokens = words(line)
+    if (tokens.size != 3 || !tokens[2].startsWith("HTTP/")) return false
+    val method = tokens[0].clone()
+    val enabled = uploadsEnabled(args) && before(tokens[1],"?") == "/upload"
+    val r = if (enabled) multipart(request,body) else staticPage(request,tokens[1],args)
+    val keep = tokens[2] == "HTTP/1.1" && lower(headerValue(request,"connection")) != "close"
+    if (args.size > 1 && args[1] == "--serve") {
+        output.prepare(r,method == "HEAD",keep)
+        return true
+    }
+    return writeResponse(stream,r,method == "HEAD") && keep
+}
+
+// The multipart handler expects the decoded body. Preserve bytes across
+// reads, growing only the upload buffer and bounding the complete message.
+fun growBody(body: Array<UByte>, size: Int): Array<UByte> {
+    var n = 4096
+    while (n < size) { n = n*2 }
+    var grown = Array<UByte>(n) { i -> 0u }
+    var i = 0
+    while (i < body.size) {
+        grown[i] = body[i]
+        i = i+1
+    }
+    return grown
+}
+
+fun chunkSize(buf: Array<UByte>, end: Int): Int {
+    var i = 0
+    var n = 0
+    while (i < end && buf[i] != 59u) {
+        val digit = nibble(buf[i].toInt())
+        if (digit < 0 || n > 4194304) return -1
+        n = n*16+digit
+        i = i+1
+    }
+    return if (i == 0) -1 else n
+}
+
+// Request state belongs to the connection, including partial headers,
+// chunk boundaries and the unconsumed suffix of a pipelined read.
+class HttpState(val header: Array<UByte>, var used: Int, var request: String,
+                var remaining: Long, var body: Array<UByte>, var stored: Int,
+                var chunk: Int, var trailers: Int, var output: HttpOutput,
+                var input: Array<UByte>, var pos: Int, var end: Int, var active: TimeMark) {
+    // 0 fixed length, 1 chunk size, 2 chunk data then CRLF, 3 trailers.
+    inout fun feed(stream: TcpStream, args: Array<String>): Boolean {
+        var i = this.pos
+        val n = this.end
+        while (i < n) {
+            if (this.remaining > 0L) {
+                val count = if (this.remaining < (n-i).toLong()) this.remaining.toInt() else n-i
+                if (this.body.size > 0) {
+                    var j = 0
+                    while (j < count) {
+                        this.body[this.stored] = this.input[i+j]
+                        this.stored = this.stored+1
+                        j = j+1
+                    }
+                }
+                i = i+count
+                this.remaining = this.remaining-count.toLong()
+                if (this.body.size == 0) this.stored = this.stored+count
+                if (this.remaining > 0L || this.chunk == 2) continue
+            } else if (this.chunk != 0) {
+                if (this.used == this.header.size) return false
+                val c = this.input[i]
+                this.header[this.used] = c
+                this.used = this.used+1
+                i = i+1
+                if (c != 10u) continue
+                if (this.used < 2 || this.header[this.used-2] != 13u) return false
+                val end = this.used-2
+                this.used = 0
+                if (this.chunk == 2) {
+                    if (end != 0) return false
+                    this.chunk = 1
+                    continue
+                }
+                if (this.chunk == 1) {
+                    val size = chunkSize(this.header,end)
+                    if (size < 0 || size > 67108864-this.stored) return false
+                    if (size == 0) {
+                        this.chunk = 3
+                        continue
+                    }
+                    if (uploadsEnabled(args) && this.stored+size > this.body.size) {
+                        val grown = growBody(this.body,this.stored+size)
+                        this.body = grown
+                    }
+                    this.remaining = size.toLong()
+                    this.chunk = 2
+                    continue
+                }
+                this.trailers = this.trailers+end+2
+                if (this.trailers > this.header.size) return false
+                if (end > 0) continue
+                this.chunk = 0
+                if (this.body.size > this.stored) {
+                    val trimmed = copy(this.body,0,this.stored)
+                    this.body = trimmed
+                }
+            } else {
+                if (this.used == this.header.size) return false
+                val c = this.input[i]
+                this.header[this.used] = c
+                this.used = this.used+1
+                i = i+1
+                if (c != 10u) continue
+                val end = (this.used >= 2 && this.header[this.used-2] == 10u) ||
+                          (this.used >= 3 && this.header[this.used-2] == 13u && this.header[this.used-3] == 10u)
+                if (!end && args[0] != "web") continue
+                this.request = requestText(this.header,this.used)
+                if (this.request == "") return false
+                this.used = 0
+                val encoding = lower(headerValue(this.request,"transfer-encoding"))
+                this.body = emptyBytes()
+                this.stored = 0
+                val length = headerValue(this.request,"content-length")
+                if (encoding != "") {
+                    if (encoding != "chunked" || length != "") return false
+                    this.chunk = 1
+                    this.trailers = 0
+                    continue
+                }
+                if (length != "") {
+                    this.remaining = unsigned(length)
+                    if (this.remaining < 0L || this.remaining > 67108864L) return false
+                    if (uploadsEnabled(args) && this.remaining > 0L) this.body = Array<UByte>(this.remaining.toInt()) { k -> 0u }
+                    if (this.remaining > 0L) continue
+                }
+            }
+            if (!sendPage(stream,this.request,args,this.body,&this.output)) return false
+            if (this.output.pending()) break
+        }
+        this.pos = i
+        return true
+    }
+
+    inout fun visit(stream: TcpStream, args: Array<String>, multi: Boolean): Boolean {
+        if (!this.output.pending()) {
+            if (this.pos == this.end) {
+                val wait = if (multi) 200.microseconds else 3.seconds
+                val n = receive(stream,&this.input,wait)
+                if (n <= 0) return n < 0 && multi && this.active.elapsedNow().inWholeSeconds < 3L
+                this.pos = 0
+                this.end = n
+            }
+            if (!this.feed(stream,args)) return false
+        }
+        if (this.output.pending() && !this.output.send(stream)) return false
+        if (!this.output.pending()) this.active = markNow()
+        return true
+    }
+}
+
+fun httpState(): HttpState {
+    val output = HttpOutput(emptyBytes(),Response("","",emptyBytes()),0,false,markNow())
+    return HttpState(Array<UByte>(65536) { i -> 0u },0,"",0L,emptyBytes(),0,0,0,
+                     output,Array<UByte>(16384) { i -> 0u },0,0,markNow())
+}
+
+value class HttpPeer(val stream: TcpStream, val state: HttpState)
+
+fun admit(listener: TcpListener, inout peers: MutableList<HttpPeer>): Result<Unit, NetError> {
+    val wait = if (peers.size == 0) 10.seconds else 100.microseconds
+    val incoming = listener.accept(wait)
+    when (incoming) {
+        is Ok -> {
+            val stream = incoming.success
+            peers.add(HttpPeer(stream,httpState()))
+        }
+        is Err -> {
+            val error = incoming.error
+            if (peers.size > 0 && timeout(error)) return Ok(done())
+            return Err(error)
+        }
+    }
+    return Ok(done())
+}
+
+// Bound each turn to one request and one header/body write attempt.
+// A pending response applies backpressure only to its own connection.
+fun serve(listener: TcpListener, args: Array<String>): Result<Unit, NetError> {
+    var peers: MutableList<HttpPeer> = mutableListOf()
+    while (true) {
+        admit(listener,&peers)?
+        var left = peers.size
+        while (left > 0) {
+            left = left-1
+            val (stream,state) = peers.removeAt(0)
+            var parser = state
+            if (parser.visit(stream,args,true)) peers.add(HttpPeer(stream,parser))
+            else stream.close()?
+        }
+    }
+    return Ok(done())
+}
+
+public fun run(args: Array<String>): Result<Unit, NetError> {
+    if (args.size < 1 || (args[0] != "jobs" && args[0] != "web" && args[0] != "static")) exitProcess(2)
+    val listener = TcpListener.bind(SocketAddr(IpAddr.V4(127u,0u,0u,1u),0u))?
+    val address = listener.localAddr()?
+    println("${address.port}")
+    if (args[0] == "jobs") {
+        jobs(listener,args)?
+        return listener.close()
+    }
+    val multi = args.size > 1 && args[1] == "--serve"
+    if (multi && args[0] == "static") {
+        serve(listener,args)?
+        return listener.close()
+    }
+    while (true) {
+        val stream = listener.accept(10.seconds)?
+        var state = httpState()
+        while (state.visit(stream,args,false)) {}
+        stream.close()?
+        if (!multi) break
+    }
+    return listener.close()
+}

@@ -1,0 +1,138 @@
+package lox
+import koven.io.*
+import koven.system.exitProcess
+import koven.text.*
+import wire.asByte
+
+private fun readScript(path: String): Result<Parser,IoError> {
+    val bytes = File.readBytes(path,67108864)?
+    val text = decodeUtf8(bytes)
+    if (text is Ok) return Ok(parser(text.success))
+    // clox recognizes ASCII syntax and compares strings byte for byte. Encode
+    // every high byte, including those of valid scalars, so split and whole
+    // literals agree after concatenation and no real scalar aliases a byte.
+    val chars = Array<Char>(bytes.size) { i -> asByte(bytes[i].toInt()) }
+    return Ok(parserFromTokens(scanChars(chars),true))
+}
+
+private fun replInput(inout p: Parser, inout vm: Machine, inout store: MutableMap<String,Value>,
+                      input: String): Unit {
+    vm.interactive = true
+    p.tokens = scan(input)
+    p.pos = 0
+    p.constants = 0
+    p.failed = false
+    p.recovering = false
+    val root = statements(&p,false)
+    if (!p.failed) {
+        // The VM reports the error and unwinds only this input.
+        val status = interpret(&vm,&store,p.nodes,root)
+        if (status is Err) return
+    }
+}
+
+private fun prompt(): Result<Unit,IoError> {
+    stdout.write("> ")?
+    return stdout.flush()
+}
+
+public fun run(args: Array<String>): Result<Unit,IoError> {
+    if (args.size > 1) {
+        report("Usage: clox [path]")
+        exitProcess(64)
+    }
+    var vm = machine()
+    var store: MutableMap<String,Value> = mutableMapOf()
+    define(&vm,&store,"clock",Value(4,0.0,0,0,0,0,0,0))
+    if (args.size == 1) {
+        val input = readScript(args[0])
+        when (input) {
+            is Err -> {
+                report("Could not open file \"${args[0]}\".")
+                exitProcess(74)
+            }
+            is Ok -> {
+                var p = input.success
+                vm.binary = p.binary
+                val root = statements(&p,false)
+                if (p.failed) exitProcess(65)
+                val status = interpret(&vm,&store,p.nodes,root)
+                if (status is Err) exitProcess(status.error)
+            }
+        }
+    } else {
+        // Keep previous AST indices stable for functions defined in the REPL.
+        var p = parser("")
+        while (true) {
+            prompt()?
+            val line = stdin.readLine(67108864)?
+            if (line == null) {
+                println("")
+                break
+            }
+            // readLine strips LF/CRLF and cannot distinguish a final unterminated line.
+            if (line.byteLength() < 1023) {
+                replInput(&p,&vm,&store,line + "\n")
+                continue
+            }
+            // fgets(line,1024) gives each full 1023-byte segment its own prompt.
+            val chars = line.toCharArray()
+            var i = 0
+            var start = 0
+            var bytes = 0
+            while (i < chars.size) {
+                val width = if (chars[i].code < 128) 1 else chars[i].toString().byteLength()
+                bytes = bytes + width
+                i = i+1
+                if (bytes >= 1023) {
+                    replInput(&p,&vm,&store,slice(chars,start,i))
+                    prompt()?
+                    bytes = bytes-1023
+                    // A split scalar is non-ASCII on each side. Neither half can
+                    // be in a complete string literal, so both scan as non-ASCII.
+                    start = if (bytes > 0) i-1 else i
+                }
+            }
+            replInput(&p,&vm,&store,slice(chars,start,i) + "\n")
+        }
+    }
+    return stdout.flush()
+}
+
+// Encode all high bytes, including split UTF-8 and literal wire markers.
+private fun recordedLine(bytes: Array<UByte>, start: Int, end: Int): String = buildString { b ->
+    var i = start
+    while (i < end) {
+        b.append(asByte(bytes[i].toInt()))
+        i = i+1
+    }
+}
+
+// Offline only. A recording retains terminators that stdin.readLine strips.
+public fun replay(args: Array<String>): Result<Unit,IoError> {
+    if (args.size != 1) {
+        report("Usage: clox-replay <recording>")
+        exitProcess(64)
+    }
+    val bytes = File.readBytes(args[0],67108864)?
+    var vm = machine()
+    vm.binary = true
+    var store: MutableMap<String,Value> = mutableMapOf()
+    define(&vm,&store,"clock",Value(4,0.0,0,0,0,0,0,0))
+    var p = parserFromTokens(scan(""),true)
+    var pos = 0
+    prompt()?
+    while (pos < bytes.size) {
+        // fgets(line,1024) keeps LF and consumes bytes beyond a NUL in the line.
+        val start = pos
+        while (pos < bytes.size && pos-start < 1023) {
+            val c = bytes[pos].toInt()
+            pos = pos+1
+            if (c == 10) break
+        }
+        replInput(&p,&vm,&store,recordedLine(bytes,start,pos))
+        prompt()?
+    }
+    println("")
+    return stdout.flush()
+}

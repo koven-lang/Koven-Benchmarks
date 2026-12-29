@@ -1,0 +1,122 @@
+package ledger
+import koven.text.*
+
+// Preserve an explicit integer cast through parameter passing. Convert it
+// to the existing exact scalar only after checking operand compatibility.
+fun evalInteger(n: Long): Value = Value(15,"",n,unitStyle())
+
+fun stringInteger(name: String, s: String, env: MutableMap<String,Value>): Value {
+    val n = parseLong(s)
+    if (n is Ok && !s.startsWith("+")) {
+        if (n.success < -9223372036854775807L) unsupported("integer magnitude")
+        return evalInteger(n.success)
+    }
+    evalCallError(env,name,s,true,"Cannot convert a string to an integer")
+    return nothing()
+}
+
+fun typeLabel(v: Value): String {
+    if (v.kind == 1 || v.kind == 10) return "an amount"
+    if (v.kind == 2) return "a string"
+    if (v.kind == 3) return "a date"
+    if (v.kind == 4) return "a boolean"
+    if (v.kind == 5) return "a regexp"
+    if (v.kind == 9) return "a balance"
+    if (v.kind == 11) return "a sequence"
+    if (v.kind == 12) return "a date/time"
+    if (v.kind == 15) return "an integer"
+    return ""
+}
+
+fun errorOperand(v: Value): String {
+    if (v.kind == 4) return v.n.toString()
+    if ((v.kind == 9 && v.text == "") || (v.kind == 1 && v.n == 0L)) return "0"
+    return stringOf(v)
+}
+
+fun evalErrorHeader(line: String, width: Int, start: Int): Unit {
+    val mark = replaceText(spaces(width)," ","^")
+    reportEvalError("While evaluating value expression:\n  "+line+"\n"+spaces(start+2)+mark+"\n")
+}
+
+fun badTypes(op: String, x: Value, y: Value, env: MutableMap<String,Value>): Unit {
+    val a = typeLabel(x)
+    val b = typeLabel(y)
+    if (a == "" || b == "" || op == "=~" || op == "!~") return
+    val left = scalar(x) || x.kind == 1
+    val right = scalar(y) || y.kind == 1
+    if (x.kind == 11 || y.kind == 11) {
+        if (precedence(op) == 6) {
+            if (x.kind == y.kind || ((left || right) && op != "==" && op != "!=")) return
+        } else if (!(left && op == "*" && y.kind == 11)) return
+    }
+    val compound = x.kind == 9 && y.kind == 9 && (op == "*" || op == "/")
+    if (!compound && (left || x.kind == 9) && (right || y.kind == 9)) {
+        if (op == "/" && right && y.n == 0L) {
+            evalProblem(env)
+            evalFrames(env)
+            die("Divide by zero")
+        }
+        return
+    }
+    if (precedence(op) == 6) {
+        if (x.kind == y.kind) return
+    } else {
+        if (x.kind == 2 && (op == "+" || (op == "*" && (right || y.kind == 4 || y.kind == 2)))) return
+        if ((x.kind == 3 || x.kind == 12) && (op == "+" || op == "-") && right) return
+    }
+    evalProblem(env)
+    val l = errorOperand(x)
+    val r = errorOperand(y)
+    var context = ""
+    var reason = ""
+    if (op == "+") {
+        context = "adding "+r+" to "+l
+        reason = "add "+b+" to "+a
+    } else if (op == "-") {
+        context = "subtracting "+r+" from "+l
+        reason = "subtract "+b+" from "+a
+    } else if (op == "*") {
+        context = "multiplying "+r+" with "+l
+        reason = "multiply "+a+" with "+b
+    } else if (op == "/") {
+        context = "dividing "+l+" by "+r
+        reason = "divide "+a+" by "+b
+    } else {
+        // Ledger expresses > and <= in terms of a reversed less-than.
+        val reverse = op == ">" || op == "<="
+        if (op == "==" || op == "!=") context = "comparing equality of "+l+" and "+r
+        else if (reverse) context = "comparing if "+r+" is less than "+l
+        else context = "comparing if "+l+" is less than "+r
+        if (reverse) reason = "compare "+b+" to "+a else reason = "compare "+a+" to "+b
+    }
+    reportEvalError("While "+context+":\n")
+    evalFrames(env)
+    die("Cannot "+reason)
+}
+
+fun checkRounding(name: String, x: Value, root: Value, env: MutableMap<String,Value>): Unit {
+    if (x.kind == 1 || x.kind == 9 || x.kind == 10 || x.kind == 11 || x.kind == 15) return
+    val kind = if (x.kind == 0) "an uninitialized value" else typeLabel(x)
+    if (kind == "") return
+    var action = ""
+    var reason = ""
+    val s = errorOperand(x)
+    if (name == "roundto_commodity") {
+        action = "rounding "+s+" to commodity precision"
+        reason = "round "+kind+" to commodity precision"
+    } else if (name == "round" || name == "rounded") {
+        action = "rounding "+s
+        reason = "set rounding for "+kind
+    } else if (name == "truncate") {
+        action = "truncating "+s
+        reason = "truncate "+kind
+    } else if (name == "floor" || name == "unround" || name == "ceiling") {
+        if (name == "ceiling") action = "ceiling "+s else action = name+"ing "+s
+        reason = name+" "+kind
+    } else return
+    evalProblem(env)
+    reportEvalError("While "+action+":\nWhile calling function '"+name+" "+errorOperand(root)+"':\n")
+    evalFrames(env)
+    die("Cannot "+reason)
+}

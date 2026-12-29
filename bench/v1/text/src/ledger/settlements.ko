@@ -1,0 +1,90 @@
+package ledger
+import koven.text.*
+
+// This path carries exact digits for display, not for arbitrary
+// arithmetic. Accept only an equality with one complete quoted symbol.
+fun settlementFilter(expr: String): Boolean {
+    if (before(expr,"==").trim() != "commodity") return false
+    val value = after(expr,"==").trim()
+    if (!unquoteTerm(value) || value.startsWith("/")) return false
+    val open = cut(value,0,1)
+    val text = cut(value,1,value.byteLength()-1)
+    return !text.contains(open) && !text.contains("\\")
+}
+
+// A single integral trade with an inferred counterposting can preserve
+// its exact cost outside the billionths accumulator. Do not allow that
+// approximation to feed a second exchange, an expression or another lot.
+fun isolatedSettlements(book: Book, o: Options, flags: MutableMap<String,String>): MutableMap<String,DecimalPrice> {
+    var result: MutableMap<String,DecimalPrice> = mutableMapOf()
+    for ((key,value) in flags) {
+        if (key == "--limit" || key == "--display") {
+            if (!settlementFilter(value)) unsupported("unit price filter")
+        } else if (key != "--historical" && key != "--now" && key != "position-date" && key != "--exchange" && key != "--args-only" && key != "--columns" && key != "--verify") {
+            unsupported("unit price option "+key)
+        }
+    }
+    val goal = o.opt("--exchange")
+    if (goal.contains(",") || goal.contains(":") || goal.contains("!") || goal.contains("=")) unsupported("unit price targets")
+    for (e in book.entries) {
+        for (p in e.posts) {
+            val key = p.weight.symbol.clone()
+            if (p.implied || !book.styles.contains("\0wide"+key)) continue
+            val price = wideTrade(p.raw,o)
+            if (price == null || result.contains(key) || e.posts.size != 2 || !e.posts[1].implied ||
+                e.posts[1].units.symbol != key || p.virtual || p.units.n%1000000000L != 0L) unsupported("unit price settlement")
+            for (q in book.rates) {
+                if (q.source == key || q.target == p.units.symbol ||
+                    ((q.source == p.units.symbol || q.target == key) && (q.explicit || q.source != p.units.symbol || q.target != key))) {
+                    unsupported("unit price chain")
+                }
+            }
+            // Below half a unit at the six additional quotation places,
+            // the source price vanishes before a direct settlement. The
+            // ordinary register would otherwise silently zero the balance.
+            if ((goal == "" || goal == key) && price.n < price.basis/2000000L) {
+                unsupported("unpublished historical unit price")
+            }
+            val total = factorProduct(abs(p.units.n)/1000000000L,price.n)
+            val n = if (p.units.n < 0L) total else -total
+            result[key.clone()] = DecimalPrice(key,n,price.basis,price.style)
+        }
+    }
+    return result
+}
+
+// nail_down divides by the original amount (p+p+6 places). When
+// revalued in a different target, multiplication adds another p places.
+// A direct valuation in the settlement currency keeps the initial p.
+fun settlementText(costs: MutableMap<String,DecimalPrice>, o: Options, key: String, adjustment: Boolean): String {
+    borrow val cost = costs.requireValue(key)
+    val scale = cost.style.precision
+    val value = abs(cost.n)
+    val whole = value/cost.basis
+    val tail = value%cost.basis
+    val prefix = commodityName(key,false)+(if (cost.n < 0L) "-" else "")
+    if (tail == 0L) return prefix+whole.toString()
+    val number = if (adjustment && tail >= cost.basis/2L) whole+1L else whole
+    val digits = if (!o.has("--exchange") || o.opt("--exchange") == key) scale else 3*scale+6
+    var fraction = if (adjustment) "0" else tail.toString()
+    while (fraction.byteLength() < scale) { fraction = "0"+fraction }
+    while (fraction.byteLength() < digits) { fraction = fraction+"0" }
+    return prefix+number.toString()+"."+fraction
+}
+
+fun exactLot(raw: String, o: Options): DecimalPrice? {
+    if (o.settlements.size == 0 && !wideLotReport(o)) return null
+    return wideTrade(raw,o)
+}
+
+fun compoundCorrection(symbols: MutableList<String>, sums: MutableMap<String,Long>, costs: MutableMap<String,DecimalPrice>, adjusted: String): Boolean {
+    if (costs.size == 0) return false
+    for (key in symbols) {
+        if (key == adjusted || !costs.contains(key)) continue
+        val n = amountFor(sums,code("",key))
+        if (n == 0L || n != amountFor(sums,nativeKey(key))) continue
+        borrow val cost = costs.requireValue(key)
+        if (cost.n%cost.basis != 0L) return true
+    }
+    return false
+}

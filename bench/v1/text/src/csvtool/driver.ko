@@ -1,0 +1,508 @@
+package csvtool
+import koven.io.*
+import koven.text.*
+import koven.system.exitProcess
+import wire.asBytes
+import runes.space
+
+fun die(reason: String): Nothing {
+    val status = stderr.write(reason + "\n")
+    if (status is Err) exitProcess(1)
+    exitProcess(1)
+}
+
+fun part(s: String, a: Int, b: Int): String {
+    val p = s.sliceBytes(a, b)
+    return when (p) {
+        is Ok -> p.success
+        is Err -> die("Invalid character boundary")
+    }
+}
+
+fun integer(s: String): Int {
+    val number = parseInt(s)
+    return when (number) {
+        is Ok -> number.success
+        is Err -> die("Expected an integer")
+    }
+}
+
+fun present(m: MutableMap<String, String>, k: String): Boolean = m.contains(k)
+
+fun flag(m: MutableMap<String, String>, k: String, fallback: String): String {
+    if (!m.contains(k)) return fallback.clone()
+    borrow val value = m.requireValue(k)
+    return value.clone()
+}
+
+fun item(a: MutableList<String>, i: Int): String = a[i].clone()
+
+class Options(val cmd: String, val args: MutableList<String>, val flags: MutableMap<String, String>) {
+    borrow fun has(k: String): Boolean = present(this.flags, k)
+    borrow fun option(k: String, fallback: String): String = flag(this.flags, k, fallback)
+    borrow fun file(i: Int): String {
+        if (i >= this.args.size) return "-"
+        return item(this.args, i)
+    }
+    borrow fun first(): Int = if (this.has("--no-headers")) 0 else 1
+    borrow fun amount(k: String, fallback: Int): Int {
+        if (!this.has(k)) return fallback
+        val n = integer(this.option(k, ""))
+        if (n < 0) die("Expected a non-negative integer")
+        return n
+    }
+}
+
+fun optionName(cmd: String, arg: String): String = when (arg) {
+    "-n" -> "--no-headers"
+    "-d" -> "--delimiter"
+    "-o" -> "--output"
+    "-t" -> "--out-delimiter"
+    "-c" -> "--condense"
+    "-w" -> "--width"
+    "-p" -> if (cmd == "partition") "--prefix-length" else "--pad"
+    "-j" -> if (cmd == "headers") "--just-names" else "--jobs"
+    "-R" -> "--reverse"
+    "-N" -> "--numeric"
+    "-i" -> if (cmd == "slice") "--index" else "--ignore-case"
+    "-s" -> if (cmd == "slice") "--start" else if (cmd == "split") "--size" else if (cmd == "flatten") "--separator" else "--select"
+    "-e" -> "--end"
+    "-l" -> if (cmd == "slice") "--len" else if (cmd == "fixlengths") "--length" else "--limit"
+    "-v" -> "--invert-match"
+    "-a" -> "--asc"
+    else -> arg.clone()
+}
+
+fun takesValue(cmd: String, key: String): Boolean =
+    key == "--delimiter" || key == "--out-delimiter" || key == "--jobs" ||
+    key == "--output" || key == "--select" || key == "--size" || key == "--index" ||
+    key == "--start" || key == "--end" || key == "--len" || key == "--length" ||
+    key == "--separator" || key == "--limit" || key == "--filename" ||
+    key == "--condense" || key == "--prefix-length" || key == "--quote" ||
+    key == "--seed" || key == "--data-time" || key == "--index-time" || key == "--escape" || key == "--padding" || key == "--width" || (cmd == "table" && key == "--pad")
+
+// xsv 0.13.0 src/cmd/flatten.rs USAGE, distributed under the Unlicense.
+fun flattenHelp(): String =
+    "Prints flattened records such that fields are labeled separated by a new line.\n" +
+    "This mode is particularly useful for viewing one record at a time. Each\n" +
+    "record is separated by a special '#' character (on a line by itself), which\n" +
+    "can be changed with the --separator flag.\n" +
+    "\n" +
+    "There is also a condensed view (-c or --condense) that will shorten the\n" +
+    "contents of each field to provide a summary view.\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv flatten [options] [<input>]\n" +
+    "\n" +
+    "flatten options:\n" +
+    "    -c, --condense <arg>  Limits the length of each field to the value\n" +
+    "                           specified. If the field is UTF-8 encoded, then\n" +
+    "                           <arg> refers to the number of code points.\n" +
+    "                           Otherwise, it refers to the number of bytes.\n" +
+    "    -s, --separator <arg>  A string of characters to write after each record.\n" +
+    "                           When non-empty, a new line is automatically\n" +
+    "                           appended to the separator.\n" +
+    "                           [default: #]\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -n, --no-headers       When set, the first row will not be interpreted\n" +
+    "                           as headers. When set, the name of each field\n" +
+    "                           will be its index.\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
+// xsv 0.13.0 src/cmd/frequency.rs USAGE, distributed under the Unlicense.
+fun frequencyHelp(): String =
+    "Compute a frequency table on CSV data.\n" +
+    "\n" +
+    "The frequency table is formatted as CSV data:\n" +
+    "\n" +
+    "    field,value,count\n" +
+    "\n" +
+    "By default, there is a row for the N most frequent values for each field in the\n" +
+    "data. The order and number of values can be tweaked with --asc and --limit,\n" +
+    "respectively.\n" +
+    "\n" +
+    "Since this computes an exact frequency table, memory proportional to the\n" +
+    "cardinality of each column is required.\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv frequency [options] [<input>]\n" +
+    "\n" +
+    "frequency options:\n" +
+    "    -s, --select <arg>     Select a subset of columns to compute frequencies\n" +
+    "                           for. See 'xsv select --help' for the format\n" +
+    "                           details. This is provided here because piping 'xsv\n" +
+    "                           select' into 'xsv frequency' will disable the use\n" +
+    "                           of indexing.\n" +
+    "    -l, --limit <arg>      Limit the frequency table to the N most common\n" +
+    "                           items. Set to '0' to disable a limit.\n" +
+    "                           [default: 10]\n" +
+    "    -a, --asc              Sort the frequency tables in ascending order by\n" +
+    "                           count. The default is descending order.\n" +
+    "    --no-nulls             Don't include NULLs in the frequency table.\n" +
+    "    -j, --jobs <arg>       The number of jobs to run in parallel.\n" +
+    "                           This works better when the given CSV data has\n" +
+    "                           an index already created. Note that a file handle\n" +
+    "                           is opened for each job.\n" +
+    "                           When set to '0', the number of jobs is set to the\n" +
+    "                           number of CPUs detected.\n" +
+    "                           [default: 0]\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -o, --output <file>    Write output to <file> instead of stdout.\n" +
+    "    -n, --no-headers       When set, the first row will NOT be included\n" +
+    "                           in the frequency table. Additionally, the 'field'\n" +
+    "                           column will be 1-based indices instead of header\n" +
+    "                           names.\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
+fun commandUsage(cmd: String, reason: String): Nothing {
+    if (cmd != "join") die(reason + "\n\nUsage:\n    xsv ${cmd} [options] [<input>]")
+    die(reason + "\n\nUsage:\n    xsv join [options] <columns1> <input1> <columns2> <input2>\n    xsv join --help")
+}
+
+// Docopt suggests a command or long option within two edit operations.
+fun flagDistance(name: String, option: String): Int {
+    val a = name.toCharArray()
+    val b = option.toCharArray()
+    if (a.size > b.size+2 || b.size > a.size+2) return 3
+    var row = Array<Int>(b.size+1) { i -> i }
+    for (c in a) {
+        var previous = row[0]
+        row[0] = row[0]+1
+        var j = 1
+        while (j <= b.size) {
+            val old = row[j]
+            val insert = row[j-1]+1
+            val replace = previous + (if (c == b[j-1]) 0 else 1)
+            var best = if (old+1 < insert) old+1 else insert
+            if (replace < best) best = replace
+            row[j] = best
+            previous = old
+            j = j+1
+        }
+    }
+    return row[b.size]
+}
+
+// xsv 0.13.0 src/cmd/slice.rs USAGE, distributed under the Unlicense.
+fun sliceHelp(): String =
+    "Returns the rows in the range specified (starting at 0, half-open interval).\n" +
+    "The range does not include headers.\n" +
+    "\n" +
+    "If the start of the range isn't specified, then the slice starts from the first\n" +
+    "record in the CSV data.\n" +
+    "\n" +
+    "If the end of the range isn't specified, then the slice continues to the last\n" +
+    "record in the CSV data.\n" +
+    "\n" +
+    "This operation can be made much faster by creating an index with 'xsv index'\n" +
+    "first. Namely, a slice on an index requires parsing just the rows that are\n" +
+    "sliced. Without an index, all rows up to the first row in the slice must be\n" +
+    "parsed.\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv slice [options] [<input>]\n" +
+    "\n" +
+    "slice options:\n" +
+    "    -s, --start <arg>      The index of the record to slice from.\n" +
+    "    -e, --end <arg>        The index of the record to slice to.\n" +
+    "    -l, --len <arg>        The length of the slice (can be used instead\n" +
+    "                           of --end).\n" +
+    "    -i, --index <arg>      Slice a single record (shortcut for -s N -l 1).\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -o, --output <file>    Write output to <file> instead of stdout.\n" +
+    "    -n, --no-headers       When set, the first row will not be interpreted\n" +
+    "                           as headers. Otherwise, the first row will always\n" +
+    "                           appear in the output as the header row.\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
+fun validateFlag(cmd: String, name: String, key: String): Unit {
+    val flags = if (cmd == "slice") arrayOf("--start","--end","--len","--index","--help","--output","--no-headers","--delimiter")
+                else if (cmd == "flatten") arrayOf("--condense","--separator","--help","--no-headers","--delimiter")
+                else if (cmd == "frequency") arrayOf("--select","--limit","--asc","--no-nulls",
+                        "--jobs","--help","--output","--no-headers","--delimiter")
+                else arrayOf("--no-case","--left","--right","--full","--cross","--nulls",
+                        "--help","--output","--no-headers","--delimiter")
+    for (flag in flags) {
+        if (key == flag) return
+    }
+    val error = "Unknown flag: '" + name + "'"
+    if (!name.startsWith("--")) commandUsage(cmd,error)
+    var best = flagDistance(name,cmd)
+    var suggestion = cmd.clone()
+    for (flag in flags) {
+        val distance = flagDistance(name,flag)
+        if (distance < best) {
+            best = distance
+            suggestion = flag.clone()
+        }
+    }
+    if (best < 3) commandUsage(cmd,error + ". Did you mean '" + suggestion + "'?")
+    commandUsage(cmd,error)
+}
+
+// xsv 0.13.0 src/cmd/join.rs USAGE, distributed under the Unlicense.
+fun joinHelp(): String =
+    "Joins two sets of CSV data on the specified columns.\n" +
+    "\n" +
+    "The default join operation is an 'inner' join. This corresponds to the\n" +
+    "intersection of rows on the keys specified.\n" +
+    "\n" +
+    "Joins are always done by ignoring leading and trailing whitespace. By default,\n" +
+    "joins are done case sensitively, but this can be disabled with the --no-case\n" +
+    "flag.\n" +
+    "\n" +
+    "The columns arguments specify the columns to join for each input. Columns can\n" +
+    "be referenced by name or index, starting at 1. Specify multiple columns by\n" +
+    "separating them with a comma. Specify a range of columns with `-`. Both\n" +
+    "columns1 and columns2 must specify exactly the same number of columns.\n" +
+    "(See 'xsv select --help' for the full syntax.)\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv join [options] <columns1> <input1> <columns2> <input2>\n" +
+    "    xsv join --help\n" +
+    "\n" +
+    "join options:\n" +
+    "    --no-case              When set, joins are done case insensitively.\n" +
+    "    --left                 Do a 'left outer' join. This returns all rows in\n" +
+    "                           first CSV data set, including rows with no\n" +
+    "                           corresponding row in the second data set. When no\n" +
+    "                           corresponding row exists, it is padded out with\n" +
+    "                           empty fields.\n" +
+    "    --right                Do a 'right outer' join. This returns all rows in\n" +
+    "                           second CSV data set, including rows with no\n" +
+    "                           corresponding row in the first data set. When no\n" +
+    "                           corresponding row exists, it is padded out with\n" +
+    "                           empty fields. (This is the reverse of 'outer left'.)\n" +
+    "    --full                 Do a 'full outer' join. This returns all rows in\n" +
+    "                           both data sets with matching records joined. If\n" +
+    "                           there is no match, the missing side will be padded\n" +
+    "                           out with empty fields. (This is the combination of\n" +
+    "                           'outer left' and 'outer right'.)\n" +
+    "    --cross                USE WITH CAUTION.\n" +
+    "                           This returns the cartesian product of the CSV\n" +
+    "                           data sets given. The number of rows return is\n" +
+    "                           equal to N * M, where N and M correspond to the\n" +
+    "                           number of rows in the given data sets, respectively.\n" +
+    "    --nulls                When set, joins will work on empty fields.\n" +
+    "                           Otherwise, empty fields are completely ignored.\n" +
+    "                           (In fact, any row that has an empty field in the\n" +
+    "                           key specified is ignored.)\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -o, --output <file>    Write output to <file> instead of stdout.\n" +
+    "    -n, --no-headers       When set, the first row will not be interpreted\n" +
+    "                           as headers. (i.e., They are not searched, analyzed,\n" +
+    "                           sliced, etc.)\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
+// Docopt treats whitespace in a compact short flag as positional data.
+// Separate values and long --output=... arguments may contain spaces.
+fun flagPositional(arg: String): Boolean {
+    val chars = arg.toCharArray()
+    var i = 2
+    while (i < chars.size) {
+        // Docopt's long-option value accepts spaces, tabs and CR but not LF.
+        if (chars[1] == '-' && chars[i] == '=') return arg.contains("\n")
+        if (space(chars[i].code)) return true
+        i = i+1
+    }
+    return false
+}
+
+// xsv accepts 64-bit counts. No field or row count in the bounded input
+// can exceed Int.MAX_VALUE. Jobs are validated but run sequentially.
+fun normalizeCount(inout flags: MutableMap<String,String>, key: String): Unit {
+    if (!flags.contains(key)) return
+    val raw = flag(flags,key,"")
+    val text = if (raw == "") "0" else raw
+    val n = selectorNumber(text)
+    if (n is Err) die("Could not deserialize '" + text + "' to u64 for '" + key + "'.")
+    flags[key.clone()] = if (n.success > 2147483647uL) "2147483647" else "${n.success}"
+}
+
+fun options(args: Array<String>, timed: Boolean): Options {
+    if (args.size == 0) die("Missing command")
+    val cmd = args[0].clone()
+    if (timed && cmd != "frequency") die("Expected frequency command")
+    var flags: MutableMap<String, String> = mutableMapOf()
+    var files: MutableList<String> = mutableListOf()
+    val strict = cmd == "slice" || cmd == "join" || cmd == "flatten" || cmd == "frequency"
+    var active = true
+    var duplicate = false
+    var i = 1
+    while (i < args.size) {
+        val arg = args[i].clone()
+        i = i + 1
+        if (!active || !arg.startsWith("-") || arg == "-" || (strict && flagPositional(arg))) {
+            files.add(arg.clone())
+            continue
+        }
+        if (arg == "--") {
+            active = false
+            continue
+        }
+        val longName = arg.startsWith("--")
+        var j = if (longName) 2 else 1
+        val end = arg.byteLength()
+        while (j < end) {
+            val eq = if (longName) arg.indexOfBytes("=") else -1
+            val name = if (longName) {
+                if (eq < 0) arg.clone() else part(arg,0,eq)
+            } else if (strict) "-" + part(arg,j,end).toCharArray()[0].toString()
+            else "-" + part(arg,j,j+1)
+            j = if (!longName) j+name.byteLength()-1 else if (eq < 0) end else eq+1
+            val key = if (strict && name == "-h") "--help" else optionName(cmd,name)
+            if (strict) {
+                if (!timed || (key != "--data-time" && key != "--index-time")) validateFlag(cmd,name,key)
+                if (flags.contains(key)) duplicate = true
+            }
+            if (takesValue(cmd,key)) {
+                if (j < end || eq >= 0) {
+                    flags[key] = part(arg,j,end)
+                    j = end
+                } else {
+                    if (i == args.size && strict) commandUsage(cmd,"Expected argument for flag '" + key + "' but reached end of arguments.")
+                    if (i == args.size) die("Missing option value")
+                    flags[key] = args[i].clone()
+                    i = i+1
+                }
+            } else {
+                if (eq >= 0 && strict) commandUsage(cmd,"Flag '" + key + "' cannot have an argument, but found '" + part(arg,j,end) + "'.")
+                if (eq >= 0) die("Unexpected flag value")
+                flags[key] = "1"
+            }
+        }
+    }
+    if (cmd == "join") {
+        val help = files.size == 0 && flags.size == 1 && flags.contains("--help")
+        if (duplicate || (files.size != 4 && !help)) commandUsage(cmd,"Invalid arguments.")
+    }
+    if (cmd == "flatten" || cmd == "frequency" || cmd == "slice") {
+        if (duplicate || files.size > 1) commandUsage(cmd,"Invalid arguments.")
+        if (!flags.contains("--help")) {
+            if (cmd == "slice") {
+                for (name in arrayOf("--start","--end","--len","--index")) {
+                    if (flags.contains(name)) {
+                        val n = sliceNumber(flag(flags,name,""),name)
+                        flags[name.clone()] = n.toString()
+                    }
+                }
+            } else if (cmd == "flatten") normalizeCount(&flags,"--condense")
+            else {
+                normalizeCount(&flags,"--limit")
+                normalizeCount(&flags,"--jobs")
+            }
+            val delim = flag(flags,"--delimiter",",")
+            if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
+        }
+    }
+    return Options(cmd, files, flags)
+}
+
+fun printCount(rows: Int, first: Int): Result<Unit, IoError> {
+    val n = if (rows == 0) 0 else rows-first
+    stdout.write("${n}\n")?
+    return stdout.flush()
+}
+
+public fun run(args: Array<String>): Result<Unit, IoError> = dispatch(args,false)
+
+// Test-only entry. Validate the host metadata before any destination is opened.
+public fun timedFrequency(args: Array<String>): Result<Unit, IoError> = dispatch(args,true)
+
+fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
+    val o = options(args,timed)
+    if (timed) {
+        if (!o.has("--data-time") || !o.has("--index-time")) die("Expected both timestamps")
+        val dataTime = timestamp(o,"--data-time")
+        val indexTime = timestamp(o,"--index-time")
+    }
+    val cmd = o.cmd.clone()
+    if ((cmd == "flatten" || cmd == "frequency" || cmd == "slice") && o.has("--help")) {
+        val text = if (cmd == "slice") sliceHelp() else if (cmd == "flatten") flattenHelp() else frequencyHelp()
+        stdout.write(text)?
+        return stdout.flush()
+    }
+    if (cmd == "join") {
+        if (o.has("--help")) {
+            stdout.write(joinHelp())?
+            return stdout.flush()
+        }
+        return writeOutput(o,joinTables(o),true)
+    }
+    val extra = if (cmd == "sample" || cmd == "search" || cmd == "select" || cmd == "split" || cmd == "cat") 1 else if (cmd == "partition") 2 else 0
+    if (o.args.size < extra) die("Missing argument")
+    val path = o.file(extra)
+    // Width inference requires a second pass. Validate before opening input.
+    if (cmd == "fixlengths") {
+        if (o.has("--length")) {
+            if (o.amount("--length",1) == 0) die("Length must be greater than 0.")
+        } else if (path == "-") die("<stdin> cannot be used in this command. Please specify a file path.")
+    }
+    if ((cmd == "split" || cmd == "partition") && o.has("--host-input")) {
+        println(if (path == "-" || path == "/dev/stdin") "stdin" else "file")
+        return stdout.flush()
+    }
+    if (cmd == "frequency") {
+        // Upstream parses selectors first, but opens the destination before
+        // resolving header names and consuming rows.
+        val plan = parseColumns(o.option("--select",""))
+        val dest = o.option("--output","-")
+        if (dest != "-") File.writeBytes(dest,Array<UByte>(0) { i -> 0u })?
+        val index = indexedCount(path,o)
+        val input = load(path,o)
+        return writeOutput(o,frequency(input,o,plan),true)
+    }
+    if (cmd == "slice") {
+        val index = sliceIndex(path)
+        val input = load(path,o)
+        return writeOutput(o,slice(input,o,index),true)
+    }
+    if (cmd == "count") {
+        val count = indexedCount(path,o)
+        if (count >= 0) return printCount(count,o.first())
+    }
+    var binary = false
+    val table = loadRecords(path,o,&binary)
+    if (cmd == "split" || cmd == "partition") return distribute(table,o)
+    if (cmd == "index") return writeIndex(table, path, o)
+    if (cmd == "count") return printCount(table.rows(),o.first())
+    val output = when (cmd) {
+        "select" -> select(table,o,binary)
+        "stats" -> stats(table, o)
+        "sort" -> ordered(table, o, binary)
+        "headers" -> headers(table, o)
+        "table" -> showTable(table, o)
+        "flatten" -> flatten(table, o)
+        "cat" -> catTables(table, o)
+        "search" -> search(table, o, binary)
+        "input" -> records(table,o)
+        "sample" -> sample(table,path,o)
+        "fmt" -> records(table, o)
+        "fixlengths" -> records(table, o)
+        else -> die("Unknown command: " + cmd)
+    }
+    return writeOutput(o,output,binary)
+}
+
+fun writeOutput(o: Options, output: String, binary: Boolean): Result<Unit,IoError> {
+    val destination = o.option("--output","-")
+    if (destination != "-") {
+        if (binary) return File.writeBytes(destination,asBytes(output))
+        return File.writeText(destination,output)
+    }
+    if (binary) stdout.writeBytes(asBytes(output))?
+    else stdout.write(output)?
+    return stdout.flush()
+}

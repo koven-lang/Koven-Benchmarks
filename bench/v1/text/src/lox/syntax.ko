@@ -1,0 +1,175 @@
+package lox
+import koven.io.*
+import koven.text.*
+import koven.system.exitProcess
+import wire.asBytes
+
+// Nodes are stable integer indices. The AST owns its strings once and can
+// be borrowed by every invocation of a closure, including recursive calls.
+class Node(val kind: String, val name: String, val line: Int, val a: Int, val b: Int, val c: Int, val items: MutableList<Int>)
+value class Capture(val depth: Int, val key: Int)
+class Local(val name: String, val key: Int, val scope: Int, val function: Int)
+
+fun nodeKind(node: Node): String = node.kind.clone()
+fun kindAt(nodes: MutableList<Node>, i: Int): String = nodeKind(nodes[i])
+fun nodeName(node: Node): String = node.name.clone()
+fun nameAt(nodes: MutableList<Node>, i: Int): String = nodeName(nodes[i])
+fun nodeA(nodes: MutableList<Node>, i: Int): Int = nodes[i].a
+fun localNamed(v: Local, name: String): Boolean = v.name == name
+fun scopeOf(locals: MutableList<Local>, i: Int): Int = locals[i].scope
+fun keyOf(locals: MutableList<Local>, i: Int): Int = locals[i].key
+fun functionOf(locals: MutableList<Local>, i: Int): Int = locals[i].function
+fun localIndex(locals: MutableList<Local>, name: String): Int {
+    var i = locals.size-1
+    while (i >= 0) {
+        if (localNamed(locals[i],name)) return i
+        i = i-1
+    }
+    return -1
+}
+
+class Parser(
+    var tokens: MutableList<Token>, var pos: Int, var nodes: MutableList<Node>,
+    var scope: Int, var locals: MutableList<Local>, var pending: Int,
+    var function: Int, var functionKind: Int, var localBase: Int, var classKind: Int,
+    var constants: Int, var captures: MutableList<Capture>,
+    var failed: Boolean, var recovering: Boolean, val binary: Boolean
+) {
+    borrow fun peek(): String = at(this.tokens,this.pos)
+    borrow fun line(): Int = lineOf(this.tokens,this.pos)
+    borrow fun prev(): Int = lineOf(this.tokens,this.pos-1)
+    // Scanner errors participate in the parser's normal panic recovery.
+    inout fun skipErrors(): Unit {
+        while (this.peek() == "error") {
+            if (!this.recovering) {
+                val message = lexeme(this.tokens,this.pos)
+                val line = this.line()
+                report("[line ${line}] Error: " + message)
+                this.failed = true
+                this.recovering = true
+            }
+            this.pos = this.pos+1
+        }
+    }
+    inout fun advance(): Unit {
+        if (this.pos+1 < this.tokens.size) this.pos = this.pos+1
+        this.skipErrors()
+    }
+    inout fun eat(kind: String): Boolean {
+        if (this.peek() != kind) return false
+        this.advance()
+        return true
+    }
+    inout fun problem(i: Int, message: String): Unit {
+        if (this.recovering) return
+        this.failed = true
+        this.recovering = true
+        val line = lineOf(this.tokens,i)
+        val s = lexeme(this.tokens,i)
+        val place = if (s == "") "end" else "'" + s + "'"
+        val text = "[line ${line}] Error at " + place + ": " + message
+        if (this.binary) {
+            val status = stderr.writeBytes(asBytes(text + "\n"))
+            if (status is Err) exitProcess(74)
+        } else report(text)
+    }
+    inout fun expect(kind: String, message: String): Unit {
+        if (!this.eat(kind)) {
+            val i = this.pos
+            this.problem(i,message)
+        }
+    }
+    inout fun id(message: String): String {
+        val name = lexeme(this.tokens,this.pos)
+        this.expect("id",message)
+        return name
+    }
+    inout fun constant(i: Int): Unit {
+        this.constants = this.constants+1
+        if (this.constants > 256) this.problem(i,"Too many constants in one chunk.")
+    }
+    inout fun endScope(): Unit {
+        while (this.locals.size > 0 && scopeOf(this.locals,this.locals.size-1) == this.scope) {
+            val removed = this.locals.removeLast()
+        }
+        this.scope = this.scope-1
+    }
+    inout fun add(own kind: String, own name: String, line: Int, a: Int, b: Int, c: Int): Int {
+        val id = this.nodes.size
+        this.nodes.add(Node(kind,name,line,a,b,c,mutableListOf()))
+        return id
+    }
+    inout fun many(own kind: String, own name: String, line: Int, a: Int, b: Int, own items: MutableList<Int>): Int {
+        val id = this.nodes.size
+        this.nodes.add(Node(kind,name,line,a,b,0,items))
+        return id
+    }
+}
+
+fun parser(text: String): Parser = parserFromTokens(scan(text),false)
+
+fun parserFromTokens(own tokens: MutableList<Token>, binary: Boolean): Parser {
+    var nodes: MutableList<Node> = mutableListOf()
+    nodes.add(Node("nil","",0,0,0,0,mutableListOf()))
+    return Parser(tokens,0,nodes,0,mutableListOf(),-1,0,0,0,0,0,mutableListOf(),false,false,binary)
+}
+
+fun declare(inout p: Parser, name: String, i: Int): Int {
+    val line = lineOf(p.tokens,i)
+    val key = p.nodes.size
+    if (p.scope == 0) {
+        p.constant(i)
+        return p.add("global",name.clone(),line,0,0,0)
+    }
+    val prev = localIndex(p.locals,name)
+    if (prev >= 0 && scopeOf(p.locals,prev) == p.scope) p.problem(i,"Already a variable with this name in this scope.")
+    if (p.locals.size - p.localBase >= 255) p.problem(i,"Too many local variables in function.")
+    p.locals.add(Local(name.clone(),key,p.scope,p.function))
+    return p.add("local","@${key}",line,0,0,0)
+}
+
+fun captureCount(entries: MutableList<Capture>, depth: Int, key: Int): Int {
+    var count = 0
+    for (entry in entries) {
+        if (entry.depth == depth) {
+            count = count+1
+            if (entry.key == key) return -1
+        }
+    }
+    return count
+}
+
+// Each intervening closure needs an upvalue for the original binding.
+fun capture(inout p: Parser, local: Int, i: Int): Unit {
+    if (local < 0) return
+    val key = keyOf(p.locals,local)
+    var depth = functionOf(p.locals,local)+1
+    while (depth <= p.function) {
+        val count = captureCount(p.captures,depth,key)
+        if (count >= 0) {
+            if (count == 256) {
+                p.problem(i,"Too many closure variables in function.")
+                return
+            }
+            p.captures.add(Capture(depth,key))
+        }
+        depth = depth+1
+    }
+}
+
+fun captureImplicit(inout p: Parser, name: String, i: Int): Unit {
+    val local = localIndex(p.locals,name)
+    capture(&p,local,i)
+}
+
+fun resolve(inout p: Parser, name: String, i: Int): Int {
+    val local = localIndex(p.locals,name)
+    if (local < 0) {
+        p.constant(i)
+        return p.add("global",name.clone(),lineOf(p.tokens,i),0,0,0)
+    }
+    val key = keyOf(p.locals,local)
+    if (key == p.pending) p.problem(i,"Can't read local variable in its own initializer.")
+    capture(&p,local,i)
+    return key
+}

@@ -1,0 +1,275 @@
+package png
+import deflate.*
+
+class Image(val width: Int, val height: Int, val depth: Int, val color: Int,
+            val bits: Int, val stride: Int, val interlaced: Boolean)
+
+fun info(data: Array<UByte>): Image {
+    if (data.size < 33 || big(data,0) != 0x89504e47u || big(data,4) != 0x0d0a1a0au ||
+        big(data,8) != 13u || big(data,12) != 0x49484452u) invalid("invalid PNG signature or IHDR")
+    val w = big(data,16)
+    val h = big(data,20)
+    if (w == 0u || w > 8388608u || h == 0u || h > 8388608u) invalid("unsupported PNG dimensions")
+    val depth = data[24].toInt()
+    val color = data[25].toInt()
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) invalid("invalid bit depth")
+    val channels = when (color) {
+        0 -> 1
+        2 -> 3
+        3 -> 1
+        4 -> 2
+        6 -> 4
+        else -> invalid("invalid color type")
+    }
+    if ((channels != 1 && depth < 8) || (color == 3 && depth == 16)) invalid("invalid pixel format")
+    if (data[26].toInt() != 0 || data[27].toInt() != 0 || data[28].toInt() > 1) invalid("unknown PNG method")
+    val stride = (w.toInt()*channels*depth+7)/8
+    if ((stride+1).toLong()*h.toLong() > 67108864L) invalid("image over 64 MiB")
+    return Image(w.toInt(),h.toInt(),depth,color,depth*channels,stride,data[28].toInt() != 0)
+}
+
+fun abs(x: Int): Int = if (x < 0) -x else x
+
+fun predict(kind: Int, left: Int, above: Int, diag: Int): Int {
+    if (kind == 0) return 0
+    if (kind == 1) return left
+    if (kind == 2) return above
+    if (kind == 3) return (left+above)/2
+    if (kind != 4) invalid("invalid PNG filter")
+    return paethPredictor(left,above,diag)
+}
+
+fun paethPredictor(left: Int, above: Int, diag: Int): Int {
+    val a = abs(above-diag)
+    val b = abs(left-diag)
+    val c = abs(left+above-2*diag)
+    if (a <= b && a <= c) return left
+    return if (b <= c) above else diag
+}
+
+value class Pass(val x: Int, val y: Int, val dx: Int, val dy: Int)
+
+fun adam7(): Array<Pass> = arrayOf(
+    Pass(0,0,8,8), Pass(4,0,8,8), Pass(0,4,4,8), Pass(2,0,4,4),
+    Pass(0,2,2,4), Pass(1,0,2,2), Pass(0,1,1,2)
+)
+
+fun passStride(image: Image, pass: Pass): Int {
+    val count = (image.width-pass.x+pass.dx-1)/pass.dx
+    return (count*image.bits+7)/8
+}
+
+fun readPass(src: Array<UByte>, inout pixels: Array<UByte>, image: Image, start: Int,
+             pass: Pass): Int {
+    if (pass.x >= image.width || pass.y >= image.height) return start
+    val width = passStride(image,pass)
+    val bpp = (image.bits+7)/8
+    var prior = Array<UByte>(width) { i -> 0u }
+    var row = Array<UByte>(width) { i -> 0u }
+    var y = pass.y
+    var offset = start
+    while (y < image.height) {
+        if (src.size-offset <= width) invalid("partial PNG scanline")
+        val mode = src[offset].toInt()
+        offset = offset+1
+        var i = 0
+        while (i < width) {
+            val a = if (i >= bpp) row[i-bpp].toInt() else 0
+            val b = prior[i].toInt()
+            val c = if (i >= bpp) prior[i-bpp].toInt() else 0
+            row[i] = ((src[offset+i].toInt()+predict(mode,a,b,c)) and 255).toUByte()
+            i = i+1
+        }
+        var x = pass.x
+        var j = 0
+        while (x < image.width) {
+            if (image.bits < 8) {
+                val b = image.bits
+                val mask = (1 shl b)-1
+                val value = (row[(j*b)/8].toInt() shr (8-b-(j*b)%8)) and mask
+                val dst = y*image.stride+x*b/8
+                pixels[dst] = (pixels[dst].toInt() or (value shl (8-b-(x*b)%8))).toUByte()
+            } else {
+                var k = 0
+                while (k < bpp) {
+                    pixels[y*image.stride+x*bpp+k] = row[j*bpp+k]
+                    k = k+1
+                }
+            }
+            x = x+pass.dx
+            j = j+1
+        }
+        val swap = prior
+        prior = row
+        row = swap
+        offset = offset+width
+        y = y+pass.dy
+    }
+    return offset
+}
+
+fun decode(image: Image, stream: Array<UByte>): Array<UByte> {
+    val unpacked = unzlib(stream,67108864)
+    var pixels = Array<UByte>(image.stride*image.height) { i -> 0u }
+    var offset = 0
+    if (!image.interlaced) offset = readPass(unpacked.data,&pixels,image,0,Pass(0,0,1,1))
+    else {
+        for (pass in adam7()) {
+            offset = readPass(unpacked.data,&pixels,image,offset,pass)
+        }
+    }
+    if (offset != unpacked.data.size) invalid("surplus PNG scanlines")
+    return pixels
+}
+
+// Absolute value of a signed residual byte modulo 256. A full row may exceed Int.
+fun residualCost(delta: Int): Long {
+    val v = delta and 255
+    return (if (v < 128) v else 256-v).toLong()
+}
+
+// Score all five filters in one scan of each row. Keep the most expensive
+// residual (Paeth) in the output until a simpler filter wins.
+fun filterRow(pixels: Array<UByte>, pos: Int, prior: Int, stride: Int, bpp: Int,
+              inout out: Array<UByte>, dest: Int): Unit {
+    // A repeated row has zero Up cost. Only an all-zero row can tie
+    // it with a lower filter number. The output already contains zeros.
+    var i = 0
+    var nonzero = false
+    while (i < stride) {
+        val v = pixels[pos+i].toInt()
+        val above = if (prior < 0) 0 else pixels[prior+i].toInt()
+        if (v != above) break
+        if (v != 0) nonzero = true
+        i = i+1
+    }
+    if (i == stride) {
+        if (nonzero) out[dest] = 2u
+        return
+    }
+    var none = 0L
+    var sub = 0L
+    var up = 0L
+    var avg = 0L
+    var paeth = 0L
+    i = 0
+    while (i < stride) {
+        val a = if (i < bpp) 0 else pixels[pos+i-bpp].toInt()
+        val b = if (prior < 0) 0 else pixels[prior+i].toInt()
+        val c = if (prior < 0 || i < bpp) 0 else pixels[prior+i-bpp].toInt()
+        val v = pixels[pos+i].toInt()
+        val p = v-paethPredictor(a,b,c)
+        out[dest+1+i] = (p and 255).toUByte()
+        none = none+residualCost(v)
+        sub = sub+residualCost(v-a)
+        up = up+residualCost(v-b)
+        avg = avg+residualCost(v-(a+b)/2)
+        paeth = paeth+residualCost(p)
+        i = i+1
+    }
+    var f = 0
+    var best = none
+    if (sub < best) {
+        f = 1
+        best = sub
+    }
+    if (up < best) {
+        f = 2
+        best = up
+    }
+    if (avg < best) {
+        f = 3
+        best = avg
+    }
+    if (paeth < best) f = 4
+    out[dest] = f.toUByte()
+    if (f != 4) {
+        i = 0
+        while (i < stride) {
+            val a = if (i < bpp) 0 else pixels[pos+i-bpp].toInt()
+            val b = if (prior < 0) 0 else pixels[prior+i].toInt()
+            val v = pixels[pos+i].toInt()-predict(f,a,b,0)
+            out[dest+1+i] = (v and 255).toUByte()
+            i = i+1
+        }
+    }
+}
+
+// Each pass starts with an empty previous row. Clear unused low bits
+// when repacking sub-byte samples, including in reused row buffers.
+fun gatherRow(image: Image, pixels: Array<UByte>, pass: Pass, y: Int,
+              inout rows: Array<UByte>, pos: Int): Unit {
+    val bits = image.bits
+    val base = y*image.stride
+    var x = pass.x
+    var dst = pos
+    if (bits < 8) {
+        var shift = 8-bits
+        var packed = 0
+        val mask = (1 shl bits)-1
+        while (x < image.width) {
+            val sample = (pixels[base+x*bits/8].toInt() shr (8-bits-x*bits%8)) and mask
+            packed = packed or (sample shl shift)
+            if (shift == 0) {
+                rows[dst] = packed.toUByte()
+                dst = dst+1
+                shift = 8-bits
+                packed = 0
+            } else shift = shift-bits
+            x = x+pass.dx
+        }
+        if (shift != 8-bits) rows[dst] = packed.toUByte()
+    } else {
+        val bytes = bits/8
+        while (x < image.width) {
+            var i = 0
+            while (i < bytes) {
+                rows[dst] = pixels[base+x*bytes+i]
+                dst = dst+1
+                i = i+1
+            }
+            x = x+pass.dx
+        }
+    }
+}
+
+fun filtered(image: Image, pixels: Array<UByte>): Array<UByte> {
+    val bpp = (image.bits+7)/8
+    if (!image.interlaced) {
+        var plain = Array<UByte>(image.height*(image.stride+1)) { i -> 0u }
+        var y = 0
+        while (y < image.height) {
+            val pos = y*image.stride
+            filterRow(pixels,pos,pos-image.stride,image.stride,bpp,&plain,pos+y)
+            y = y+1
+        }
+        return plain
+    }
+    val passes = adam7()
+    var total = 0L
+    for (pass in passes) {
+        if (pass.x >= image.width || pass.y >= image.height) continue
+        val height = (image.height-pass.y+pass.dy-1)/pass.dy
+        total = total + height.toLong()*(passStride(image,pass)+1).toLong()
+    }
+    if (total > 67108864L) invalid("image over 64 MiB")
+    var out = Array<UByte>(total.toInt()) { i -> 0u }
+    var dest = 0
+    for (pass in passes) {
+        if (pass.x >= image.width || pass.y >= image.height) continue
+        val stride = passStride(image,pass)
+        var rows = Array<UByte>(2*stride) { i -> 0u }
+        var pos = 0
+        var prior = -1
+        var y = pass.y
+        while (y < image.height) {
+            gatherRow(image,pixels,pass,y,&rows,pos)
+            filterRow(rows,pos,prior,stride,bpp,&out,dest)
+            prior = pos
+            pos = stride-pos
+            dest = dest+stride+1
+            y = y+pass.dy
+        }
+    }
+    return out
+}

@@ -1,0 +1,57 @@
+package cron
+import koven.text.*
+import koven.io.*
+import koven.system.exitProcess
+import goawk.quoteArgument
+
+// V1 supplies the arguments after argv[0]. Diagnostics use the CLI name.
+fun usage(message: String): Nothing {
+    // A conditional String binding here currently fails native lowering.
+    var prefix = ""
+    if (message != "") prefix = message+"\n"
+    val written = stderr.write(prefix+"usage:\n  cronexpr [options] \"{cron expression}\"\noptions:\n"+
+        "  -l string\n    \tGo-compliant time layout to use for outputting time value(s), see <http://golang.org/pkg/time/#pkg-constants> (default \"Mon, 02 Jan 2006 15:04:05 MST\")\n"+
+        "  -n uint\n    \tnumber of resulting time values to output (default 1)\n"+
+        "  -t string\n    \twhole or partial RFC3339 time value (i.e. \"2006-01-02T15:04:05Z07:00\") against which the cron expression is evaluated, now if not present\n")
+    if (written is Err || message != "") exitProcess(2)
+    exitProcess(0)
+}
+
+fun badCount(text: String, reason: String): Nothing =
+    usage("invalid value "+quoteArgument(text)+" for flag -n: "+reason)
+
+// Go's uint flag recognizes explicit bases and legacy octal. A separator
+// can follow a base prefix or a digit, but cannot end the number.
+fun outputCount(text: String): ULong {
+    val a = text.toCharArray()
+    var base = 10
+    var i = 0
+    if (a.size >= 2 && a[0] == '0') {
+        if (a[1] == 'x' || a[1] == 'X') base = 16
+        else if (a[1] == 'o' || a[1] == 'O') base = 8
+        else if (a[1] == 'b' || a[1] == 'B') base = 2
+        else i = 1
+        if (i == 0) i = 2
+        else base = 8
+    }
+    var separator = i == 0 || i == a.size
+    var count = 0uL
+    while (i < a.size) {
+        val c = a[i]
+        i = i+1
+        if (c == '_') {
+            if (separator) badCount(text,"parse error")
+            separator = true
+            continue
+        }
+        separator = false
+        val value = if (c >= '0' && c <= '9') c.code-48
+            else if (c >= 'a' && c <= 'f') c.code-87
+            else if (c >= 'A' && c <= 'F') c.code-55 else 16
+        if (value >= base) badCount(text,"parse error")
+        if (count > (18446744073709551615uL-value.toULong())/base.toULong()) badCount(text,"value out of range")
+        count = count*base.toULong()+value.toULong()
+    }
+    if (separator) badCount(text,"parse error")
+    return if (count == 0uL) 1uL else count
+}

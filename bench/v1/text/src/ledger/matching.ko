@@ -1,0 +1,158 @@
+package ledger
+import koven.text.*
+import koven.algorithms.*
+
+// Slot order survives a zero balance and a new purchase of the same lot.
+class Inventory(var sizes: MutableMap<String,Int>, var slots: MutableMap<String,String>,
+                var held: MutableMap<String,Long>, var days: MutableMap<String,String>) {
+    inout fun book(t: Transaction, p: Posting, o: Options, pending: Boolean): Unit {
+        if (p.units.symbol == "") return
+        val written = before(tradeText(p.raw)," @")
+        if (!hasDetails(written) && (pending || (!hasTrade(p.raw) && !inferredLot(p,o)))) return
+        val lot = details(t,p,o)
+        val suffix = lotAnnotation(lot)
+        if (suffix == "") return
+        val group = code(p.account,p.units.symbol)
+        val key = code(group,suffix)
+        if (!this.held.contains(key)) {
+            val i = this.sizes[group] ?: 0
+            this.slots[code(group,i.toString())] = suffix.clone()
+            this.sizes[group.clone()] = i+1
+        }
+        add(&this.held,key,p.units.n)
+        val day = if (lot.day != "" || pending) lot.day.clone() else primaryLotDate(t,p)
+        val prior = get(this.days,key)
+        if (day != "" && (prior == "" || day < prior)) this.days[key.clone()] = day.clone()
+    }
+
+    inout fun commit(t: Transaction, posts: MutableList<Posting>, o: Options): Unit {
+        for (p in posts) { this.book(t,p,o,false) }
+    }
+}
+
+// Internal annotations must parse independently of the report date format.
+// A locale-specific month name must never change which lot a sale closes.
+fun lotAnnotation(lot: Lot): String {
+    var suffix = ""
+    if (lot.price.kind == 1) {
+        val value = if (lot.extra == "") stringOf(lot.price) else wideLotText(lot.price,lot.extra)
+        suffix = (if (lot.fixed) " {=" else " {")+value+"}"
+    }
+    if (lot.day != "") suffix = suffix+" ["+lot.day+"]"
+    if (lot.tag != "") suffix = suffix+" ("+lot.tag+")"
+    return suffix
+}
+
+fun primaryLotDate(t: Transaction, p: Posting): String {
+    val local = noteDay(p.note,false)
+    return if (local == "") t.date.clone() else date(local,before(t.date,"/"))
+}
+
+fun inventory(): Inventory = Inventory(mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+
+fun matching(o: Options): Boolean =
+    o.opt("--lot-matching") == "fifo" || o.opt("--lot-matching") == "lifo"
+
+// Pending sales affect availability without changing the committed inventory.
+fun available(group: String, stock: Inventory, pending: Inventory): MutableList<String> {
+    val size = stock.sizes[group] ?: 0
+    val extra = pending.sizes[group] ?: 0
+    var keys: MutableList<String> = mutableListOf()
+    var i = 0
+    while (i < size+extra) {
+        val index = i
+        i = i+1
+        val suffix = if (index < size) get(stock.slots,code(group,index.toString()))
+                     else get(pending.slots,code(group,(index-size).toString()))
+        val key = code(group,suffix)
+        if (index >= size && stock.held.contains(key)) continue
+        val quantity = checkedAdd(amountFor(stock.held,key),amountFor(pending.held,key))
+        if (quantity <= 0L) continue
+        val day = if (index < size) get(stock.days,key) else get(pending.days,key)
+        if (day == "") continue
+        keys.add(code(day+right(index.toString(),10),suffix))
+    }
+    keys.sort()
+    return keys
+}
+
+fun saleLeg(p: Posting, quantity: Long, suffix: String, cost: Long): Posting {
+    val units = Amount(p.units.symbol.clone(),-quantity,p.units.style)
+    val trade = hasTrade(p.raw)
+    val weight = if (trade) Amount(p.weight.symbol.clone(),cost,p.weight.style) else copyAmount(units)
+    var raw = stringOf(valOf(units))+suffix
+    if (trade) {
+        val text = tradeText(p.raw)
+        val total = text.contains(" @@")
+        val marker = if (virtualTrade(p.raw)) (if (total) " (@@) " else " (@) ")
+                     else if (total) " @@ " else " @ "
+        if (total) {
+            val precision = p.weight.style.precision+p.units.style.precision+6
+            val value = if (precision < 9) rounded(abs(cost),precision) else abs(cost)
+            raw = raw+marker+stringOf(Value(1,p.weight.symbol.clone(),value,p.weight.style))
+        } else raw = raw+marker+after(text," @").trim()
+    }
+    return Posting(p.account.clone(),units,weight,p.note.clone(),raw,p.marker.clone(),p.virtual,p.implied,
+        p.original.clone(),p.line,p.generated,p.separateNote)
+}
+
+fun sell(t: Transaction, p: Posting, stock: Inventory, inout pending: Inventory,
+         o: Options, inout output: MutableList<Posting>): Unit {
+    val group = code(p.account,p.units.symbol)
+    val lots = available(group,stock,pending)
+    if (lots.size == 0) {
+        output.add(copyPost(p))
+        return
+    }
+    val newest = o.opt("--lot-matching") == "lifo"
+    val total = -p.units.n
+    var left = total
+    var cost = p.weight.n
+    var i = 0
+    while (i < lots.size && left > 0L) {
+        val idx = if (newest) lots.size-1-i else i
+        val suffix = after(lots[idx],"\0")
+        val key = code(group,suffix)
+        val open = checkedAdd(amountFor(stock.held,key),amountFor(pending.held,key))
+        val taken = if (left < open) left else open
+        val share = if (taken == left) cost else applyRatio(p.weight.n,taken,total)
+        var part = saleLeg(p,taken,suffix,share)
+        if (!hasTrade(p.raw) && suffix.contains(" {")) {
+            val basis = costBasis(part,o)
+            part = withWeight(part,basis)
+        }
+        pending.book(t,part,o,true)
+        output.add(part)
+        left = left-taken
+        cost = cost-share
+        i = i+1
+    }
+    // Leave an oversold remainder unannotated and conserve the original cost.
+    if (left > 0L) output.add(saleLeg(p,left,"",cost))
+}
+
+fun matchSales(t: Transaction, posts: MutableList<Posting>, stock: Inventory, o: Options): MutableList<Posting> {
+    var pending = inventory()
+    var result: MutableList<Posting> = mutableListOf()
+    for (p in posts) {
+        val raw = before(tradeText(p.raw)," @")
+        if (!p.implied && p.units.n < 0L && p.units.symbol != "" && !hasDetails(raw)) {
+            sell(t,p,stock,&pending,o,&result)
+        } else {
+            pending.book(t,p,o,true)
+            result.add(copyPost(p))
+        }
+    }
+    return result
+}
+
+fun hasExchange(posts: MutableList<Posting>): Boolean {
+    for (p in posts) {
+        if (hasTrade(p.raw)) return true
+    }
+    return false
+}
+
+fun inferredLot(p: Posting, o: Options): Boolean =
+    matching(o) && !p.implied && !hasDetails(p.raw) && !hasTrade(p.raw) && p.units.n != 0L &&
+        p.units.symbol != p.weight.symbol && p.weight.symbol != ""

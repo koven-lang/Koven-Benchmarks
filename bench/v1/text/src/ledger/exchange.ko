@@ -1,0 +1,138 @@
+package ledger
+import koven.text.*
+import koven.time.systemNow
+
+// Collect quote dates before repricing. A quote involving only hidden
+// currencies affects the next posting, without its own revaluation row.
+fun exchangeDates(t: Transaction, first: String, day: String, end: Boolean, settle: Boolean, open: MutableMap<String,Long>,
+                  book: Book, o: Options, inout window: RegisterWindow, inout sums: MutableMap<String,Long>,
+                  inout symbols: MutableList<String>, inout last: LastRow): Unit {
+    val limit = if (end && !o.has("--now") && !o.has("--end"))
+        shifted("1970/01/01",(systemNow().epochSeconds/86400L).toInt()) else day.clone()
+    // Offsetting cash may hide a priced position in the display total.
+    // A second forced market conversion uses only that displayed balance.
+    val offset = !visible("",sums,symbols) && !(o.has("--market") && o.opt("--exchange").contains("!"))
+    val target = if (registerExchange(o)) o.opt("--exchange") else ""
+    var dates: MutableList<String> = mutableListOf()
+    var prior = first.clone()
+    for (q in book.rates) {
+        if (q.day > limit) break
+        if (target != "" && q.source != target && q.target != target) continue
+        if (q.day <= prior) continue
+        if (amountFor(sums,code("",q.source)) == 0L && amountFor(sums,code("",q.target)) == 0L) {
+            if (!offset || (amountFor(open,q.source) == 0L && amountFor(open,q.target) == 0L)) continue
+        }
+        dates.add(q.day.clone())
+        prior = q.day.clone()
+    }
+    val quoted = dates.size
+    if (prior != limit) dates.add(limit)
+    prior = first.clone()
+    var i = 0
+    for (date in dates) {
+        val quote = i < quoted || end
+        val event = if (quote) Transaction(-2-i,date.clone(),date.clone(),"","","Commodities revalued","","revaluation")
+                    else renamed(t,t.id)
+        exchangeChange(event,quote,settle,open,prior,date,book,o,&window,&sums,&symbols,&last)
+        prior = date.clone()
+        i = i+1
+    }
+}
+
+// Compare balances by destination, then exchange the difference itself.
+// A forced destination can turn a denomination switch into a visible zero.
+fun exchangeChange(t: Transaction, quote: Boolean, settle: Boolean, open: MutableMap<String,Long>, first: String, day: String,
+                   book: Book, o: Options, inout window: RegisterWindow, inout sums: MutableMap<String,Long>,
+                   inout symbols: MutableList<String>, inout last: LastRow): Unit {
+    val change = exchangeDeltas(open,first,day,book,o)
+    // A single destination already has scalar rounding and display
+    // filters. Reuse them to advance the last visible settlement once.
+    if (registerExchange(o)) {
+        val target = o.opt("--exchange")
+        val delta = amountFor(change,target)
+        if (delta == 0L) return
+        if (quote) {
+            val a = quantity(delta,target,book.styles)
+            val row = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false)
+            renderPosting(t,row,book.styles,o,&window,&sums,&symbols,&last)
+        } else if (settle) {
+            // The next converted posting reconciles its rounded total and
+            // amount together. Preserve its previous visible balance.
+            advance(&sums,&symbols,target,delta)
+        } else {
+            var adjustment: MutableMap<String,Long> = mutableMapOf()
+            adjustment[code("",target)] = delta
+            adjustLots(t,quoteChange(delta,quoteStyle(book.styles,target).precision) != 0L,adjustment,
+                       mutableListOf(target),book.styles,o,&window,&sums,&symbols,&last)
+        }
+        return
+    }
+    var visible = false
+    var amounts: MutableMap<String,Long> = mutableMapOf()
+    var keys: MutableList<String> = mutableListOf()
+    for ((symbol,n) in change) {
+        if (n == 0L) continue
+        advance(&sums,&symbols,symbol,n)
+        val delta = quantity(n,symbol,book.styles)
+        if (quoteChange(n,delta.style.precision) != 0L) visible = true
+        val shown = valuation(delta,day,book,o)
+        advance(&amounts,&keys,shown.symbol,shown.n)
+    }
+    if (!visible || (!quote && o.has("--no-rounding"))) return
+    val account = if (quote) "<Revalued>" else "<Adjustment>"
+    renderCompound(t,account,"",amounts,keys,book.styles,o,&window,sums,symbols,&last,false)
+}
+
+fun exchangeDeltas(open: MutableMap<String,Long>, first: String, day: String, book: Book, o: Options): MutableMap<String,Long> {
+    var change: MutableMap<String,Long> = mutableMapOf()
+    for ((source,n) in open) {
+        if (n == 0L) continue
+        val base = quantity(n,source,book.styles)
+        val old = valuation(base,first,book,o)
+        val current = valuation(base,day,book,o)
+        add(&change,old.symbol,-old.n)
+        add(&change,current.symbol,current.n)
+    }
+    return change
+}
+
+// A final -G subtracts cost in its original currency. A later -X
+// instead exchanges the difference a second time.
+fun registerGain(o: Options): Boolean {
+    if (o.command != "reg" || !o.has("--gain") || o.has("--plopen") || !simpleMarket(o) ||
+        o.has("interval") || o.has("--subtotal") || o.has("--collapse") || o.has("--by-payee") ||
+        o.has("--dow") || o.has("--average") || o.has("--deviation") || o.has("--invert")) return false
+    return singleTarget(o.opt("--exchange")) && optionAfter(o.flags,"--exchange","--gain")
+}
+
+// Cost is unchanged. All simultaneous switches of the market component
+// belong to a single register row, including the retired source units.
+fun gainChange(open: MutableMap<String,Long>, first: String, day: String, label: String, book: Book, o: Options,
+               inout result: MutableList<Entry>): Unit {
+    val change = exchangeDeltas(open,first,day,book,o)
+    var posts: MutableList<Posting> = mutableListOf()
+    for ((symbol,n) in change) {
+        if (n == 0L) continue
+        val a = quantity(n,symbol,book.styles)
+        posts.add(Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false))
+    }
+    if (posts.size == 0) return
+    val t = Transaction(result.size,label.clone(),label.clone(),"","","Commodities revalued","","revaluation")
+    result.add(Entry(t,posts))
+}
+
+fun renderGain(e: Entry, styles: MutableMap<String,Style>, o: Options, inout window: RegisterWindow,
+               inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>, inout last: LastRow): Unit {
+    var change: MutableMap<String,Long> = mutableMapOf()
+    var keys: MutableList<String> = mutableListOf()
+    var visible = false
+    for (p in e.posts) {
+        advance(&sums,&symbols,p.units.symbol,p.units.n)
+        advance(&change,&keys,p.units.symbol,p.units.n)
+        if (quoteChange(p.units.n,p.units.style.precision) != 0L) visible = true
+    }
+    // A hidden change still reprices the balance. It never consumes a
+    // head or tail slot, even when ordinary zero postings are requested.
+    if (!visible) return
+    renderCompound(e.transaction,"<Revalued>","",change,keys,styles,o,&window,sums,symbols,&last,false)
+}

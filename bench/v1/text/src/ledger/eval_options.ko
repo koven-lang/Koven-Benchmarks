@@ -1,0 +1,150 @@
+package ledger
+import koven.text.*
+
+// A local may shadow a bare option, but options.<name> still reads the
+// report setting. Store only active switches in the private namespace.
+fun bindEvalOptions(flags: MutableMap<String,String>, inout env: MutableMap<String,Value>): Unit {
+    for ((key,value) in flags) {
+        if (toggle(key)) env["\0option"+key] = flagValue(value != "")
+    }
+    if (flags.contains("--related-all")) env["\0option--related"] = flagValue(true)
+    if (flags.contains("--lot-tags") || flags.contains("--lot-notes")) {
+        env["\0option--lot-tags"] = flagValue(true)
+        env["\0option--lot-notes"] = flagValue(true)
+    }
+    if (flags.contains("--rich-data") || flags.contains("--detail")) {
+        env["\0option--rich-data"] = flagValue(true)
+        env["\0option--detail"] = flagValue(true)
+    }
+    val revalue = flags.contains("--gain") || flags.contains("--market") || flags.contains("--basis") ||
+        flags.contains("--historical") || flags.contains("--exchange") || flags.contains("--revalued")
+    if (revalue) {
+        // The normalized flags do not retain argv order between opposing switches.
+        if (flags.contains("--quantity") || flags.contains("--no-revalued")) env["\0option--revalued"] = nothing()
+        else env["\0option--revalued"] = flagValue(true)
+    }
+    env["\0option--group-by"] = text(get(flags,"--group-by"))
+    env["\0option--file"] = text(get(flags,"--file"))
+    env["\0option--only"] = text(get(flags,"--only"))
+}
+
+fun evalReportOption(raw: String, env: MutableMap<String,Value>): Value {
+    val member = if (raw.startsWith("options.") || raw.startsWith("options().")) after(raw,".") else raw.clone()
+    val name = if (member.endsWith("()")) drop(member,2) else member.clone()
+    if (name == "options") return Value(14,"options",1L,unitStyle())
+    if (name == "is_seq" || name == "post") return flagValue(false)
+    // Functions take precedence over same-named options. Some command
+    // line switches have no corresponding expression identifier.
+    if (name == "round" || name == "unround" || name == "percent" || name == "quantity" ||
+        name == "market" || name == "reverse" || name == "ignore_assertions" ||
+        name == "plot_total" || name == "plot_amount") unsupported("expression "+raw)
+    val key = "--"+replaceText(name,"_","-")
+    if (toggle(key)) {
+        val slot = "\0option"+key
+        if (!env.contains(slot)) return flagValue(false)
+        val setting = resolve(env,slot)
+        if (setting.kind == 0) unsupported("option order "+name)
+        return setting
+    }
+    val option = if (name.endsWith("_")) drop(key,1) else key.clone()
+    if (option == "--group-by" || option == "--only") return resolve(env,"\0option"+option)
+    unsupported("expression "+raw)
+}
+
+fun evalReportCall(name: String): Boolean =
+    name == "ansify_if" || name == "is_seq" || name == "to_sequence" || name == "get_at" || name == "top_amount" ||
+    name == "rounded" || name == "roundto_commodity" || name == "to_boolean"
+
+// A sequence is true if any component is true, including nested ones.
+fun sequenceTruth(x: Value, env: MutableMap<String,Value>): Boolean {
+    var i = 0
+    while (env.contains(sequenceKey(x.n,i))) {
+        if (expressionTruth(resolve(env,sequenceKey(x.n,i)),env)) return true
+        i = i+1
+    }
+    return false
+}
+
+// A cast preserves the sequence type even for a single element.
+fun castSequence(x: Value, inout env: MutableMap<String,Value>): Value {
+    if (x.kind == 11) return dup(x)
+    var items: MutableList<Value> = mutableListOf()
+    if (x.kind != 0) items.add(dup(x))
+    return sequenceValue(items,&env)
+}
+
+fun reportElement(x: Value, index: Long, env: MutableMap<String,Value>): Value {
+    if (x.kind != 11) return if (index == 0L) dup(x) else nothing()
+    if (index < 0L || index > 2147483647L) return nothing()
+    val key = sequenceKey(x.n,index.toInt())
+    return if (env.contains(key)) resolve(env,key) else nothing()
+}
+
+fun reportIndex(x: Value): Long {
+    if (x.kind == 0 || x.kind == 4 || x.kind == 15) return x.n
+    if (x.kind == 2) return integer(x.text).toLong()
+    val n = evalNumberFunction("to_int",x,nothing())
+    return n.n
+}
+
+fun topAmount(x: Value, env: MutableMap<String,Value>): Value {
+    if (x.kind == 11) return topAmount(reportElement(x,0L,env),env)
+    // evalMoney stores components in commodity display order.
+    if (x.kind == 9) return evalPart(x,0,env)
+    return dup(x)
+}
+
+// rounded changes display only. roundto_commodity changes the quantity
+// before aggregation, except when no positive precision is declared.
+fun reportRound(x: Value, root: Value, physical: Boolean, inout env: MutableMap<String,Value>): Value {
+    if (scalar(x)) return dup(x)
+    if (x.kind == 1) {
+        val style = evalUnit(x.text,env)
+        if (!physical || style.precision == 0) return dup(x)
+        return Value(1,x.text.clone(),rounded(x.n,style.precision),style)
+    }
+    if (x.kind != 9 && x.kind != 11) {
+        checkRounding(if (physical) "roundto_commodity" else "rounded",x,root,env)
+        unsupported("rounding operand")
+    }
+    var parts: MutableList<Value> = mutableListOf()
+    var i = 0
+    while (true) {
+        val key = if (x.kind == 9) componentKey(x.n,i) else sequenceKey(x.n,i)
+        if (!env.contains(key)) break
+        val part = resolve(env,key)
+        parts.add(reportRound(part,root,physical,&env))
+        i = i+1
+    }
+    if (x.kind == 9) return collectBalance(parts,false,&env)
+    return sequenceValue(parts,&env)
+}
+
+// A comma list as the entire call forms the argument list, unlike a
+// single computed sequence. Reuse the expression scanner for decimals.
+fun evalReportFunction(name: String, raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (raw == "") {
+        if (name == "is_seq") return flagValue(false)
+        unsupported("missing argument "+name)
+    }
+    var nesting = depth
+    var tail = raw.clone()
+    while (tail.startsWith("(") && tail.endsWith(")") && scanExpression(tail.toCharArray(),"",true).at < 0) {
+        if (scanExpression(tail.toCharArray(),"call",true).at >= 0) break
+        nesting = nesting+1
+        if (nesting > 80) unsupported("expression depth")
+        tail = cut(tail,1,tail.byteLength()-1).trim()
+    }
+    if (name == "ansify_if") return evalAnsify(tail,&env,nesting)
+    val list = scanExpression(tail.toCharArray(),"",true).op == ","
+    val value = evalExpression(tail,&env,nesting+1)
+    if (name == "is_seq") return flagValue(list || value.kind == 11)
+    if (name == "rounded" || name == "roundto_commodity") return reportRound(value,value,name == "roundto_commodity",&env)
+    if (name == "top_amount") return topAmount(value,env)
+    val first = if (list) reportElement(value,0L,env) else dup(value)
+    if (name == "to_sequence") return castSequence(first,&env)
+    if (name == "to_boolean") return flagValue(expressionTruth(first,env))
+    if (!list || value.kind != 11 || !env.contains(sequenceKey(value.n,1))) unsupported("missing index")
+    val index = reportElement(value,1L,env)
+    return reportElement(first,reportIndex(index),env)
+}

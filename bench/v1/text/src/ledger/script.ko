@@ -1,0 +1,62 @@
+package ledger
+import koven.io.*
+import koven.text.*
+
+// Ledger splits a command into literal arguments. Single quotes preserve
+// backslashes, double quotes allow escapes, and neither expands variables.
+fun scriptArgs(line: String, path: String): Array<String> {
+    val data = buildString { b ->
+        b.append("--file")
+        b.append('\0')
+        b.append(path)
+        var quote = 0
+        var escaped = false
+        var start = true
+        for (c in line.toCharArray()) {
+            if (escaped) escaped = false
+            else if (c.code == 92 && quote != 39) {
+                escaped = true
+                continue
+            } else if (quote == 0 && (c.code == 32 || (c.code >= 9 && c.code <= 13))) {
+                start = true
+                continue
+            } else if ((c.code == 34 || c.code == 39) && (quote == 0 || quote == c.code)) {
+                quote = if (quote == 0) c.code else 0
+                continue
+            }
+            if (start) b.append('\0')
+            b.append(c)
+            start = false
+        }
+        if (escaped) die("Invalid use of backslash")
+        if (quote != 0) die("Unterminated string, expected '"+Char(quote).toString()+"'")
+        b.append("")
+    }
+    val args = data.split("\0")
+    return when (args) {
+        is Ok -> args.success
+        is Err -> die("invalid separator")
+    }
+}
+
+fun draftScript(inout book: Book, outer: Options): Result<Unit,IoError> {
+    val path = outer.opt("--script")
+    val input = File.readText(path,67108864)
+    if (input is Err) die("Could not open script file '"+path+"'")
+    var stock = draftStock(book.entries,outer)
+    var policy = outer.opt("--lot-matching")
+    for (raw in input.success.lines()) {
+        val line = raw.trim()
+        if (line == "" || line.startsWith("#")) continue
+        val args = scriptArgs(line,outer.path)
+        var o = parse(args,true)
+        if (o.command != "xact" || o.has("extra-files")) unsupported("script "+o.command)
+        if (o.has("--lot-matching")) policy = o.opt("--lot-matching")
+        else o.flags["--lot-matching"] = policy.clone()
+        if (!o.has("--now")) o.flags["--now"] = outer.opt("--now")
+        o.flags["script-line"] = "true"
+        o.prepare(book.names,book.entries,book.styles)
+        draft(&book,o,&stock)
+    }
+    return stdout.flush()
+}

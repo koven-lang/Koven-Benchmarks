@@ -1,0 +1,115 @@
+package logfile
+import binary.*
+import koven.io.*
+import koven.text.*
+
+value class LiveFile(val level: ULong, val number: ULong, val bytes: ULong)
+class Descriptor(var log: ULong, var previous: ULong, var last: ULong, var hasLog: Boolean,
+                 var hasNext: Boolean, var hasLast: Boolean, var live: MutableMap<String,LiveFile>)
+
+// An edit can move a file to another level without rewriting it. Apply the
+// deleted set before additions, as in VersionSet::Builder::Apply.
+fun updateFiles(inout live: MutableMap<String,LiveFile>, removed: MutableList<Removed>,
+                added: MutableList<LiveFile>): Unit {
+    for (file in removed) {
+        val prior = live.remove("${file.level}/${file.id}")
+    }
+    for (file in added) {
+        live["${file.level}/${file.number}"] = file
+    }
+}
+
+fun currentName(data: Array<UByte>): String {
+    if (data.size < 11 || data[data.size-1] != 10u || !digits(data,9,data.size-1))
+        writeError("Corruption: invalid CURRENT")
+    val text = decodeUtf8(data)
+    if (text is Err) writeError("Corruption: invalid CURRENT")
+    if (!text.success.startsWith("MANIFEST-")) writeError("Corruption: invalid CURRENT")
+    return field(data,0,data.size-1)
+}
+
+fun fileNumber(name: String): ULong? {
+    val bytes = name.toBytes()
+    var n = 0uL
+    var i = 0
+    while (i < bytes.size-4) {
+        val d = (bytes[i].toInt()-48).toULong()
+        if (n > (18446744073709551615uL-d)/10uL) return null
+        n = n*10uL+d
+        i = i+1
+    }
+    return n
+}
+
+fun fileStem(number: ULong): String = buildString { b ->
+    val text = number.toString()
+    var i = text.byteLength()
+    while (i < 6) {
+        b.append('0')
+        i = i+1
+    }
+    b.append(text)
+}
+
+// Names are relative to a previously listed, quiescent directory. Never
+// follow an entry that was listed as a symlink or another non-regular file.
+fun inputFile(root: String, files: MutableMap<String,Boolean>, name: String): Array<UByte> {
+    if (files[name] != true) writeError("Corruption: missing or nonregular file "+name)
+    val read = File.readBytes(root+"/"+name,67108864)
+    if (read is Err) writeError("Cannot read "+name+": "+read.error.description)
+    return read.success
+}
+
+fun replayTables(root: String, files: MutableMap<String,Boolean>, live: MutableMap<String,LiveFile>,
+                 inout state: Replay): Unit {
+    for ((key,file) in live) {
+        val stem = fileStem(file.number)
+        val current = stem+".ldb"
+        val name = if (files.contains(current)) current else stem+".sst"
+        val data = inputFile(root,files,name)
+        if (data.size.toULong() != file.bytes) writeError("Corruption: table length mismatch")
+        restoreTable(data,&state)
+    }
+}
+
+public fun snapshot(args: Array<String>): Result<Unit,IoError> {
+    if (args.size != 1 || args[0] == "") writeError("usage: snapshot directory")
+    val root = args[0].clone()
+    val entries = Directory.list(root,8192)?
+    var files: MutableMap<String,Boolean> = mutableMapOf()
+    for (entry in entries) {
+        files[entry.name.clone()] = entry.kind == DirectoryEntryKind.File
+    }
+    val pointer = inputFile(root,files,"CURRENT")
+    val descriptor = inputFile(root,files,currentName(pointer))
+    var catalog = replay(true)
+    logs(descriptor,true,&catalog)
+    if (!catalog.meta.hasNext || !catalog.meta.hasLog || !catalog.meta.hasLast)
+        writeError("Corruption: incomplete descriptor")
+
+    // Use a separate replay so the table set remains borrowed while the
+    // contents are reduced. Sequence numbers determine order, not filenames.
+    var state = replay(true)
+    // WAL recovery can advance the snapshot past the last manifest edit.
+    // Replay it first so even older table versions use the final watermark.
+    state.meta.last = catalog.meta.last
+    for (entry in entries) {
+        if (fileType(entry.name) == 1) {
+            val id = fileNumber(entry.name)
+            if (id == null) continue
+            // ParseFileName accepts leading zeros; RecoverLogFile opens the
+            // canonical name. An alias cannot introduce different records.
+            if (id >= catalog.meta.log || id == catalog.meta.previous) {
+                val expected = fileStem(id)+".log"
+                if (files[expected] != true) writeError("Corruption: missing canonical log")
+                if (entry.name != expected) continue
+                val wal = inputFile(root,files,entry.name)
+                logs(wal,false,&state)
+            }
+        }
+    }
+    borrow val live = catalog.meta.live
+    replayTables(root,files,live,&state)
+    emit(state.latest)
+    return stdout.flush()
+}

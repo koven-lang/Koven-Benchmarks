@@ -1,0 +1,55 @@
+package logfile
+import koven.io.*
+import koven.algorithms.*
+
+class Version(val sequence: ULong, val deleted: Boolean, val value: String)
+
+// Retain tombstones so an older WAL supplied later cannot resurrect a key.
+class Replay(val strict: Boolean, var latest: MutableMap<String,Version>, var seen: MutableMap<ULong,String>,
+             var meta: Descriptor)
+
+fun replay(strict: Boolean): Replay =
+    Replay(strict,mutableMapOf<String,Version>(),mutableMapOf<ULong,String>(),
+           Descriptor(0uL,0uL,0uL,false,false,false,mutableMapOf<String,LiveFile>()))
+
+// One sequence identifies one operation even if a newer value hides it.
+// The key and value are hex strings, so '=' cannot occur in either.
+fun remember(inout seen: MutableMap<ULong,String>, sequence: ULong, own operation: String): Unit {
+    if (seen.contains(sequence)) {
+        borrow val prior = seen.requireValue(sequence)
+        if (prior != operation) writeError("Corruption: conflicting versions")
+    } else seen[sequence] = operation
+}
+
+fun apply(inout latest: MutableMap<String,Version>, own key: String, own value: String, deleted: Boolean, sequence: ULong): Unit {
+    if (latest.contains(key)) {
+        borrow val old = latest.requireValue(key)
+        if (old.sequence >= sequence) return
+    }
+    latest[key] = Version(sequence,deleted,value)
+}
+
+fun emit(latest: MutableMap<String,Version>): Unit {
+    // Two lowercase hex digits per byte preserve bytewise prefix order.
+    var keys: MutableList<String> = mutableListOf()
+    for ((key,version) in latest) {
+        if (!version.deleted) keys.add(key.clone())
+    }
+    keys.sort()
+    for (key in keys) {
+        borrow val version = latest.requireValue(key)
+        checkedLine(key+"="+version.value)
+    }
+}
+
+public fun restore(args: Array<String>): Result<Unit,IoError> {
+    if (args.size == 0) writeError("usage: restore wal...")
+    var state = replay(true)
+    for (path in args) {
+        val data = File.readBytes(path,67108864)?
+        logs(data,false,&state)
+    }
+    // No output until every complete record in every file has been checked.
+    emit(state.latest)
+    return stdout.flush()
+}

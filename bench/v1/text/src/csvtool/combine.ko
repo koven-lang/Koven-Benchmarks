@@ -1,0 +1,240 @@
+package csvtool
+import koven.text.*
+import koven.io.*
+import runes.lower
+import runes.lowerRanges
+import wire.asBytes
+import wire.byteSize
+
+fun catTables(t: Table, o: Options): String {
+    val byRow = o.file(0) == "rows"
+    if (!byRow && o.file(0) != "columns") die("Expected rows or columns")
+    if (o.args.size < 2) die("Missing input")
+    var rest: MutableList<Table> = mutableListOf()
+    var i = 2
+    var n = t.rows()
+    val pad = o.has("--pad")
+    while (i < o.args.size) {
+        val other = load(o.file(i),o)
+        if (pad && n < other.rows()) n = other.rows()
+        if (!pad && n > other.rows()) n = other.rows()
+        rest.add(other)
+        i = i + 1
+    }
+    val header = o.first()
+    return buildString { b ->
+        if (byRow) {
+            var r = 0
+            while (r < t.rows()) {
+                b.append(row(t,r,t.cols(r)))
+                b.append('\n')
+                r = r + 1
+            }
+            for (table in rest) {
+                r = header
+                while (r < table.rows()) {
+                    b.append(row(table,r,table.cols(r)))
+                    b.append('\n')
+                    r = r + 1
+                }
+            }
+        } else {
+            var k = 0
+            while (k < n) {
+                b.append(row(t,k,t.cols(0)))
+                for (table in rest) {
+                    b.append(',')
+                    b.append(row(table,k,table.cols(0)))
+                }
+                b.append('\n')
+                k = k + 1
+            }
+        }
+    }
+}
+
+// A malformed component bypasses both transforms. Valid marker-range
+// characters are encoded as a run of byte markers and still permit trimming.
+fun joinPart(s: String, fold: Array<Int>): String {
+    if (byteSize(s) != s.byteLength()) {
+        val text = decodeUtf8(asBytes(s))
+        if (text is Err) return s.clone()
+    }
+    val clean = trimField(s)
+    if (fold.size == 0) return clean
+    return buildString { b ->
+        for (c in clean.toCharArray()) { b.append(Char(lower(c.code,fold))) }
+    }
+}
+
+// Prefix each component with its UTF-8 length. Embedded separators and empty
+// keys then remain distinct across multi-column joins.
+fun joinKey(t: Table, i: Int, cols: MutableList<Int>, nulls: Boolean, fold: Array<Int>): String {
+    if (cols.size == 0) return "*"
+    var key = ""
+    for (col in cols) {
+        val part = joinPart(t.get(i,col),fold)
+        if (part == "" && !nulls) return ""
+        key = key + "${part.byteLength()}:" + part
+    }
+    return key
+}
+
+// Quote against the output delimiter and the complete joined column count.
+fun joinRow(t: Table, i: Int, delim: String, width: Int): String = buildString { out ->
+    var j = 0
+    while (j < t.cols(0)) {
+        val value = t.get(i,j)
+        if (j > 0) out.append(delim)
+        out.append(encode(value,delim,width == 1 && value == ""))
+        j = j+1
+    }
+}
+
+class JoinWriter(val path: String, val delim: String, val reverse: Boolean, var width: Int, var next: Int)
+
+fun partial(path: String, prefix: String): Result<Unit,IoError> {
+    if (path != "-") return File.writeBytes(path,asBytes(prefix))
+    stdout.writeBytes(asBytes(prefix))?
+    return stdout.flush()
+}
+
+fun joinError(path: String, prefix: String, message: String): Nothing {
+    val status = partial(path,prefix)
+    if (status is Err) die(status.error.description)
+    return die(message)
+}
+
+fun writePair(inout out: StringBuilder, inout w: JoinWriter, a: Table, i: Int, b: Table, j: Int): Unit {
+    val width = a.cols(0)+b.cols(0)
+    val left = joinRow(a,i,w.delim,width)
+    val right = joinRow(b,j,w.delim,width)
+    if (w.reverse) out.append(right) else out.append(left)
+    if (a.rows() > 0 && b.rows() > 0) out.append(w.delim)
+    if (w.reverse) out.append(left) else out.append(right)
+    // csv::Writer validates the number of fields after emitting the row.
+    if (w.width >= 0 && width != w.width) {
+        val expected = w.width
+        joinError(w.path,out.toString(),"CSV error: found record with ${width} fields, but the previous record has ${expected} fields")
+    }
+    w.width = width
+    if (width == 0) out.append("\"\"")
+    out.append("\n")
+}
+
+fun lengthMessage(record: Int, line: Int, offset: Int, found: Int, expected: Int): String =
+    "CSV error: record ${record} (line: ${line}, byte: ${offset}): found record with ${found} fields, but the previous record has ${expected} fields"
+
+fun joinLengthError(path: String, prefix: String, record: Int, line: Int, offset: Int, found: Int, expected: Int): Nothing {
+    return joinError(path,prefix,lengthMessage(record,line,offset,found,expected))
+}
+
+fun checkJoinRow(inout out: StringBuilder, path: String, t: Table, i: Int): Unit {
+    if (i > 0 && t.cols(i) != t.cols(0)) {
+        val pos = t.offsets[i]
+        joinLengthError(path,out.toString(),i,pos.line,pos.offset,t.cols(i),t.cols(0))
+    }
+}
+
+// Only a non-sequential seek resets the reader. An initial BOM can expose
+// quotes or turn the record into a blank line. Never change the indexed key.
+fun writeIndexed(inout out: StringBuilder, inout w: JoinWriter, a: Table, i: Int, b: Table, j: Int, cross: Boolean): Unit {
+    val cursor = b.offsets[j]
+    val seek = !cross && cursor.start != w.next
+    w.next = cursor.end
+    if (seek && cursor.reset) {
+        val row = scanRows(b.source,cursor.delim,true,'"',-1,true,cursor.start)
+        w.next = if (row.rows() == 0) -1 else row.offsets[0].end
+        val found = row.cols(0)
+        val expected = b.cols(0)
+        if (found != 0 && found != expected) {
+            joinLengthError(w.path,out.toString(),j,1,cursor.offset,found,expected)
+        }
+        writePair(&out,&w,a,i,row,0)
+    } else writePair(&out,&w,a,i,b,j)
+}
+
+fun unmatched(n: Int): Array<Boolean> = Array<Boolean>(n) { index -> false }
+
+fun joined(a: Table, b: Table, ac: MutableList<Int>, bc: MutableList<Int>, o: Options): String {
+    val first = o.first()
+    val reverse = o.has("--right")
+    val path = o.option("--output","-")
+    val delim = joinDelimiter(path)
+    val full = o.has("--full")
+    val outer = full || reverse || o.has("--left")
+    val nulls = o.has("--nulls")
+    val cross = o.has("--cross")
+    val fold = if (o.has("--no-case")) lowerRanges() else Array<Int>(0) { i -> 0 }
+    // Prepend in reverse row order so duplicate keys retain source order.
+    var heads: MutableMap<String, Int> = mutableMapOf()
+    var links = Array<Int>(b.rows()) { i -> -1 }
+    var k = b.rows() - 1
+    while (k >= first) {
+        val key = if (cross) "*" else joinKey(b,k,bc,nulls,fold)
+        if (key != "") {
+            links[k] = heads[key] ?: -1
+            heads[key] = k
+        }
+        k = k - 1
+    }
+    return buildString { out ->
+        var matched = unmatched(b.rows())
+        var writer = JoinWriter(path.clone(),delim.clone(),reverse,-1,-1)
+        if (first == 1) writePair(&out,&writer,a,0,b,0)
+        // Indexed joins consume all of b first. A cross join reads b only
+        // after a valid row of a and may have written pairs before failure.
+        if (!cross) checkJoinRow(&out,path,b,b.rows()-1)
+        var i = first
+        while (i < a.rows()) {
+            checkJoinRow(&out,path,a,i)
+            val key = if (cross) "*" else joinKey(a,i,ac,nulls,fold)
+            var j = heads[key] ?: -1
+            if (j < 0 && outer) writePair(&out,&writer,a,i,b,-1)
+            while (j >= 0) {
+                if (cross) checkJoinRow(&out,path,b,j)
+                writeIndexed(&out,&writer,a,i,b,j,cross)
+                matched[j] = true
+                j = links[j]
+            }
+            i = i + 1
+        }
+        if (full) {
+            i = first
+            while (i < b.rows()) {
+                if (!matched[i]) {
+                    writeIndexed(&out,&writer,a,-1,b,i,false)
+                }
+                i = i + 1
+            }
+        } else {}
+    }
+}
+
+fun joinTables(o: Options): String {
+    val left = parseColumns(o.file(0))
+    val right = parseColumns(o.file(2))
+    val delimiter = o.option("--delimiter",",")
+    if (delimiter.byteLength() != 1 && delimiter != "\\t") die("Could not convert '" + delimiter + "' to a single ASCII character.")
+    if (o.file(1) == "-" || o.file(3) == "-") die("Cannot use <stdin> here")
+    val t = load(o.file(1),o)
+    val b = load(o.file(3),o)
+    val x = selectedColumns(t,left,o.first(),true)
+    val y = selectedColumns(b,right,o.first(),true)
+    if (x.size != y.size) die("Column selections must have the same number of columns, but found column selections with ${x.size} and ${y.size} columns.")
+    var modes = 0
+    for (mode in arrayOf("--left","--right","--full","--cross")) {
+        if (o.has(mode)) modes = modes+1
+    }
+    if (modes > 1) {
+        // Upstream opens the output after selection but before mode validation.
+        val path = o.option("--output","-")
+        if (path != "-") {
+            val saved = File.writeText(path,"")
+            if (saved is Err) die(saved.error.description)
+        }
+        die("Please pick exactly one join operation.")
+    }
+    if (o.has("--right")) return joined(b,t,y,x,o)
+    return joined(t,b,x,y,o)
+}

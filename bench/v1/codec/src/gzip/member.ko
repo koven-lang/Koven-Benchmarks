@@ -1,0 +1,123 @@
+package gzip
+import koven.concurrent.*
+import deflate.*
+
+fun launch(own input: Array<UByte>, prefix: Int, level: Int, finalBlock: Boolean): Thread<Array<UByte>> =
+    thread(move { return pack(input,prefix,level,finalBlock) })
+
+fun parallel(inout out: MutableList<UByte>, data: Array<UByte>, workers: Int, block: Int,
+             level: Int, independent: Boolean): Unit {
+    var tasks: MutableList<Thread<Array<UByte>>> = mutableListOf()
+    var pos = 0
+    while (pos < data.size || tasks.size > 0) {
+        while (pos < data.size && tasks.size < workers) {
+            val n = if (data.size-pos < block) data.size-pos else block
+            val prefix = if (independent) 0 else if (pos < 32768) pos else 32768
+            val chunk = copyRange(data,pos-prefix,n+prefix)
+            pos = pos+n
+            tasks.add(launch(chunk,prefix,level,pos == data.size))
+        }
+        val job = tasks.removeAt(0)
+        val part = job.join()
+        append(&out,part)
+    }
+}
+
+fun gzip(data: Array<UByte>, level: Int, workers: Int, block: Int, independent: Boolean, strategy: String): Array<UByte> {
+    var out: MutableList<UByte> = mutableListOf(31u,139u,8u,0u,0u,0u,0u,0u,0u,255u)
+    if (workers == 1 || data.size == 0) {
+        val packed = packWith(data,0,level,true,strategy)
+        append(&out,packed)
+    } else parallel(&out,data,workers,block,level,independent)
+    put32(&out,crc32(data,0,data.size),true)
+    put32(&out,data.size.toUInt(),true)
+    return bytes(out)
+}
+
+// Preserve raw filename bytes for -l. A bad header only skips that operand
+// when listing, but must still stop ordinary decompression.
+class Header(val payload: Int, val name: Int, val length: Int, val error: String)
+
+fun badHeader(message: String): Header = Header(0,0,0,message.clone())
+
+fun header(data: Array<UByte>, start: Int): Header = parseHeader(data,start,false)
+
+private fun parseHeader(data: Array<UByte>, start: Int, strict: Boolean): Header {
+    if (data.size-start < 10 || little(data,start,2) != 0x8b1fu) return badHeader("invalid gzip header")
+    val flags = data[start+3].toInt()
+    if (flags >= 32) return badHeader("reserved gzip flag")
+    var i = start+10
+    if ((flags and 4) != 0) {
+        if (data.size-i < 2) {
+            // pigz reads absent XLEN bytes as zero. If no name or comment
+            // intervenes, an empty extra field still reaches the header CRC.
+            val empty = i == data.size || data[i] == 0u
+            if (empty && (flags and 24) == 0 && (flags and 2) != 0) return badHeader("gzip header checksum")
+            return badHeader("truncated field")
+        }
+        i = i+2+little(data,i,2).toInt()
+        // Strict decoding diagnoses the next requested field or inflate range.
+        if (!strict && i > data.size) return badHeader("truncated field")
+    }
+    val name = if ((flags and 8) != 0) i else -1
+    var length = 0
+    var flag = 8
+    while (flag <= 16) {
+        if ((flags and flag) != 0) {
+            while (i < data.size && data[i].toInt() != 0) { i = i+1 }
+            if (i >= data.size) return badHeader("truncated name or comment")
+            if (flag == 8) length = i-name
+            i = i+1
+        }
+        flag = flag*2
+    }
+    if ((flags and 2) != 0) {
+        if ((!strict && data.size-i < 2) || little(data,i,2) != (crc32(data,start,i) and 65535u))
+            return badHeader("gzip header checksum")
+        i = i+2
+    }
+    return Header(i,name,length,"")
+}
+
+fun trailerError(data: Array<UByte>, decoded: Decoded): String {
+    if (data.size-decoded.next < 8) return "missing trailer"
+    return checkTrailer(data,decoded)
+}
+
+// Ordinary decoding checks the CRC before reading the length field.
+private fun checkTrailer(data: Array<UByte>, decoded: Decoded): String {
+    val end = decoded.next
+    if (little(data,end,4) != crc32(decoded.data,0,decoded.data.size)) return "crc32 mismatch"
+    if (little(data,end+4,4) != decoded.data.size.toUInt()) return "length mismatch"
+    return ""
+}
+
+public fun gunzip(data: Array<UByte>): Array<UByte> = members(data,false,false)
+
+fun members(data: Array<UByte>, copyTail: Boolean, discardTail: Boolean): Array<UByte> {
+    var out: MutableList<UByte> = mutableListOf()
+    var i = 0
+    while (true) {
+        if (data.size-i < 18 || data[i+2] != 8u) invalid("invalid gzip header")
+        val info = parseHeader(data,i,true)
+        if (info.error != "") invalid(info.error)
+        val decoded = inflate(data,info.payload,67108864-out.size)
+        val problem = checkTrailer(data,decoded)
+        if (problem == "crc32 mismatch") invalid("gzip CRC mismatch")
+        if (problem == "length mismatch") invalid("gzip length mismatch")
+        append(&out,decoded.data)
+        i = decoded.next+8
+        if (i == data.size) break
+        if ((copyTail || discardTail) && (data.size-i < 2 || little(data,i,2) != 0x8b1fu)) {
+            if (copyTail) {
+                if (data.size-i > 67108864-out.size) invalid("output too large")
+                while (i < data.size) {
+                    out.add(data[i])
+                    i = i+1
+                }
+            }
+            break
+        }
+    }
+    return bytes(out)
+}

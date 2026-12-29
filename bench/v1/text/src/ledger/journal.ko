@@ -1,0 +1,726 @@
+package ledger
+import koven.text.*
+import koven.system.exitProcess
+import pattern.segment
+
+class Transaction(val id: Int, val date: String, val effective: String, val marker: String,
+                  val code: String, val payee: String, val note: String, val header: String)
+class Posting(val account: String, val units: Amount, val weight: Amount, val note: String,
+              val raw: String, val marker: String, val virtual: Boolean, val implied: Boolean, val original: String, val line: Int, val generated: Boolean, val separateNote: Boolean)
+class Entry(val transaction: Transaction, val posts: MutableList<Posting>)
+class Book(var entries: MutableList<Entry>, var styles: MutableMap<String,Style>, val rates: MutableList<Quote>, val cycles: MutableList<Schedule>, val names: MutableMap<String,String>,
+           val rewrites: MutableList<Rewrite>, val lines: Array<String>, val values: MutableMap<String,Amount>, val conversions: MutableMap<String,Conversion>)
+
+fun two(n: Int): String = if (n < 10) "0${n}" else n.toString()
+fun date(raw: String, year: String): String {
+    val splitAt = if (raw.contains("/")) "/" else if (raw.contains(".")) "." else "-"
+    val parts = split(raw,splitAt)
+    if (parts.size == 1 && raw.byteLength() == 4) return raw+"/01/01"
+    if (parts.size == 2 && parts[0].byteLength() == 4) return parts[0]+"/"+two(integer(parts[1]))+"/01"
+    if (parts.size == 2 && year.byteLength() == 10) return occurrence(integer(parts[0]),integer(parts[1]),year,false)
+    if (parts.size == 2) return year+"/"+two(integer(parts[0]))+"/"+two(integer(parts[1]))
+    if (parts.size != 3) unsupported("date "+raw)
+    if (parts[0].byteLength() <= 2 && parts[2].byteLength() == 4) return parts[2]+"/"+two(integer(parts[0]))+"/"+two(integer(parts[1]))
+    return parts[0]+"/"+two(integer(parts[1]))+"/"+two(integer(parts[2]))
+}
+
+fun header(line: String, id: Int, year: String, entries: MutableList<String>, names: MutableMap<String,String>, o: Options): Transaction {
+    val head = before(line,";").trim()
+    val whenText = inputDay(before(head," "),o)
+    val day = date(before(whenText,"="),year)
+    val aux = if (whenText.contains("=")) date(after(whenText,"="),year) else day.clone()
+    var payee = after(head," ").trim()
+    var marker = ""
+    if (payee.startsWith("*") || payee.startsWith("!")) {
+        marker = cut(payee,0,1)
+        payee = rest(payee,1).trim()
+    }
+    var label = ""
+    if (payee.startsWith("(") && payee.contains(")")) {
+        label = before(rest(payee,1),")")
+        payee = after(payee,")").trim()
+    }
+    var note = after(line,";").trim()
+    for (entry in entries) {
+        if (!entry.startsWith(";")) break
+        val text = rest(entry,1).trim()
+        if (lower(text).startsWith("payee:")) payee = rest(text,6).trim()
+        if (note != "") note = note+"\n"
+        note = note+text
+    }
+    if (payee == "") payee = "<Unspecified payee>"
+    val uuid = tagValue(note,"UUID")
+    val registered = get(names,code("uuid",uuid))
+    val alias = csvMatch(names,"payee",payee)
+    if (registered != "") payee = registered.clone()
+    else if (alias != "") payee = alias.clone()
+    val tag = get(names,"tag")
+    if (tag != "") {
+        for (key in tag.lines()) {
+            val value = if (key.contains(":")) key.clone() else ":"+key+":"
+            note = if (note == "") value.clone() else note+"\n"+value
+        }
+    }
+    return Transaction(id,day,aux,marker,label,payee,note,line.clone())
+}
+
+fun separator(s: String): Int {
+    val a = s.indexOfBytes("  ")
+    val b = s.indexOfBytes("\t")
+    if (a < 0 || (b >= 0 && b < a)) return b
+    return a
+}
+
+fun tradeCost(raw: String, a: Amount, defaultUnit: String, comma: Boolean): Amount {
+    val total = raw.contains(" @@")
+    val text = if (total) after(raw," @@") else after(raw," @")
+    val b = amount(before(before(before(text," =")," {")," ["),defaultUnit,comma)
+    val weight = if (!total) multiply(a.n,b.n) else if (a.n < 0L) -b.n else b.n
+    return Amount(b.symbol.clone(),weight,b.style)
+}
+
+// The settlement commodity supplies the scale, never the unit price.
+// Only materialize the product in billionths, just as multiply does.
+fun wideTrade(raw: String, o: Options): DecimalPrice? {
+    val lots = wideLotReport(o)
+    if (!lots && (o.command != "reg" || !o.has("--historical") || hasDetails(raw))) return null
+    val input = if (lots) tradeText(raw) else raw.clone()
+    if (!input.contains(" @") || input.contains(" @@") || input.contains(" =") || input.contains(" {")) return null
+    val trade = after(input," @").trim()
+    val text = if (wideLotReport(o) && trade.startsWith("=")) rest(trade,1).trim() else trade.clone()
+    if (text.startsWith("(") || text.startsWith("=")) return null
+    val rate = decimalLiteral(text,"",o.has("--decimal-comma"))
+    if (rate.basis == 1000000000L) return null
+    if (rate.n <= 0L || rate.symbol == "") unsupported("unit price")
+    return rate
+}
+
+// A quote or a lot price applies to the written hours or minutes.
+// Converting the quantity before deriving the rate loses precision.
+fun seconds(a: Amount): Amount {
+    val scale = if (a.symbol == "m") 60L else 3600L
+    if (abs(a.n) > 9223372036854775807L/scale) unsupported("time span")
+    return Amount("s",a.n*scale,unitStyle())
+}
+
+fun posting(key: String, original: String, at: Int, input: String, marker: String, note: String, separate: Boolean, defaultUnit: String, comma: Boolean,
+            names: MutableMap<String,String>, inout styles: MutableMap<String,Style>, o: Options): Posting {
+    val raw = tradeText(input)
+    val virtual = (key.startsWith("(") && key.endsWith(")")) || (key.startsWith("[") && key.endsWith("]"))
+    val name = if (virtual) cut(key,1,key.byteLength()-1) else key.clone()
+    if (raw == "" || raw.startsWith("=")) {
+        return Posting(name,Amount("",0L,unitStyle()),Amount("",0L,unitStyle()),note.clone(),raw.clone(),marker.clone(),virtual,true,original.clone(),at,false,separate)
+    }
+    val base = before(before(raw," =")," @").trim()
+    val value = before(before(before(base," {")," [")," (").trim()
+    val parsed = amount(value,defaultUnit,comma)
+    var a = canonicalAmount(parsed,names)
+    val time = a.symbol == "m" || a.symbol == "h"
+    if (time) {
+        if (get(names,code("format",a.symbol)) == "") remember(&styles,a.symbol,a.style)
+        if (!raw.contains(" @") && !base.contains(" {") && !styles.contains("\0conversionSource"+a.symbol)) a = seconds(a)
+    }
+    if (styles.contains("\0fixedDefault"+a.symbol) && !names.contains(code("format",a.symbol))) {
+        val prior = styles.remove("\0fixedDefault"+a.symbol) ?: unitStyle()
+        val written = a.style
+        val style = if (written.precision != 0) written else
+            Style(prior.precision,written.prefix,written.spaced,written.grouped,written.comma)
+        styles[a.symbol.clone()] = style
+        styles["\0quote"+a.symbol] = style
+        styles["\0fixedWritten"+a.symbol] = style
+    }
+    if (a.symbol != "" && a.symbol != parsed.symbol) styles[a.symbol.clone()] = a.style
+    else if (get(names,code("format",a.symbol)) == "") remember(&styles,a.symbol,a.style)
+    var cost = copyAmount(a)
+    if (base.contains(" {") && !raw.contains(" @")) {
+        val text = before(after(base," {"),"}").trim()
+        val fixed = text.startsWith("{")
+        var rawCost = if (fixed) rest(text,1) else text.clone()
+        if (rawCost.startsWith("=")) rawCost = rest(rawCost,1).trim()
+        if (rawCost == "") unsupported("lot without price")
+        val b = amount(rawCost,defaultUnit,comma)
+        val paid = if (fixed) (if (a.n < 0L) -b.n else b.n) else multiply(a.n,b.n)
+        cost = Amount(b.symbol.clone(),paid,b.style)
+    }
+    if (raw.contains(" @")) {
+        val rate = wideTrade(input,o)
+        if (rate == null) cost = tradeCost(raw,a,defaultUnit,comma)
+        else if (wideLotReport(o)) {
+            // Multiply at the written precision before entering the balance accumulator.
+            val style = styles[rate.symbol] ?: unitStyle()
+            if (style.precision == 0 || style.precision > 8) unsupported("unit price settlement precision")
+            cost = Amount(rate.symbol.clone(),settledProduct(a.n,rate,style.precision),style)
+        } else {
+            if (!styles.contains(rate.symbol)) {
+                if (virtual || a.n == 0L || a.n%1000000000L != 0L || a.symbol == "" || a.symbol == o.opt("--exchange")) {
+                    unsupported("unit price without settlement precision")
+                }
+                styles["\0wide"] = unitStyle()
+                styles["\0wide"+rate.symbol] = rate.style
+                styles[rate.symbol.clone()] = priceStyle(styles,rate.symbol)
+            } else if (!o.has("--exchange")) unsupported("unit price without exchange")
+            val style = styles[rate.symbol] ?: unitStyle()
+            val paid = applyRatio(a.n,rate.n,rate.basis)
+            // Do not let the billionth-scale storage round a value
+            // just below a settlement midpoint up to a tie.
+            var quantum = 1000000000L
+            var places = 0
+            while (places < style.precision) {
+                quantum = quantum/10L
+                places = places+1
+            }
+            if ((quantum == 1L || abs(paid)%quantum == quantum/2L) &&
+                a.n%(rate.basis/commonFactor(rate.n,rate.basis)) != 0L) unsupported("unit price settlement precision")
+            cost = Amount(rate.symbol.clone(),paid,style)
+        }
+    }
+    return Posting(name,a,cost,note.clone(),input.clone(),marker.clone(),virtual,false,original.clone(),at,false,separate)
+}
+
+fun implicit(p: Posting, unit: String, n: Long, style: Style): Posting {
+    return Posting(p.account.clone(),Amount(unit.clone(),n,style),Amount(unit.clone(),n,style),
+        p.note.clone(),"",p.marker.clone(),p.virtual,true,p.original.clone(),p.line,p.generated,p.separateNote)
+}
+
+fun splitMemo(raw: String): Int {
+    if (!raw.contains(";")) return -1
+    if (!raw.contains("\"")) return raw.indexOfBytes(";")
+    val a = raw.toBytes()
+    var quoted = false
+    var i = 0
+    while (i < a.size) {
+        val code = a[i].toInt()
+        if (code == 92) i = i+1
+        else if (code == 34) quoted = !quoted
+        else if (code == 59 && !quoted) return i
+        i = i+1
+    }
+    return -1
+}
+
+fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String, comma: Boolean,
+                no: Int, names: MutableMap<String,String>, o: Options, conversions: MutableMap<String,Conversion>, inout history: MutableList<Prior>,
+                inout styles: MutableMap<String,Style>, inout issue: String, stock: Inventory): MutableList<Posting> {
+    var posts: MutableList<Posting> = mutableListOf()
+    var balances: MutableMap<String,Long> = mutableMapOf()
+    var missing = -1
+    var pairVirtual = false
+    var hasAmount = false
+    var hasBalance = false
+    var missingMemo = false
+    var at = no
+    for (raw in lines) {
+        at = at+1
+        if (raw.startsWith(";") || raw.startsWith("#") || raw == "") continue
+        val comment = splitMemo(raw)
+        var line = if (comment < 0) raw.trim() else cut(raw,0,comment).trim()
+        if (line.startsWith("expr ")) {
+            var env = initial(o)
+            val evaluated = evalExpression(rest(line,5),&env,0)
+            continue
+        }
+        var marker = t.marker.clone()
+        if (line.startsWith("* ") || line.startsWith("! ")) {
+            marker = cut(line,0,1)
+            line = rest(line,2).trim()
+        }
+        val sep = separator(line)
+        val key = if (sep >= 0) cut(line,0,sep) else line.clone()
+        val written = if (sep >= 0) rest(line,sep).trim() else ""
+        // A fixed exchange price is not a separate balance assertion.
+        val value = fixedTradeText(written)
+        var note = if (comment < 0) "" else rest(raw,comment+1).trim()
+        var n = at-no
+        while (n < lines.size && lines[n].startsWith(";")) {
+            if (note != "") note = note+"\n"
+            note = note+rest(lines[n],1).trim()
+            n = n+1
+        }
+        val expanded = accountName(names,key,o,at,raw,t.payee)
+        var p = posting(expanded,key,at,value,marker,note,comment < 0,defaultUnit,comma,names,&styles,o)
+        // An unannotated amount takes the active fixed lot before any trade.
+        // A plain register transfer never needs to multiply the mirrored lot.
+        val rate = get(names,code("fixed",p.units.symbol))
+        if (rate != "" && !p.implied) {
+            val units = before(before(tradeText(value)," @")," =").trim()
+            val native = o.command == "reg" && !wantPrices(o) && !showLots(o) && !o.has("--basis") &&
+                !o.has("--price") && !o.has("--format") && !o.has("--amount") && !o.has("--total") &&
+                lines.size == 2 && separator(lines[1-(at-no-1)]) < 0 && value == units
+            if (!native && !hasDetails(units)) {
+                val lot = units+" {="+rate+"}"+rest(value,units.byteLength())
+                p = posting(expanded,key,at,lot,marker,note,comment < 0,defaultUnit,comma,names,&styles,o)
+            }
+        }
+        if (conversions.size > 0 && conversions.contains(p.units.symbol)) p = reducePosting(p,conversions)
+        if (value.startsWith("=") || value.contains(" =")) {
+            p = checkBalance(p,t,o,at,raw,history,names,defaultUnit,comma,&styles)
+        }
+        // A virtual cost can be the only currency declaration of its inferred offset.
+        if (matching(o) && key.startsWith("[") && hasTrade(p.raw) && !styles.contains(p.weight.symbol))
+            styles[p.weight.symbol.clone()] = priceStyle(styles,p.weight.symbol)
+        record(t,p,o,&history)
+        // An explicit zero can balance its group. A parenthesized posting cannot.
+        if (!p.implied) {
+            hasAmount = true
+            if (!p.virtual || key.startsWith("[")) hasBalance = true
+        } else if (key.startsWith("[")) {
+            if (pairVirtual) {
+                issue = "Only one balanced virtual posting with null amount allowed per transaction"
+                return mutableListOf()
+            }
+            pairVirtual = true
+        } else if (p.virtual) missingMemo = true
+        else {
+            if (missing != -1) {
+                issue = "Only one posting with null amount allowed per transaction"
+                return mutableListOf()
+            }
+            missing = posts.size
+        }
+        posts.add(p)
+    }
+    if (matching(o) && t.header != "periodic" && hasExchange(posts)) {
+        posts = matchSales(t,posts,stock,o)
+    }
+    // A split may shift the balancing posting. Use the historical basis
+    // for matched legs and the sale proceeds for any unmatched remainder.
+    var index = 0
+    for (p in posts) {
+        if (!p.virtual) {
+            if (p.implied) missing = index
+            else if (p.raw.contains(" {") && hasTrade(p.raw)) {
+                val paid = settlementCost(p,o)
+                add(&balances,paid.symbol,paid.n)
+            } else add(&balances,p.weight.symbol,p.weight.n)
+        }
+        index = index+1
+    }
+    // Keep the original accounts for strict and pedantic checks.
+    if (t.header != "periodic") {
+        if (!hasAmount) return posts
+        // A group imbalance must report its remainder before a missing memo.
+        if (missingMemo || (!hasBalance && (missing != -1 || pairVirtual))) {
+            issue = "There cannot be null amounts after balancing a transaction"
+        }
+    }
+    // Real offsets precede generated virtual offsets when both groups split.
+    if (pairVirtual && missing == -1) posts = pairedVirtual(posts,styles,&history,t,o)
+    val bucket = get(names,"default-account")
+    if (posts.size == 1 && missing == -1 && bucket != "" && !posts[0].virtual) {
+        missing = posts.size
+        posts.add(Posting(bucket.clone(),Amount("",0L,unitStyle()),Amount("",0L,unitStyle()),"","",t.marker.clone(),false,true,"",0,false,false))
+    }
+    if (missing == -1) return posts
+    for (p in posts) {
+        if (p.implied) continue
+        // An implied transfer mirrors the lot itself. Its annotation cannot
+        // establish a display precision for unrelated currency holdings.
+        if (posts.size == 2 && (o.command == "bal" || o.command == "cleared") &&
+            wantPrices(o) && transferRequired(p) && p.raw.contains(" {")) {
+            styles["\0transfer"] = unitStyle()
+            styles["\0transfer"+p.weight.symbol] = p.weight.style
+        }
+        val w = copyAmount(p.weight)
+        val name = w.symbol.clone()
+        val old = styles[name] ?: unitStyle()
+        if (!styles.contains(name) || (old.precision == 0 && w.style.precision > 0 && get(names,code("format",name)) == "")) {
+            val exchange = virtualTrade(p.raw) || (p.raw.contains(" @") && before(p.raw," @").contains(" {") && costBasis(p,o).symbol != name)
+            if (exchange && !styles.contains(name)) remember(&styles,name,counterStyle(p,name,balances[name] ?: w.n,w.style))
+            else if ((roundedRegister(o) && transferRequired(p) && p.raw.contains(" {")) ||
+                     (o.has("inline-price") && registerExchange(o) && name == o.opt("--exchange")) ||
+                     (registerGain(o) && hasTrade(p.raw))) {
+                // A lot annotation supplies neither currency style nor precision.
+                // Leave the first decimal P quote to registerPriceScale. A real
+                // posting can still replace the default currency prefix.
+                if (!styles.contains(name)) {
+                    val style = priceStyle(styles,name)
+                    styles["\0fixedDefault"+name] = style
+                    styles[name.clone()] = style
+                }
+            } else if ((registerExchange(o) && transferRequired(p) && p.raw.contains(" {")) ||
+                     (o.has("--plopen") && !styles.contains(name) && (transferRequired(p) || hasTrade(p.raw)))) {
+                // A transfer does not set a minimum price precision.
+                val style = Style(0,w.style.prefix,w.style.spaced,w.style.grouped,w.style.comma)
+                val quoted = styles["\0quote"+name] ?: style
+                remember(&styles,name,quoted)
+                styles["\0lotScale"+name] = style
+            } else remember(&styles,name,w.style)
+        }
+    }
+    if (posts.size == 2) {
+        val other = 1-missing
+        if (transferRequired(posts[other])) {
+            val mirror = transferLot(posts[missing],posts[other])
+            record(t,mirror,o,&history)
+            posts[missing] = mirror
+            return posts
+        }
+    }
+    if (posts.size > 2) {
+        val offsets = multiTransfers(t,posts,missing,o)
+        if (offsets.size > 0) {
+            // The first offset fills the blank. Ledger appends the other
+            // offsets as generated postings, excluded from --actual.
+            for (p in offsets) {
+                record(t,p,o,&history)
+                if (p.generated) posts.add(copyPost(p)) else posts[missing] = copyPost(p)
+            }
+            if (pairVirtual) return pairedVirtual(posts,styles,&history,t,o)
+            return posts
+        }
+    }
+    var full: MutableList<Posting> = mutableListOf()
+    for (p in posts) {
+        if (p.implied && !p.virtual) {
+            var inserted = false
+            for ((unit,n) in balances) {
+                if (n == 0L) continue
+                val base = styles[unit] ?: unitStyle()
+                val style = settlementStyle(posts,missing,unit,n,base)
+                val extra = implicit(p,unit,-n,style)
+                record(t,extra,o,&history)
+                full.add(extra)
+                inserted = true
+            }
+            if (!inserted) {
+                if (o.command == "print" && o.has("--generated") && balances.size == 1 && hasExchange(posts)) {
+                    for ((unit,n) in balances) {
+                        full.add(implicit(p,unit,0L,priceStyle(styles,unit)))
+                    }
+                } else full.add(implicit(p,"",0L,unitStyle()))
+            }
+        } else {
+            full.add(copyPost(p))
+        }
+    }
+    if (pairVirtual) return pairedVirtual(full,styles,&history,t,o)
+    return full
+}
+
+// An explicit zero is an amount. Only wholly omitted transactions are ignored.
+fun allAmountsMissing(posts: MutableList<Posting>): Boolean {
+    for (p in posts) {
+        if (!p.implied) return false
+    }
+    return true
+}
+
+fun journalClock(o: Options): String = if (o.has("--now")) o.opt("--now") else "2030/06/15"
+
+fun journal(text: String, o: Options): Book {
+    var styles: MutableMap<String,Style> = mutableMapOf()
+    var entries: MutableList<Entry> = mutableListOf()
+    var active: MutableList<Stamp> = mutableListOf()
+    if (o.has("--base") || o.opt("--exchange") == "s") styles["\0base"] = unitStyle()
+    if (o.has("--time-colon")) styles["\0colon"] = unitStyle()
+    var prices: MutableList<Quote> = mutableListOf()
+    var conversions: MutableMap<String,Conversion> = mutableMapOf()
+    var stock = inventory()
+    var basisTargets: MutableMap<String,Boolean> = mutableMapOf()
+    var history: MutableList<Prior> = mutableListOf()
+    var cycles: MutableList<Schedule> = mutableListOf()
+    var rules: MutableList<Automation> = mutableListOf()
+    var rewrites: MutableList<Rewrite> = mutableListOf()
+    for (key in arrayOf("--account-rewrite","--payee-rewrite")) {
+        if (o.has(key)) {
+            for (assignment in split(o.opt(key),"\0")) { rewriteOption(key,assignment,o,&rewrites) }
+        }
+    }
+    var state: MutableMap<Int,Int> = mutableMapOf()
+    var seen: MutableMap<String,Int> = mutableMapOf()
+    var originalSpans: MutableMap<String,Location> = mutableMapOf()
+    val lines = expandFiles(text,o.path,0).lines()
+    var year = journalClock(o)
+    var defaultUnit = ""
+    var names: MutableMap<String,String> = mutableMapOf()
+    var stack: MutableList<String> = mutableListOf()
+    var i = 0
+    var skip = false
+    var errors = 0
+    val checking = validateJournal(o)
+    val comma = o.has("--decimal-comma")
+    while (i < lines.size) {
+        val line = lines[i].trim()
+        i = i+1
+        if (line.startsWith("test ") || line == "comment") {
+            skip = true
+            continue
+        }
+        if (skip) {
+            if (line == "end test" || line == "end comment") skip = false
+            continue
+        }
+        if (line == "" || line.startsWith(";") || line.startsWith("#") || line.startsWith("*")) continue
+        if ((line.startsWith("account-rewrite") || line.startsWith("payee-rewrite") || line.startsWith("--")) &&
+            rewriteLine(line,i,o,&rewrites)) continue
+        if (line.startsWith("--") && localSetting(before(before(line," "),"="))) continue
+        if (line == "--day-break") {
+            names["day-break"] = "1"
+            continue
+        }
+        if (line.startsWith("--time-round ")) {
+            val value = after(line," ").trim()
+            val checked = timeRound(value,"--time-round","While parsing file \""+o.path+"\", line ${i}:\n")
+            names["time-round"] = value
+            continue
+        }
+        if (line.startsWith("i ") || line.startsWith("I ") || line.startsWith("o ") || line.startsWith("O ")) {
+            if (!styles.contains("s")) styles["s"] = unitStyle()
+            clockEvent(line,i,o,names,&active,&entries,&history)
+            continue
+        }
+        if (line.startsWith("~")) {
+            if (lower(rest(line,1).trim()).startsWith("every 0 ")) {
+                journalError(o,i,"While parsing periodic transaction:\n> "+line+"\n","Invalid period length: 0")
+            }
+            var body: MutableList<String> = mutableListOf()
+            val first = i
+            while (i < lines.size && (lines[i].startsWith(" ") || lines[i].startsWith("\t"))) {
+                body.add(lines[i].trim())
+                i = i+1
+            }
+            val periodic = scheduleRule(line,first,body,defaultUnit,names,o,&styles)
+            if (!validGroups(periodic.posts,0,periodic.posts,styles,o,lines,Location(first,i),Location(0,0))) {
+                errors = errors+1
+                continue
+            }
+            cycles.add(periodic)
+            continue
+        }
+        if (line.startsWith("=") && o.command == "stats") {
+            while (i < lines.size && (lines[i].startsWith(" ") || lines[i].startsWith("\t"))) { i = i+1 }
+            continue
+        }
+        if (line.startsWith("=")) {
+            val no = i
+            val expr = rest(line,1).trim()
+            if (autoCommand(expr,line,no,o,rules,&state)) continue
+            val name = if (expr.contains(" :: ")) unquote(before(expr," :: ").trim()) else ""
+            val selector = if (expr.contains(" :: ")) after(expr," :: ").trim() else expr.clone()
+            var actions: MutableList<String> = mutableListOf()
+            while (i < lines.size && (lines[i].startsWith(" ") || lines[i].startsWith("\t"))) {
+                actions.add(lines[i].trim())
+                i = i+1
+            }
+            rules.add(Automation(name,selector,no,actions))
+            continue
+        }
+        if (line.startsWith("Y") && line.byteLength() == 5) {
+            val y = parseInt(rest(line,1))
+            if (y is Ok) {
+                year = rest(line,1)
+                continue
+            }
+        }
+        if (line.startsWith("N ")) {
+            names[code("no-market",after(line," ").trim())] = "1"
+            continue
+        }
+        if (line.startsWith("Y ") || line.startsWith("year ")) {
+            year = after(line," ").trim()
+            continue
+        }
+        if (line.startsWith("format ")) {
+            val style = amount(rest(line,7),"",comma)
+            remember(&styles,style.symbol,style.style)
+            remember(&styles,"\0quote"+style.symbol,style.style)
+            continue
+        }
+        if (line.startsWith("D ")) {
+            val format = amount(rest(line,2),"",comma)
+            remember(&styles,format.symbol,format.style)
+            remember(&styles,"\0quote"+format.symbol,format.style)
+            // D declares the display style just like a commodity format.
+            // Keep each posting's exact quantity for accumulation and CSV.
+            // A default time format does not replace the built-in conversion to seconds.
+            if (format.symbol != "h" && format.symbol != "m") names[code("defined commodity",format.symbol)] = "1"
+            names[code("format",format.symbol)] = "1"
+            defaultUnit = format.symbol.clone()
+            names["default-commodity"] = defaultUnit.clone()
+            continue
+        }
+        if (line.startsWith("bucket ") || line.startsWith("A ")) {
+            val target = after(line," ").trim()
+            names["default-account"] = expandAccount(names,target,o,i,line)
+            continue
+        }
+        if (line.startsWith("alias ") || line.startsWith("@alias ")) {
+            alias(line,i,o,&names)
+            continue
+        }
+        if (line.startsWith("apply ")) {
+            scope(line,i,o,&stack,&names,&styles)
+            continue
+        }
+        if (line == "end tag" || line == "end account" || line == "end" || line == "end apply" || line.startsWith("end apply ")) {
+            unapply(line,&stack,&names)
+            continue
+        }
+        val no = i
+        val chars = line.toCharArray()
+        if (!digit(chars[0])) {
+            if ((line.startsWith("C ") || line.startsWith("C\t")) && o.has("--exchange")) {
+                conversionLine(rest(line,2),o,&prices,&styles,&conversions)
+                continue
+            }
+            if (line.startsWith("P ")) {
+                priceLine(rest(line,2),o,&prices,&styles)
+                continue
+            }
+            if (!line.startsWith("account ") && !line.startsWith("commodity ") &&
+                !line.startsWith("payee ") && !line.startsWith("tag ")) unsupported("directive "+before(line," "))
+        }
+        var content: MutableList<String> = mutableListOf()
+        while (i < lines.size) {
+            if (!(lines[i].startsWith(" ") || lines[i].startsWith("\t"))) break
+            if (line.startsWith("account ")) content.add(lines[i].clone())
+            else content.add(lines[i].trim())
+            i = i+1
+        }
+        if (!digit(chars[0])) {
+            declaration(line,content,comma,&names,&styles)
+            if (line.startsWith("commodity ") && names.contains("default-commodity")) defaultUnit = get(names,"default-commodity")
+            continue
+        }
+        val applied = get(names,"year")
+        val y = if (applied == "") year.clone() else applied.clone()
+        val t = header(line,entries.size,y,content,names,o)
+        val uuid = tagValue(t.note,"UUID")
+        val span = Location(no,i)
+        val begin = history.size
+        var issue = ""
+        var posts = transaction(t,content,defaultUnit,comma,no,names,o,conversions,&history,&styles,&issue,stock)
+        if (o.has("--permissive")) {
+            var amount = 0L
+            val real = assignmentIndex(posts,false,styles,&amount)
+            if (real >= 0) {
+                val changed = correctedAssignment(posts[real],amount)
+                posts[real] = changed
+            }
+            val virtual = assignmentIndex(posts,true,styles,&amount)
+            if (virtual >= 0) {
+                val changed = correctedAssignment(posts[virtual],amount)
+                posts[virtual] = changed
+            }
+            if (real >= 0 || virtual >= 0) {
+                // Later balance assignments must see the corrected amounts.
+                revertHistory(&history,begin)
+                for (p in posts) { record(t,p,o,&history) }
+            }
+        }
+        if (!validGroups(posts,0,posts,styles,o,lines,span,Location(0,0)) ||
+            (checking && !checkedEntry(t,posts,names,styles,o,no,i,lines)) ||
+            (issue != "" && !rejected(o,span,"",issue))) {
+            errors = errors+1
+            revertHistory(&history,begin)
+            continue
+        }
+        if (allAmountsMissing(posts)) continue
+        // A plain transfer fills the receiver in ordinary units before
+        // assigning lots to the outgoing units. A priced sale uses its
+        // basis earlier, when balancing gain and loss accounts.
+        if (matching(o) && !hasExchange(posts)) posts = matchSales(t,posts,stock,o)
+        if (rules.size > 0 && posts.size > 0) {
+            posts = automated(t,posts,rules,state,o,&styles,&history,lines,span)
+            if (posts.size == 0) {
+                errors = errors+1
+                revertHistory(&history,begin)
+                continue
+            }
+        }
+        if (uuid != "") {
+            val prev = seen[uuid] ?: -1
+            if (prev >= 0) {
+                if (!equivalent(entries[prev],posts,o)) {
+                    val previous = originalSpans[uuid] ?: span
+                    val context = "While comparing this previously seen transaction:\n"+excerpt(lines,previous)+
+                        "to this later transaction:\n"+excerpt(lines,span)
+                    val failed = rejected(o,span,context,"Transactions with the same UUID must have equivalent postings")
+                    errors = errors+1
+                }
+                revertHistory(&history,begin)
+                continue
+            }
+            seen[uuid.clone()] = entries.size
+            originalSpans[uuid.clone()] = span
+            names[code("seen",uuid)] = "1"
+        }
+        if (wantPrices(o)) inferredPrices(t,posts,o,&prices)
+        if (matching(o) || (!wantPrices(o) && ((o.has("--basis") && o.command == "bal") || (o.has("lot-total") && !o.has("--basis") && !o.has("--price"))))) {
+            var cost = Amount("",0L,unitStyle())
+            for (virtual in arrayOf(false,true)) {
+                val at = pairBasis(posts,virtual,prices,basisTargets,&cost)
+                if (at >= 0) {
+                    val changed = withWeight(posts[at],copyAmount(cost))
+                    posts[at] = changed
+                }
+            }
+            // Both groups must see the same opening set of quote currencies.
+            for (p in posts) {
+                if (p.units.symbol != p.weight.symbol && !p.implied && !virtualTrade(p.raw) &&
+                    !fixedLot(p.raw) && (hasTrade(p.raw) || !hasDetails(p.raw))) {
+                    basisTargets[p.weight.symbol.clone()] = true
+                }
+            }
+        }
+        if (matching(o)) stock.commit(t,posts,o)
+        entries.add(Entry(t,posts))
+    }
+    if (errors != 0) exitProcess(if (errors < 64) errors else 63)
+    for (start in active) {
+        val now = o.opt("--now")
+        if (now == "") unsupported("open clock without --now")
+        if (now <= start.day) continue
+        val finish = Stamp(now,0,"","","",i,false)
+        charge(start,finish,o,names,&entries,&history)
+    }
+    // A posting may be filtered out or renamed for a report. Its journal
+    // account still separates a single visible child from its parent.
+    if (o.command == "bal" && !o.has("--flat")) {
+        for (e in entries) {
+            for (p in e.posts) { names[code("posted",p.account)] = "1" }
+        }
+    }
+    if ((showLots(o) || (o.command == "bal" && o.has("--dc"))) && !wantPrices(o) && !o.has("--basis")) {
+        val known = collectLotStyles(entries,styles,false)
+        for (e in entries) { applyLotStyles(e.posts,known,&styles) }
+    }
+    if ((o.command == "reg" || o.has("--plopen")) && prices.size > 0) registerPriceScale(prices,names,&styles)
+    // A forced time unit keeps its default scale even when all postings
+    // were entered in seconds. Preserve any finer declared precision.
+    val requested = o.opt("--exchange")
+    if (requested == "s") styles["\0converteds"] = unitStyle()
+    if (requested == "h" || requested == "m") {
+        val precision = if (requested == "h") 2 else 1
+        remember(&styles,requested,Style(precision,false,false,false,false))
+    }
+    val values = commodityValues(names,&styles)
+    if (!wantPrices(o)) return Book(entries,styles,prices,cycles,names,rewrites,lines,values,conversions)
+    val arg = if (o.has("inline-price")) o.opt("inline-price") else requested.clone()
+    if (arg.contains("=")) {
+        val day = cutoff(o)
+        priceLine(day+" "+before(arg,"=")+" "+after(arg,"="),o,&prices,&styles)
+    }
+    val rates = normalizePrices(prices,names,registerGain(o),&styles)
+    // Explicit quantities can establish a smaller display scale after
+    // a trade has already implied a balancing amount in this currency.
+    if (o.command == "reg" && o.has("--historical") && o.has("--exchange")) {
+        // A P quote alone does not declare how the target is written.
+        var known: MutableMap<String,Style> = mutableMapOf()
+        for (entry in entries) { recordLotStyles(entry.posts,&known) }
+        val target = o.opt("--exchange")
+        if (known.contains(target) && !names.contains(code("format",target))) {
+            val style = known[target] ?: unitStyle()
+            styles[target.clone()] = style
+        }
+    }
+    if (styles.contains("\0transfer")) {
+        // Explicit amounts and P quotes establish the scale, even when
+        // they occur after the transfer or the report hides their accounts.
+        val known = collectLotStyles(entries,styles,false)
+        for ((symbol,style) in known) {
+            if (styles.contains("\0transfer"+symbol) && !names.contains(code("format",symbol))) styles[symbol.clone()] = style
+        }
+    }
+    return Book(entries,styles,rates,cycles,names,rewrites,lines,values,conversions)
+}

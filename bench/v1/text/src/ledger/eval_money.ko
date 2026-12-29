@@ -1,0 +1,161 @@
+package ledger
+import koven.text.*
+
+// A commodity's display precision and spacing survive a cancellation.
+// Braced amounts supply a quantity without declaring display conventions.
+fun evalUnit(unit: String, env: MutableMap<String,Value>): Style {
+    val key = "\0unit"+unit
+    return if (env.contains(key)) resolve(env,key).style else Style(0,true,false,false,false)
+}
+
+fun evalLiteral(s: String, braced: Boolean, inout env: MutableMap<String,Value>): Value {
+    val a = if (braced) evalBracedAmount(s,env) else amount(s,"",false)
+    if (a.symbol == "") return valOf(a)
+    val old = evalUnit(before(a.symbol,"\0"),env)
+    if (braced) return Value(1,a.symbol.clone(),a.n,old)
+    val t = a.style
+    val scale = if (old.precision > t.precision) old.precision else t.precision
+    val space = old.spaced || t.spaced || (t.prefix && s.contains(" -"))
+    val style = Style(scale,old.prefix && t.prefix,space,
+        old.grouped || t.grouped,old.comma || t.comma)
+    val v = Value(1,a.symbol.clone(),a.n,style)
+    env["\0unit"+a.symbol] = dup(v)
+    return v
+}
+
+// Keep the original quantity for subsequent operations. At the report
+// boundary, suppress a half unit or less. str() always prints a quantity.
+fun evalAmountText(v: Value, env: MutableMap<String,Value>, suppress: Boolean): String {
+    if (suppress && v.n == 0L) return ""
+    if (v.text == "") return stringOf(v)
+    if (v.text.contains("\0")) {
+        val base = evalAmountText(Value(1,before(v.text,"\0"),v.n,v.style),env,suppress)
+        if (base == "") return ""
+        val suffix = after(v.text,"\n")
+        return base+evalLotSuffix(suffix,v.n,env,!suppress)
+    }
+    val symbol = commodityName(v.text,true)
+    if (!env.contains("\0unit"+v.text)) return stringOf(Value(1,symbol,v.n,v.style))
+    val style = evalUnit(v.text,env)
+    val n = if (suppress) quoteChange(v.n,style.precision) else rounded(v.n,style.precision)
+    if (suppress && n == 0L) return ""
+    // str() preserves the sign of a negative quantity rounded to zero.
+    if (n == 0L && v.n < 0L) {
+        val zero = "-"+decimal(0L,style.precision,style.grouped,style.comma)
+        val space = if (style.spaced) " " else ""
+        return if (style.prefix) symbol+space+zero else zero+space+symbol
+    }
+    return stringOf(Value(1,symbol,n,style))
+}
+
+// Keep a scalar zero distinct from the empty balance. An empty balance
+// compares equal to a zero of any commodity, a zero amount only to its own.
+fun evalPart(v: Value, index: Int, env: MutableMap<String,Value>): Value {
+    if (v.kind == 1) return if (index == 0 && v.n != 0L) dup(v) else nothing()
+    val key = componentKey(v.n,index)
+    return if (env.contains(key)) resolve(env,key) else nothing()
+}
+
+fun evalEqual(a: Value, b: Value, env: MutableMap<String,Value>): Boolean {
+    if (a.kind == 1 && b.kind == 1) return a.text == b.text && a.n == b.n
+    var i = 0
+    while (true) {
+        val x = evalPart(a,i,env)
+        val y = evalPart(b,i,env)
+        if (x.kind != y.kind || x.text != y.text || x.n != y.n) return false
+        if (x.kind == 0) break
+        i = i+1
+    }
+    return true
+}
+
+fun evalMoney(op: String, a: Value, b: Value, inout env: MutableMap<String,Value>): Value {
+    if (op == "==" || op == "!=") return flagValue(evalEqual(a,b,env) == (op == "=="))
+    if (op == "+" && a.kind == 1 && b.kind == 1 && a.text == b.text) {
+        return Value(1,a.text.clone(),checkedAdd(a.n,b.n),evalUnit(a.text,env))
+    }
+    var sums: MutableMap<String,Long> = mutableMapOf()
+    var symbols: MutableList<String> = mutableListOf()
+    var side = 0
+    while (side < 2) {
+        var i = 0
+        while (true) {
+            val v = if (side == 0) evalPart(a,i,env) else evalPart(b,i,env)
+            if (v.kind == 0) break
+            advance(&sums,&symbols,v.text,if (side == 1 && op == "-") -v.n else v.n)
+            i = i+1
+        }
+        side = side+1
+    }
+    // Only subtraction simplifies a zero or single-commodity balance.
+    return evalSums(sums,symbols,op == "-",&env)
+}
+
+fun evalSums(sums: MutableMap<String,Long>, symbols: MutableList<String>, simplify: Boolean,
+             inout env: MutableMap<String,Value>): Value {
+    var parts: MutableList<Value> = mutableListOf()
+    for (key in symbols) {
+        val style = if (key == "") unitStyle() else evalUnit(before(key,"\0"),env)
+        val next = Value(1,key.clone(),amountFor(sums,code("",key)),style)
+        // advance orders bare symbols. The suffix on sibling lots needs
+        // numeric price order, even when e.g. "10" sorts before "2".
+        var pos = parts.size
+        if (key.contains("\0")) {
+            val symbol = before(key,"\0")
+            while (pos > 0) {
+                if (before(parts[pos-1].text,"\0") != symbol || !evalLess(next,parts[pos-1],env)) break
+                pos = pos-1
+            }
+        }
+        if (pos == parts.size) parts.add(next) else parts.insertAt(pos,next)
+    }
+    return collectBalance(parts,simplify,&env)
+}
+
+fun expressionTruth(x: Value, env: MutableMap<String,Value>): Boolean {
+    if (x.kind == 11) return sequenceTruth(x,env)
+    if (x.kind == 1 && x.text != "" && env.contains("\0eval")) return evalAmountText(x,env,true) != ""
+    return truth(x)
+}
+
+// Numeric consumers may request an amount from an empty or single balance.
+// A balance index is never a numeric coefficient.
+fun singleAmount(x: Value, env: MutableMap<String,Value>): Value {
+    if (x.kind != 9) return dup(x)
+    if (env.contains(componentKey(x.n,1))) unsupported("multi-commodity amount")
+    return if (env.contains(componentKey(x.n,0))) evalPart(x,0,env) else num(0L)
+}
+
+// In standalone eval two distinct commodities order by symbol. With an
+// unpriced operand Ledger compares quantities, without an exchange lookup.
+fun evalLess(a: Value, b: Value, env: MutableMap<String,Value>): Boolean {
+    if (a.kind == 11 || b.kind == 11) return sequenceTest(a,b,false,env,0)
+    if (a.kind == 1 && b.kind == 1 && a.text != "" && b.text != "" && a.text != b.text) {
+        val left = before(a.text,"\0")
+        val right = before(b.text,"\0")
+        if (left != right) return left < right
+        val order = evalLotOrder(after(a.text,"\n"),after(b.text,"\n"),env)
+        if (order != 0) return order < 0
+    }
+    if ((scalar(a) || a.kind == 1) && (scalar(b) || b.kind == 1))
+        return scalarCompare(evalFraction(a),evalFraction(b)) < 0
+    return compareValues(a,b) < 0
+}
+
+// A displayed balance may have hidden its lots. Explicit string conversion
+// reads the original components and retains each annotation.
+fun evalBalanceText(v: Value, env: MutableMap<String,Value>): String {
+    if (v.text == "" && v.n != -1L) return "0"
+    var lines = ""
+    var index = 0
+    while (env.contains(componentKey(v.n,index))) {
+        val part = resolve(env,componentKey(v.n,index))
+        val line = evalAmountText(part,env,!part.text.contains("\0"))
+        if (line != "") {
+            if (lines != "") lines = lines+"\n"
+            lines = lines+line
+        }
+        index = index+1
+    }
+    return if (index == 0) v.text.clone() else lines
+}

@@ -1,0 +1,87 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Kind 17 exists only while collecting arguments. Preserve source until
+// the callee actually asks for a value, including on failed conversions.
+fun pendingArgs(raw: String): MutableList<Value> {
+    var args: MutableList<Value> = mutableListOf()
+    var tail = raw.trim()
+    while (tail != "") {
+        val chars = tail.toCharArray()
+        val comma = scanExpression(chars,",",true)
+        val s = if (comma.at < 0) tail.trim() else segment(chars,0,comma.at).trim()
+        args.add(Value(17,s,0L,unitStyle()))
+        if (comma.at < 0) break
+        tail = segment(chars,comma.at+1,chars.size).trim()
+    }
+    return args
+}
+
+// Store raw and evaluated arguments separately. Render the unevaluated
+// expressions only on failure so unused arguments cannot trigger errors.
+fun pushEvalCall(name: String, args: MutableList<Value>, inout env: MutableMap<String,Value>): Value {
+    val old = resolve(env,"\0frames")
+    var frame = if (name.startsWith("(")) "<value expr>" else name.clone()
+    for (v in args) {
+        if (v.kind == 17) frame = frame+"\0R"+v.text
+        else frame = frame+"\0V"+evalDisplay(v,env)
+    }
+    env["\0frames"] = text(frame+"\0\0"+old.text)
+    return old
+}
+
+fun evalFrames(env: MutableMap<String,Value>): Unit {
+    val trace = resolve(env,"\0frames")
+    val frames = split(trace.text,"\0\0")
+    for (frame in frames) {
+        if (frame == "") continue
+        val args = split(frame,"\0")
+        var desc = ""
+        var i = 1
+        while (i < args.size) {
+            if (i > 1) desc = desc+", "
+            val raw = rest(args[i],1)
+            if (args[i].startsWith("R")) desc = desc+"<#EXPR "+showNode(raw,0,"#",true)+">"
+            else desc = desc+raw
+            i = i+1
+        }
+        if (args.size > 2) desc = "("+desc+")"
+        reportEvalError("While calling function '"+args[0]+" "+desc+"':\n")
+    }
+}
+
+fun evalActual(name: String, index: Int, args: MutableList<Value>, inout env: MutableMap<String,Value>, depth: Int): Value {
+    val old = pushEvalCall(name,args,&env)
+    val value = evalStep("a"+index.toString(),args[index].text,&env,depth+1)
+    env["\0frames"] = old
+    return value
+}
+
+fun builtinArgs(name: String, raw: String, inout env: MutableMap<String,Value>, depth: Int): MutableList<Value> {
+    var args = pendingArgs(raw)
+    // justify reads alignment and color before evaluating the text.
+    if (name == "justify") {
+        var j = 3
+        while (j < args.size && j < 5) {
+            val option = evalActual(name,j,args,&env,depth)
+            args[j] = option
+            j = j+1
+        }
+    }
+    var i = 0
+    while (i < args.size) {
+        if (i == 1 && name == "abs") break
+        // The session builtins request at most one or two arguments.
+        if (i > 0 && sessionName(name) && (i >= 2 || !evalNeedsPair(name))) break
+        if (args[i].kind == 17) {
+            val v = evalActual(name,i,args,&env,depth)
+            if (v.kind == 15 && name != "min" && name != "max") args[i] = scalarValue(v.n,1L,0)
+            else args[i] = v
+            // Printing is observable even if a later argument fails.
+            if (name == "print") printText(evalDisplay(args[i],env))
+        }
+        i = i+1
+    }
+    return args
+}

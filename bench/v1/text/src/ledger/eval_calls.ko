@@ -1,0 +1,169 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Standalone eval resolves parameters before the caller's bindings. Frame
+// keys cannot collide with source names. Keep the same component store so
+// returned sequences and balances do not lose their exact values.
+fun callFrame(env: MutableMap<String,Value>): String {
+    if (!env.contains("\0call")) return ""
+    val current = resolve(env,"\0call")
+    return current.text.clone()
+}
+
+fun bindingKey(name: String, env: MutableMap<String,Value>): String {
+    var frame = callFrame(env)
+    while (frame != "") {
+        // At an explicit options member, resolve report names before the
+        // caller's locals. A nested function still owns its own parameters.
+        if (env.contains("\0member") && resolve(env,"\0member").text == frame &&
+            (env.contains(name) || (parameterName(name) && knownEvalName(name)))) return name.clone()
+        if (env.contains(frame+name)) return frame+name
+        val parent = resolve(env,frame)
+        frame = parent.text.clone()
+    }
+    return name.clone()
+}
+
+fun parameterName(s: String): Boolean {
+    if (s == "") return false
+    for (c in s.toCharArray()) {
+        if (c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z')) return false
+    }
+    return true
+}
+
+// Kind 13 stores formal names and unevaluated source separated by NUL.
+// The body is resolved on invocation, not when the definition is encountered.
+fun lambdaValue(raw: String, body: String, inout env: MutableMap<String,Value>): Value {
+    if (body.trim() == "") unsupported("function body")
+    val key = "\0functions"
+    val last = if (env.contains(key)) resolve(env,key) else nothing()
+    val id = last.n+1L
+    env[key] = num(id)
+    var params = raw.trim()
+    if (params.startsWith("(") && params.endsWith(")")) params = cut(params,1,params.byteLength()-1).trim()
+    if (params == ",") unsupported("function parameter")
+    if (params.endsWith(",")) params = drop(params,1).trim()
+    if (params == "") return Value(13,"\0"+body.trim(),id,unitStyle())
+    var names = ""
+    val parts = split(params,",")
+    for (part in parts) {
+        val name = part.trim()
+        if (!parameterName(name)) unsupported("function parameter")
+        if (names != "") names = names+", "
+        names = names+name
+    }
+    return Value(13,names+"\0"+body.trim(),id,unitStyle())
+}
+
+fun lambdaText(s: String): String {
+    val params = before(s,"\0")
+    val left = if (params.contains(",")) "("+params+")" else params.clone()
+    return "<#EXPR ("+left+" -> "+renderBody(after(s,"\0"),0,true)+")>"
+}
+
+fun renderBody(raw: String, depth: Int, dump: Boolean): String =
+    showNode(raw,depth,"#",dump)
+
+fun defineEval(left: String, right: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    val frame = callFrame(env)
+    if (left.contains("(") && left.endsWith(")")) {
+        val name = before(left,"(").trim()
+        if (!parameterName(name)) die("Invalid function definition")
+        if (frame == "" && sessionName(name)) return nothing()
+        val fn = lambdaValue(drop(after(left,"("),1),right,&env)
+        env[frame+name] = fn
+        return nothing()
+    }
+    if (!parameterName(left)) die("Invalid function definition")
+    // A self-referential local keeps its state across calls to this
+    // definition, independently of the caller and of other definitions.
+    if (frame == "" && sessionName(left)) return nothing()
+    val local = frame+left
+    val target = right.trim()
+    if (deferAlias(left,target,env)) {
+        env[local] = Value(16,target,0L,unitStyle())
+        return nothing()
+    }
+    if (frame == "") {
+        val binding = fileTextBinding(target,env,0)
+        if (binding != null && binding.text.contains("\0")) {
+            env[local] = Value(18,binding.text.clone(),0L,unitStyle())
+            return nothing()
+        }
+    }
+    val owner = if (frame == "") nothing() else resolve(env,frame)
+    val saved = "\0state"+owner.n.toString()+":"+left
+    if (!env.contains(local)) {
+        val prior = if (frame != "" && env.contains(saved)) resolve(env,saved) else nothing()
+        env[local.clone()] = prior
+    }
+    val v = evalExpression(right,&env,depth+1)
+    if (frame != "") env[saved] = dup(v)
+    env[local] = v
+    return nothing()
+}
+
+fun evalArgumentList(raw: String, depth: Int): String {
+    var tail = raw.trim()
+    // A grouped comma list is the argument list. A returned sequence or
+    // the result of a nested call still occupies one argument position.
+    var wrappers = 0
+    while (tail.startsWith("(") && tail.endsWith(")")) {
+        val whole = tail.toCharArray()
+        if (scanExpression(whole,"",true).at >= 0 || scanExpression(whole,"call",true).at >= 0) break
+        wrappers = wrappers+1
+        if (wrappers+depth > 80) unsupported("expression depth")
+        tail = segment(whole,1,whole.size-1).trim()
+    }
+    return tail
+}
+
+fun callEval(fn: Value, name: String, raw: String, inout env: MutableMap<String,Value>, depth: Int): Value {
+    if (fn.kind != 13) unsupported("non-callable expression")
+    val params = before(fn.text,"\0")
+    var names: MutableList<String> = mutableListOf()
+    if (params != "") names = split(params,", ")
+    val arguments = evalArgumentList(raw,depth)
+    var args = pendingArgs(arguments)
+    var actual = 0
+    while (actual < args.size) {
+        if (actual >= names.size) {
+            evalProblem(env)
+            val previous = pushEvalCall(name,args,&env)
+            evalFrames(env)
+            die("Too many arguments in function call (saw "+args.size.toString()+", wanted "+actual.toString()+")")
+        }
+        val v = evalActual(name,actual,args,&env,depth)
+        args[actual] = v
+        actual = actual+1
+    }
+    val parent = callFrame(env)
+    val prior = if (env.contains("\0call")) resolve(env,"\0call") else nothing()
+    if (prior.n >= 4096L) unsupported("function call limit")
+    val count = prior.n+1L
+    val frame = "\0local"+count.toString()+":"
+    val link = frame.clone()
+    env[link] = Value(2,parent.clone(),fn.n,unitStyle())
+    env["\0call"] = Value(2,frame.clone(),count,unitStyle())
+    var i = 0
+    for (formal in names) {
+        val arg = if (i < args.size) dup(args[i]) else nothing()
+        env[frame+formal] = arg
+        i = i+1
+    }
+    val saved = pushEvalCall(name,args,&env)
+    val result = evalStep("b",after(fn.text,"\0"),&env,depth+1)
+    env["\0frames"] = saved
+    val current = resolve(env,"\0call")
+    env["\0call"] = Value(2,parent,current.n,unitStyle())
+    return result
+}
+
+fun invalidCallee(name: String, args: String, v: Value, env: MutableMap<String,Value>): Unit {
+    evalProblem(env)
+    evalFrames(env)
+    if (v.kind == 2) die("Cannot call a string as a function")
+    die("Cannot call an amount as a function")
+}

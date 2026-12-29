@@ -1,0 +1,103 @@
+package goawk
+import wire.*
+import runes.scalar
+import runes.width
+import pattern.segment
+import koven.text.*
+
+// A generated Unicode scalar may itself be a raw-byte marker. Store its
+// four UTF-8 bytes as markers so wire.asBytes remains lossless.
+fun unicodeText(c: Char): String {
+    if (!isByte(c)) return c.toString()
+    val data = c.toString().toBytes()
+    return buildString { b ->
+        for (v in data) { b.append(asByte(v.toInt())) }
+    }
+}
+
+// Equal byte sequences must also be equal as literals and separators.
+// Two high-byte markers need at least eight internal UTF-8 bytes.
+fun canonicalText(own s: String): String {
+    if (s.byteLength() < 8 || s.byteLength()-byteSize(s) < 6) return s
+    val data = asBytes(s)
+    return byteSlice(data,0,data.size)
+}
+
+// A marker occupies exactly four UTF-8 bytes. A slice cutting into a
+// different scalar cannot be a marker.
+fun markerAt(s: String, start: Int): String {
+    val part = s.sliceBytes(start,start+4)
+    return when (part) {
+        is Err -> ""
+        is Ok -> if (isByte(part.success.toCharArray()[0])) part.success else ""
+    }
+}
+
+// One scalar can span the join. Decode at most three markers on each
+// side, even when repeatedly appending isolated continuation bytes.
+fun concatenate(left: String, right: String): String {
+    val end = left.byteLength()
+    if (end < 4 || right.byteLength() < 4) return left+right
+    var head = markerAt(right,0)
+    if (head == "" || head.toCharArray()[0].code >= asByte(192).code) return left+right
+    var tail = markerAt(left,end-4)
+    if (tail == "") return left+right
+    var n = 4
+    while (n < 12) {
+        if (tail.byteLength() == n && end >= n+4) tail = markerAt(left,end-n-4)+tail
+        if (head.byteLength() == n && right.byteLength() >= n+4) head = head+markerAt(right,n)
+        n = n+4
+    }
+    val prefix = left.sliceBytes(0,end-tail.byteLength())
+    val suffix = right.sliceBytes(head.byteLength(),right.byteLength())
+    if (prefix is Ok && suffix is Ok) return prefix.success+canonicalText(tail+head)+suffix.success
+    problem("invalid byte marker boundary")
+}
+
+// Character operations and the pattern engine need scalar positions.
+// Keep the original offsets for substrings containing isolated bytes.
+class CharView(val chars: Array<Char>, val raw: Array<UByte>, val offsets: MutableList<Int>) {
+    borrow fun part(start: Int, end: Int): String {
+        if (this.offsets.size == 0) return segment(this.chars,start,end)
+        return byteSlice(this.raw,this.offsets[start],this.offsets[end])
+    }
+}
+
+fun charView(own a: Array<Char>): CharView {
+    var offsets: MutableList<Int> = mutableListOf()
+    var i = 0
+    while (i < a.size && !isByte(a[i])) { i = i+1 }
+    if (i == a.size) return CharView(a,arrayOf<UByte>(),offsets)
+    // Byte escapes can combine across string boundaries. Decode the wire
+    // bytes once and map every rune (including each bad byte) back to them.
+    val data = asBytes(segment(a,0,a.size))
+    i = 0
+    var chars: MutableList<Char> = mutableListOf()
+    while (i < data.size) {
+        offsets.add(i)
+        val code = scalar(data,i)
+        chars.add(if (code < 0) Char(65533) else Char(code))
+        i = i+width(code)
+    }
+    offsets.add(i)
+    val result = Array<Char>(chars.size) { j -> chars[j] }
+    return CharView(result,data,offsets)
+}
+
+// Byte-mode substr can cut through a scalar. Keep complete scalars intact
+// and recover any partial or malformed bytes as individual markers.
+fun byteSlice(data: Array<UByte>, start: Int, end: Int): String {
+    return buildString { b ->
+        var i = start
+        while (i < end) {
+            val code = scalar(data,i)
+            if (code < 0 || i+width(code) > end) {
+                b.append(asByte(data[i].toInt()))
+                i = i+1
+            } else {
+                b.append(unicodeText(Char(code)))
+                i = i+width(code)
+            }
+        }
+    }
+}

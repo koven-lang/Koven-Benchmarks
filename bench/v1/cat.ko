@@ -1,0 +1,108 @@
+import koven.io.*
+import koven.text.*
+import koven.system.exitProcess
+
+// NotFound merges ENOENT and ENOTDIR. Check directory entries without
+// opening a parent for reading (it could be a pipe). Keep literal "..".
+fun missingReason(path: String): String {
+    val bytes = path.toBytes()
+    var end = bytes.size
+    while (end > 0) {
+        end = end-1
+        if (end == 0 || bytes[end] != 47u) continue
+        var start = end
+        while (start > 0 && bytes[start-1] != 47u) { start = start-1 }
+        val part = path.sliceBytes(start,end)
+        end = start
+        if (part is Err) break
+        if (part.success == "" || part.success == "." || part.success == "..") continue
+        val parent = path.sliceBytes(0,start)
+        if (parent is Err) break
+        val entries = Directory.list(if (start == 0) "." else parent.success.clone(),8192)
+        when (entries) {
+            is Ok -> {
+                for (entry in entries.success) {
+                    if (entry.name != part.success) continue
+                    if (entry.kind == DirectoryEntryKind.File || entry.kind == DirectoryEntryKind.Other)
+                        return "Not a directory"
+                    break
+                }
+                break
+            }
+            is Err -> if (entries.error.kind != IoErrorKind.NotFound) break
+        }
+    }
+    return "No such file or directory"
+}
+
+// Darwin exposes descriptor types here even when opening /dev/stdin as a directory fails.
+fun stdinIsDirectory(): Boolean {
+    val entries = Directory.list("/dev/fd",8192)
+    if (entries is Ok) {
+        for (entry in entries.success) {
+            if (entry.name == "0") return entry.kind == DirectoryEntryKind.Directory
+        }
+    }
+    return false
+}
+
+// Preserve bytes and missing final newlines without reopening the inherited output.
+fun main(args: Array<String>): Result<Unit, IoError> {
+    var index = 0
+    while (index < args.size) {
+        if (args[index] == "--") {
+            index = index + 1
+            break
+        }
+        if (!args[index].startsWith("-") || args[index] == "-") break
+        val option = args[index].toCharArray()
+        var j = 1
+        while (j < option.size) {
+            if (option[j] != 'u') {
+                stderr.write("usage: cat [-u] [file ...]\n")?
+                stderr.flush()?
+                exitProcess(1)
+            }
+            j = j+1
+        }
+        index = index + 1
+    }
+    var used = false
+    var failed = false
+    while (true) {
+        val path = if (index == args.size) "-" else args[index].clone()
+        val input = if (path == "-") "/dev/stdin" else path.clone()
+        if (path != "-" || !used) {
+            if (path == "-") used = true
+            val bytes = File.readBytes(input, 67108864)
+            when (bytes) {
+                is Ok -> stdout.writeBytes(bytes.success)?
+                is Err -> {
+                    val reason = when (bytes.error.kind) {
+                        IoErrorKind.NotFound -> missingReason(input)
+                        IoErrorKind.PermissionDenied -> "Permission denied"
+                        else -> bytes.error.description.clone()
+                    }
+                    val dir = Directory.list(input,0)
+                    val folder = when (dir) {
+                        is Ok -> true
+                        is Err -> dir.error.kind == IoErrorKind.LimitExceeded && dir.error.description == "directory has more than maxEntries entries"
+                    }
+                    val stdinFolder = input == "/dev/stdin" && bytes.error.kind == IoErrorKind.Other && stdinIsDirectory()
+                    if (path == "-" && (folder || stdinFolder)) {
+                        // A failed read of a directory leaves the descriptor unchanged.
+                        used = false
+                        stderr.write("cat: read <stdin>: Is a directory\n")?
+                    } else if (folder || stdinFolder) stderr.write("cat: read ${path}: Is a directory\n")?
+                    else stderr.write("cat: open ${path}: ${reason}\n")?
+                    failed = true
+                }
+            }
+        }
+        index = index + 1
+        if (index >= args.size) break
+    }
+    stdout.flush()?
+    if (failed) exitProcess(1)
+    return stderr.flush()
+}
