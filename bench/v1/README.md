@@ -7,7 +7,7 @@
 
 | 领域 | 目标 | 构建入口 | 参数与转接 | 回放驱动 | 历史证据和边界 |
 |---|---|---|---|---|---|
-| 算法 | `sort` | `text/linesort.run` | 字节直出，文件转接用 `--bytes-to` | [byte_replay.py](byte_replay.py) | [1444](https://github.com/Halckon/Koven/blob/c5c031e75564877d606ca7b9d2ff127f18d15696/docs/archive/specs/1444-survey-byte-streams.md) macOS 原始字节 27/27。诊断中的文件名仍用 UTF-8。 |
+| 算法 | `sort` | `text/linesort.run` | 字节直出，文件转接用 `--bytes-to` | [字节](byte_replay.py)、[键定义](sort_key_checks.py) | [1444](https://github.com/Halckon/Koven/blob/c5c031e75564877d606ca7b9d2ff127f18d15696/docs/archive/specs/1444-survey-byte-streams.md) macOS 原始字节 27/27。诊断中的文件名仍用 UTF-8。 |
 | 算法 | `tsort` | `tsort.ko` | 直出及 `--bytes-to` | [tsort_checks.py](tsort_checks.py)、[tsort_graph_checks.py](tsort_graph_checks.py) | [1528](https://github.com/Halckon/Koven/blob/c5c031e75564877d606ca7b9d2ff127f18d15696/docs/archive/specs/1528-v1-stream-costs.md) 12 组字节、12 组图均验双路径，另验 512 个边集。[1545 路径](tsort_paths.py)两种入口各 51/51。[1546 合并流](tsort_stream_checks.py)直写管道 8/24，转接 24/24。 |
 | 数据结构 | `countwords` | `text/countwords.run` | 标准输入，语料经 `normalize.py` 归一 | [countwords_checks.py](countwords_checks.py) | [1528](https://github.com/Halckon/Koven/blob/c5c031e75564877d606ca7b9d2ff127f18d15696/docs/archive/specs/1528-v1-stream-costs.md) 十倍语料 32,187 行匹配，允许同频组内换序。1545 目录标准输入与空白边界匹配。超长词拒绝时机与超过 64 MiB 的输入仍有差异。 |
 | 数据结构 | `beanstalkd` → `service` | `network/server.run`（`jobs`） | `jobs --serve` 配合 `--wal` | [wal_replay.py](wal_replay.py)、[wal/replay.py](../drivers/wal/replay.py) | [1424](https://github.com/Halckon/Koven/blob/c5c031e75564877d606ca7b9d2ff127f18d15696/docs/archive/specs/1424-v1-survey-repairs.md) v5/v7 日志六对交叉恢复通过。旧断言要求无引号，双方均带引号，未验断电。 |

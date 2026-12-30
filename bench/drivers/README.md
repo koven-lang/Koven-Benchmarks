@@ -83,12 +83,14 @@ for pkg in linesort pattern runes wire; do cp -R "$p/text/src/$pkg" "$work/text/
 cp "$p/text/src/numbers/number.ko" "$p/text/src/numbers/parse.ko" "$work/text/src/numbers/"
 "$CLI" build --project "$work/text/project.toml" --entry linesort.run -o "$work/sort"
 cc -std=c11 -I "$UP/sbase" "$d/sort_representative.c" -o "$work/host-sort"
+python3 -B "$p/sort_key_checks.py" "$work/sort" "$UP/sbase/sort"
 python3 -B "$p/sort_numeric_checks.py" "$work/sort" "$UP/sbase/sort"
 python3 -B "$p/sort_representative_checks.py" "$UP/sbase/sort" "$work/sort" "$work/host-sort" "$work/representatives.json"
 ```
 
 [同值对照](../v1/coverage.md#sort-同值代表行复查)按输入顺序记录从零开始的行号。
-脚本正常结束表示选行符合探针或稳定排序的预期，严格匹配数看 `same representative` 和各项 `exact`。
+原 52 项保存在 `cases`，另 110 项保存在 `mixed`。混合输入逐项核对每个数值的行号，
+要求原版匹配同布局的 C 探针、Koven 匹配首行。严格匹配数看两行汇总和各项 `exact`。
 
 ## 队列和存储的定向验收
 
@@ -145,6 +147,21 @@ python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/streams
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices" --prices
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
+
+### Ledger 标准库迁移
+
+`--ledger-prices` 只跑六项报价负载，原版、Koven 手写版与标准库版必须先逐项匹配，任一不符就停止计时。
+下面使用同一编译器和两个 text 项目。上游是固定版本的 `UP/bin/ledger`，旧项目取自工作流当前锁定的提交。
+
+```sh
+mkdir "$work/old" "$work/current"
+git archive c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c bench/v1/text | tar -x -C "$work/old"
+"$CLI" build --project "$work/old/bench/v1/text/project.toml" --entry ledger.run -o "$work/old/ledger"
+"$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/current/ledger"
+python3 -B "$d/record_costs.py" "$p" "$UP" "$work/old" "$work/current" "$work/ledger-costs" --ledger-prices
+```
+
+### 矩阵与 FFT
 
 矩阵默认对照上游 C、分块 C 和分块 Koven。要测旧版 Koven 的普通三重循环，
 将 `KOVEN` 指向有相应 Git 对象的编译器仓，按下列命令导出源码。驱动先核实 SHA-256，
@@ -212,6 +229,18 @@ for group in output_checks output_guards abort_checks stream_checks; do
 done
 "$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$work/cron"
 python3 -B "$p/cron_field_checks.py" "$UP/bin/cronexpr" "$work/cron" "$work/cron.json"
+```
+
+## xsv 分区对照
+
+在支持权限位和 FIFO 的本地文件系统以普通账户执行。`REFERENCE` 指向已构建的 xsv `2b4cbaa0`。
+`PREVIOUS` 和 `CURRENT` 指向同一编译器从本仓 `c5f6d7fea` 和当前源码构建的 `csvtool.run`。
+该旧版与 `5390f32dd` 的 text 项目只有 wc 的两个文件不同。原生 Linux 计时使用 Cargo release 原版。
+`long_names.json`、`writers.json` 中的 `protected` 只判文件行为、退出与有无报错。完整一致看 `match`。
+
+```sh
+python3 -B "$d/xsv/chunk_cases.py" "$CURRENT" "$REFERENCE" "$work/chunks.json"
+python3 -B "$d/partition_costs.py" "$REFERENCE" "$PREVIOUS" "$CURRENT" "$work/partition-costs"
 ```
 
 ## 实时字节与长输入

@@ -7,9 +7,9 @@
 ## 原生 Linux 定向验证
 
 [GitHub Actions](.github/workflows/native.yml) 对主干和拆仓分支的相关 PR 检查合并候选，记录 head、base、
-实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、Kilo、
+实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、sort、Kilo、
 GoAWK、cronexpr、FFT、矩阵乘法、Ledger、xsv、wc、PNG、LevelDB、minigrep 和 mapreduce。
-矩阵和 mapreduce 另取本仓 `c5f6d7fea` 两份旧源码对照。PNG 与 LevelDB 复用 Ledger 步骤提取的 CMake。
+矩阵、mapreduce、Ledger 和 xsv 使用本仓 `c5f6d7fea` 的旧源码作同编译器对照。PNG 与 LevelDB 复用 Ledger 步骤提取的 CMake。
 各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
 [上游构建](scripts/build_references.sh)和[执行脚本](scripts/native_checks.sh)使用临时目录，依赖网络获取固定版本。
 通过表示符合各驱动的断言，已知差异见[复核记录](bench/v1/coverage.md)。
@@ -28,6 +28,7 @@ python3 -B scripts/smoke.py "$CLI"
 
 ## 复跑 Ledger 批次估值与交易配对
 
+文本项目使用 Koven v0.105 的 `koven.math.BigInt` 和 `BigDecimal`，已用编译器 `d9f7e20e5` 定向复验。
 `LEDGER` 指向原版可执行文件，`UPSTREAM` 指向对应的 [Ledger 源码检出目录](https://github.com/ledger/ledger/tree/81c26c7b97cb511a5d274dd4017a289ef820877b)。
 驱动读取上游测试文件，校验输入摘要，再比较退出码、标准输出和错误流。原版未启用 Python 绑定时会明确列出跳过的一项。
 
