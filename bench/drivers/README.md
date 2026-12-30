@@ -56,7 +56,14 @@ python3 -B "$p/ledger_price_checks.py" --amounts "$work/ledger" "$WORK/upstream/
 python3 -B "$p/ledger_price_checks.py" --range "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/range.json"
 python3 -B "$p/ledger_price_checks.py" --lot-limits "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/lot_limits.json"
 python3 -B "$p/ledger_cash_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/cash.json"
+python3 -B "$p/ledger_balance_sort.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/balance-sort.json"
 python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/expressions.json"
+```
+
+另用固定版本的 RegressTests 读取 65 个余额排序断言，分别核对原版与复写。以下命令和上面的自建用例都纳入 Linux 定向验证，出现差异时返回非零。
+
+```sh
+python3 -B "$p/ledger_balance_sort.py" --upstream "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/balance-sort-original.json"
 ```
 
 历史对照 `ledger_delta.py --reports` 要求旧版严格符合 #997 的 116 条通过记录摘要。

@@ -12,7 +12,7 @@ if [[ $(uname -s) == Darwin ]]; then entry=jq.runDarwin; fi
 mkdir receipts
 printf '%s\n' "$entry" >receipts/entry.txt
 sha256sum jq "$JQ_REF" > receipts/executables.sha256
-for check in jq_file_checks jq_file_errors jq_atom_checks jq_escape_order jq_filter_checks \
+for check in jq_file_checks jq_file_errors jq_atom_checks jq_line_checks jq_error_checks jq_escape_order jq_filter_checks \
              jq_diagnostics jq_literals jq_decimals jq_decimal_compare; do
     python3 -B "$P/$check.py" "$JQ_REF" "$PWD/jq" "receipts/$check.json"
 done
