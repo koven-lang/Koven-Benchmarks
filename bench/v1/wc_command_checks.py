@@ -109,4 +109,13 @@ def check(ref, app, out):
 
 
 if __name__ == "__main__":
-    check(*(Path(p).resolve() for p in sys.argv[1:]))
+    # Homebrew names the executable gwc. GNU diagnostics on macOS can
+    # follow the executable name even when argv[0] is explicitly set to wc.
+    ref, app, report = (Path(p).absolute() for p in sys.argv[1:])
+    if ref.name == "wc":
+        check(ref, app, report)
+    else:
+        with TemporaryDirectory() as tmp:
+            link = Path(tmp)/"wc"
+            link.symlink_to(ref)
+            check(link, app, report)

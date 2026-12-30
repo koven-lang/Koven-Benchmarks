@@ -18,14 +18,14 @@ fun usage(message: String): Nothing {
 }
 
 class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long, var chars: Long, var longest: Long) {
-    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean): Unit {
+    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean, posix: Boolean): Unit {
         this.bytes = data.size.toLong()
         if (!unicode) this.chars = this.bytes
         val needWidth = flags.contains("L")
         val needWords = flags.contains("w")
         if (!needWidth && !needWords && !flags.contains("l") && !(unicode && flags.contains("m"))) return
         if (!unicode && !needWidth) {
-            this.scanBytes(data, needWords)
+            this.scanBytes(data, needWords, posix)
             return
         }
         var inWord = false
@@ -36,7 +36,7 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
             i = i + (if (unicode) width(c) else 1)
             if (unicode && c >= 0) this.chars = this.chars + 1L
             if (c == 10) this.lines = this.lines + 1L
-            if (needWords) inWord = this.countWord(c, unicode, inWord)
+            if (needWords) inWord = this.countWord(c, unicode, posix, inWord)
             if (needWidth) {
                 if (c == 10 || c == 13 || c == 12) col = 0L
                 else if (c == 9) col = col + 8L - col % 8L
@@ -47,17 +47,17 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
         }
     }
 
-    inout fun scanBytes(data: Array<UByte>, needWords: Boolean): Unit {
+    inout fun scanBytes(data: Array<UByte>, needWords: Boolean, posix: Boolean): Unit {
         var inWord = false
         for (byte in data) {
             val c = byte.toInt()
             if (c == 10) this.lines = this.lines + 1L
-            if (needWords) inWord = this.countWord(c, false, inWord)
+            if (needWords) inWord = this.countWord(c, false, posix, inWord)
         }
     }
 
-    inout fun countWord(c: Int, unicode: Boolean, inWord: Boolean): Boolean {
-        if (wordSpace(c, unicode)) return false
+    inout fun countWord(c: Int, unicode: Boolean, posix: Boolean, inWord: Boolean): Boolean {
+        if (wordSpace(c, unicode, posix)) return false
         if (!inWord) this.words = this.words + 1L
         return true
     }
@@ -72,17 +72,18 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
 }
 
 // GNU wc keeps U+001C–001F and U+0085 inside words but splits on U+2060.
-fun wordSpace(c: Int, unicode: Boolean): Boolean {
+fun wordSpace(c: Int, unicode: Boolean, posix: Boolean): Boolean {
     if (c < 128) return c == 32 || (c >= 9 && c <= 13)
-    // GNU wc 9.12 in the default C locale also splits on the raw byte 0xA0.
-    if (!unicode) return c == 160
-    return c == 8288 || Char(c).isWhitespace()
+    // In macOS en_US.UTF-8 the no-break spaces remain locale whitespace
+    // even in POSIX mode. GNU adds WORD JOINER and raw C-locale 0xA0.
+    if (!unicode) return !posix && c == 160
+    return (!posix && c == 8288) || Char(c).isWhitespace()
 }
 
 // Common combining marks, CJK and emoji. Full wcwidth depends on the host.
 fun cellWidth(c: Int): Long {
-    if ((c >= 768 && c <= 879) || (c >= 8203 && c <= 8207) || c == 8288 ||
-        (c >= 65024 && c <= 65039)) return 0L
+    if ((c >= 768 && c <= 879) || (c >= 8203 && c <= 8207) ||
+        c == 8232 || c == 8233 || c == 8288 || c == 65279 || (c >= 65024 && c <= 65039)) return 0L
     if ((c >= 4352 && c <= 4447) || (c >= 11904 && c <= 42191) ||
         (c >= 44032 && c <= 55203) || (c >= 63744 && c <= 64255) ||
         (c >= 65281 && c <= 65376) || (c >= 127744 && c <= 129791) ||
@@ -205,14 +206,27 @@ public fun run(args: Array<String>): Unit {
     var listed = false
     var options = true
     var unicode = false
+    var posix = false
     var regular = false
+    var regularSize = -1L
     var i = 0
     while (i < args.size) {
         val arg = if (options) expanded(args[i]) else args[i].clone()
-        if (!options || !arg.startsWith("-") || arg == "-") paths.add(arg.clone())
+        if (!options || !arg.startsWith("-") || arg == "-") {
+            paths.add(arg.clone())
+            if (posix) options = false
+        }
         else if (arg == "--") options = false
         else if (arg == "--utf8") unicode = true
+        else if (arg == "--posixly-correct") posix = true
         else if (arg == "--regular-stdin") regular = true
+        else if (arg.startsWith("--regular-stdin=")) {
+            val size = parseInt(suffix(arg, 16))
+            if (size is Err) usage("invalid regular stdin size")
+            if (size.success < 0) usage("invalid regular stdin size")
+            regularSize = size.success.toLong()
+            regular = true
+        }
         else if (arg == "--debug") {
             val result = stderr.write("wc: using scalar loop\n")
             if (result is Err) exitProcess(1)
@@ -260,7 +274,7 @@ public fun run(args: Array<String>): Unit {
     var all = Counts("total", 0L, 0L, 0L, 0L, 0L)
     // A regular stdin contributes its size for every operand, but a
     // second "-" is at EOF. Reopening /dev/stdin on Linux would rewind it.
-    var stdinBytes = -1L
+    var stdinSize = -1L
     var widthAdjustment = 0L
     var nonregular = false
     var number = 0
@@ -279,8 +293,8 @@ public fun run(args: Array<String>): Unit {
         }
         val file = if (path == "-") "/dev/stdin" else path.clone()
         if (path == "-" && !regular) nonregular = true
-        if (path == "-" && stdinBytes >= 0L) {
-            if (regular) widthAdjustment = widthAdjustment+stdinBytes
+        if (path == "-" && stdinSize >= 0L) {
+            if (regular) widthAdjustment = widthAdjustment+stdinSize
             list.add(Counts(path.clone(),0L,0L,0L,0L,0L))
             continue
         }
@@ -288,11 +302,13 @@ public fun run(args: Array<String>): Unit {
         when (data) {
             is Ok -> {
                 var row = Counts(path.clone(), 0L, 0L, 0L, 0L, 0L)
-                row.scan(data.success, flags, unicode)
+                row.scan(data.success, flags, unicode, posix)
                 if (path == "-") {
-                    stdinBytes = row.bytes
-                    // GNU does not include pipe data in the pre-read size.
-                    if (!regular) widthAdjustment = widthAdjustment-stdinBytes
+                    // A pre-positioned descriptor only yields the unread suffix.
+                    // Only its column width uses the host's full file size.
+                    stdinSize = if (regularSize >= 0L) regularSize else row.bytes
+                    if (regular) widthAdjustment = widthAdjustment+(stdinSize-row.bytes)
+                    else widthAdjustment = widthAdjustment-row.bytes
                 }
                 all.include(row)
                 list.add(row)

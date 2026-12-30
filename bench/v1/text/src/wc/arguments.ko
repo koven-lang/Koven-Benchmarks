@@ -3,7 +3,7 @@ import koven.text.*
 import koven.io.*
 
 // Each GNU counting option has a unique initial. Local input hints
-// (--utf8 and --regular-stdin) are recognized only by their full names.
+// for locale, POSIX mode and stdin are recognized only by their full names.
 fun expanded(arg: String): String {
     if (!arg.startsWith("--") || arg == "--") return arg.clone()
     val bytes = arg.toBytes()
