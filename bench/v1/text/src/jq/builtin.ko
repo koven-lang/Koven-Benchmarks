@@ -228,6 +228,8 @@ fun builtin(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Mut
             val written = inputEvent(&p,"debug",v)
             if (halted(p)) return empty()
         }
+        // debug(msgs) returns its input only after msgs has completed.
+        if (halted(p)) return empty()
         return one(x)
     }
     if (name == "stderr" || name == "debug" || name == "input" || name == "inputs") return inputEvent(&p,name,x)

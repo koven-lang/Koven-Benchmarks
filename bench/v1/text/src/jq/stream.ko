@@ -130,8 +130,11 @@ fun bounded(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, coun
             return loopStream(t,t[id],&p,x,env,count)
         }
     }
-    var out = eval(t,id,&p,x,env)
-    if (out.size >= count) p.error = -1
+    var out = generatedValues(t,id,&p,x,env)
+    if (out.size >= count) {
+        p.error = -1
+        p.special = -1
+    }
     while (out.size > count) {
         val dropped = out.removeLast()
     }
@@ -141,17 +144,20 @@ fun bounded(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, coun
 fun quantifier(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Int {
     val all = n.name == "all"
     val count = argc(n)
-    val values = if (count == 2) eval(t,arg(n,0),&p,x,env) else iterate(&p,x)
-    val error = p.error
-    p.error = -1
+    val values = if (count == 2) generatedValues(t,arg(n,0),&p,x,env) else iterate(&p,x)
+    val pending = suspendPending(&p)
     for (v in values) {
-        val cond = if (count == 0) one(v) else eval(t,arg(n,count-1),&p,v,env)
+        val cond = if (count == 0) one(v) else generatedValues(t,arg(n,count-1),&p,v,env)
         for (result in cond) {
-            if (truth(result) != all) return boolean(!all)
+            if (truth(result) != all) {
+                p.error = -1
+                p.special = -1
+                return boolean(!all)
+            }
         }
         if (halted(p)) return -1
     }
-    p.error = error
+    restorePending(&p,pending)
     return boolean(all)
 }
 

@@ -13,28 +13,53 @@ fun eval(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int): Mutabl
     return result
 }
 
-fun objectValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var objects = one(p.obj(mutableListOf(),empty()))
-    var i = 0
-    while (i < argc(n) && !halted(p)) {
-        val names = eval(t,arg(n,i),&p,x,env)
-        val values = eval(t,arg(n,i+1),&p,x,env)
-        var next = empty()
-        for (o in objects) {
-            for (key in names) {
-                if (p.kind(key) != 4) return one(p.fail("Cannot use "+describe(p,key)+" as object key"))
-                for (value in values) {
-                    var names2 = p.keys(o)
-                    var data = p.list(o)
-                    put(&names2,&data,p.text(key),value)
-                    next.add(p.obj(names2,data))
+value class FieldWork(val pos: Int, val obj: Int, val key: Int, val code: Int, val error: Int, val special: Int)
+
+// Finish the remaining fields before resuming an earlier field. The explicit
+// stack keeps wide objects off the native call stack. A deferred error or break runs
+// only after the preceding values, unless a downstream filter stopped first.
+fun objectValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, next: Int,
+                 inout out: Emission): Unit {
+    val obj = p.obj(mutableListOf(),empty())
+    var work = mutableListOf(FieldWork(0,obj,-1,-1,-1,-1))
+    while (work.size > 0 && !finished(p,out)) {
+        val step = work.removeLast()
+        if (step.error >= 0 || step.special >= 0) {
+            restorePending(&p,Pending(step.error,step.special))
+            return
+        }
+        if (step.pos == argc(n)) {
+            deliver(t,&p,step.obj,next,&out)
+            continue
+        }
+        val id = if (step.code >= 0) step.code else arg(n,step.pos)
+        // Leave a later comma branch unread until its turn, including input.
+        if (kindAt(t,id) == "op" && nameAt(t,id) == ",") {
+            work.add(FieldWork(step.pos,step.obj,step.key,right(t,id),-1,-1))
+            work.add(FieldWork(step.pos,step.obj,step.key,left(t,id),-1,-1))
+            continue
+        }
+        val values = generatedValues(t,id,&p,x,env)
+        if (halted(p)) {
+            val pending = suspendPending(&p)
+            work.add(FieldWork(step.pos,step.obj,step.key,-1,pending.error,pending.special))
+        }
+        var i = values.size
+        while (i > 0) {
+            i = i-1
+            if (step.key < 0) work.add(FieldWork(step.pos+1,step.obj,values[i],-1,-1,-1))
+            else {
+                if (p.kind(step.key) != 4) {
+                    val error = p.fail("Cannot use "+describe(p,step.key)+" as object key")
+                    return
                 }
+                var names = p.keys(step.obj)
+                var data = p.list(step.obj)
+                put(&names,&data,p.text(step.key),values[i])
+                work.add(FieldWork(step.pos+1,p.obj(names,data),-1,-1,-1,-1))
             }
         }
-        objects = transfer(next)
-        i = i+2
     }
-    return objects
 }
 
 fun segments(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
@@ -147,19 +172,10 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env:
         if (halted(p)) return empty()
         return one(p.array(data))
     }
-    if (k == "object") return objectValues(t,n,&p,x,env)
+    if (k == "object" || k == "try") return generatedValues(t,id,&p,x,env)
     if (k == "format") return segments(t,n,&p,x,env)
     if (k == "index" || k == "slice" || k == "each") return access(t,n,&p,x,env)
     if (k == "op") return operation(t,n,&p,x,env)
-    if (k == "try") {
-        var out = eval(t,n.a,&p,x,env)
-        if (p.error >= 0) {
-            val error = p.error
-            p.error = -1
-            append(&out,eval(t,n.b,&p,error,env))
-        }
-        return out
-    }
     if (k == "negative" || k == "if") {
         var out = empty()
         for (v in eval(t,n.a,&p,x,env)) {

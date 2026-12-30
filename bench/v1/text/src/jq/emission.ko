@@ -8,6 +8,32 @@ value class RangeInput(val env: Int, val lower: Int, val upper: Int)
 class Emission(var pending: MutableList<Receiver>, var values: MutableList<Int>, var rejected: Boolean,
                var stopped: Int, var failed: Int, val raw: Boolean, var ranges: MutableList<RangeInput>)
 
+// Materialize an inner stream without rejecting NUL strings. Object fields
+// use the same producer as the CLI so a failed reduction emits no accumulator.
+fun generatedValues(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int): MutableList<Int> {
+    var out = Emission(mutableListOf(),empty(),false,-1,-1,false,mutableListOf())
+    generate(t,id,&p,x,env,-1,&out)
+    var values = empty()
+    append(&values,out.values)
+    return values
+}
+
+// Eager evaluation can return a valid prefix together with a later exception
+// or label break. A consumer that stops on the prefix cancels both.
+value class Pending(val error: Int, val special: Int)
+
+fun suspendPending(inout p: Pool): Pending {
+    val pending = Pending(p.error,p.special)
+    p.error = -1
+    p.special = -1
+    return pending
+}
+
+fun restorePending(inout p: Pool, pending: Pending): Unit {
+    p.error = pending.error
+    p.special = pending.special
+}
+
 fun finished(p: Pool, out: Emission): Boolean = out.rejected || out.stopped >= 0 || halted(p)
 
 // Each bound can itself be a stream. Keep earlier bounds until the
@@ -69,7 +95,8 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
         generate(t,if (truth(v)) right(t,id) else t[id].c,&p,x,env,tail,&out)
     } else if (kind == "foreach") {
         val local = destructure(t,right(t,id),&p,v,env)
-        val updates = eval(t,argAt(t,id,1),&p,x,local)
+        val updates = generatedValues(t,argAt(t,id,1),&p,x,local)
+        val pending = suspendPending(&p)
         if (updates.size == 0) out.pending[next] = Receiver(id,env,0,tail,false)
         for (acc in updates) {
             out.pending[next] = Receiver(id,env,acc,tail,false)
@@ -77,6 +104,7 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
             else deliver(t,&p,acc,tail,&out)
             if (finished(p,out)) break
         }
+        if (!finished(p,out)) restorePending(&p,pending)
     } else if (kind == "each") {
         for (item in iterate(&p,v)) {
             deliver(t,&p,item,tail,&out)
@@ -161,6 +189,10 @@ fun generate(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, nex
 
 fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int, next: Int,
             inout out: Emission): Unit {
+    if (n.kind == "object") {
+        objectValues(t,n,&p,x,env,next,&out)
+        return
+    }
     if (n.kind == "op" && n.name == ",") {
         generate(t,n.a,&p,x,env,next,&out)
         generate(t,n.b,&p,x,env,next,&out)
@@ -174,8 +206,9 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     if (alternative || cartesian || logical || (n.kind == "op" && n.name == "|") || n.kind == "if" ||
         n.kind == "each" || n.kind == "foreach" ||
         (n.kind == "bind" && kindAt(t,n.b) != "alt")) {
-        val sources = if (n.kind == "foreach") eval(t,arg(n,0),&p,x,env)
+        val sources = if (n.kind == "foreach") generatedValues(t,arg(n,0),&p,x,env)
                       else one(if (alternative) 0 else x)
+        val pending = suspendPending(&p)
         for (source in sources) {
             val at = out.pending.size
             out.pending.add(Receiver(id,env,source,next,false))
@@ -184,6 +217,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             if (finished(p,out)) break
             if (alternative && removed.source == 0) generate(t,n.b,&p,x,env,next,&out)
         }
+        if (!finished(p,out)) restorePending(&p,pending)
         return
     }
     if (n.kind == "label") {
@@ -282,13 +316,11 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
          n.name == "min" || n.name == "max" || n.name == "min_by" || n.name == "max_by"))
     val values = if (limited && !aggregate) take(t,id,&p,x,env,out.pending[next].source)
                  else evaluate(t,id,n,&p,x,env)
-    if (aggregate && p.error >= 0) return
-    // Other filters may already have yielded a prefix before a later error.
-    val pendingError = p.error
-    p.error = -1
+    if (aggregate && halted(p)) return
+    val pending = suspendPending(&p)
     for (v in values) {
         deliver(t,&p,v,next,&out)
         if (finished(p,out)) return
     }
-    p.error = pendingError
+    restorePending(&p,pending)
 }

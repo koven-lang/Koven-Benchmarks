@@ -177,7 +177,7 @@ fun traceCall(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, pr
     } else if ((name == "first" || name == "last") && argc(n) == 1) {
         if (name == "first") return firstPath(t,arg(n,0),&p,x,env,prefix,next)
         val paths = tracePath(t,arg(n,0),&p,x,env,prefix,next)
-        if (paths.size > 0) out.add(paths[paths.size-1])
+        if (!halted(p) && paths.size > 0) out.add(paths[paths.size-1])
     } else if (name == "first" || name == "last") {
         val key = p.int(if (name == "first") 0 else -1)
         out.add(plusPath(&p,prefix,key))
@@ -305,6 +305,8 @@ fun pathBuiltin(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
     if (name == "path" || name == "pick" || name == "del") {
         val paths = tracePath(t,f,&p,x,env,prefix,-1)
         if (name == "path") return paths
+        // del and pick need a complete path set, unlike path itself.
+        if (halted(p)) return empty()
         if (name == "del") return one(erase(&p,x,paths,0))
         var root = 0
         for (path in paths) {

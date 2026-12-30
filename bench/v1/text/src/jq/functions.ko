@@ -155,11 +155,7 @@ fun call(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int
     val bounded = (n.name == "limit" && argc(n) == 2) || (n.name == "first" && argc(n) == 1)
     if (bounded || (slot >= 0 && p.value(slot) != -2 && argc(n) == 1 &&
         nameAt(t,argAt(t,p.function(slot),0)).startsWith("$"))) {
-        var generated = Emission(mutableListOf(),empty(),false,-1,-1,false,mutableListOf())
-        produce(t,id,n,&p,x,env,-1,&generated)
-        var values = empty()
-        append(&values,generated.values)
-        return values
+        return generatedValues(t,id,&p,x,env)
     }
     if (slot < 0) return builtin(t,n,&p,x,env)
     val code = p.function(slot)

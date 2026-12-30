@@ -129,10 +129,10 @@ fun options(args: Array<String>, inout p: Pool): Options {
                 else if (s == "--argjson") v = parseJson(&p,value)
                 else {
                     val context = programName+": Bad JSON in "+s+" "+args[i]+" "+value+": "
-                    val contents = readData(value,s,context,s == "--slurpfile")
-                    if (s == "--rawfile") v = p.str(contents)
+                    val contents = readData(value,context)
+                    if (s == "--rawfile") v = p.str(unicode(contents,true))
                     else {
-                        val data = records(&p,contents,false,context)
+                        val data = records(&p,markedText(contents),false,context)
                         v = p.array(data)
                     }
                 }
@@ -178,7 +178,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
     // -f can follow its operand. Named options must finish parsing
     // before the program file is opened, including when it is stdin.
     if (o.flag("f") && !o.flag("X")) {
-        val program = readData(o.filter,"-f",programName+": ",false)
+        val program = unicode(readData(o.filter,programName+": "),true)
         o.filter = program
     }
     if (!explicit && home != "" && !o.flag("X")) {
@@ -261,15 +261,12 @@ fun unicode(data: Array<UByte>, groupInvalid: Boolean): String {
     }
 }
 
-fun readData(path: String, option: String, context: String, marked: Boolean): String {
+fun readData(path: String, context: String): Array<UByte> {
     val contents = File.readBytes(path,67108864)
     return when (contents) {
-        // Keep bytes reversible until Reader has validated and unescaped each string.
-        is Ok -> if (!marked) unicode(contents.success,option != "")
-                 else if (option == "") markedInput(contents.success)
-                 else markedText(contents.success)
+        is Ok -> contents.success
         is Err -> {
-            if (option == "") die(2,contents.error.description)
+            if (context == "") die(2,contents.error.description)
             val problem = when (contents.error.kind) {
                 IoErrorKind.NotFound -> "No such file or directory"
                 IoErrorKind.PermissionDenied -> "Permission denied"
@@ -299,7 +296,9 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
     p.context.last = label
     // Only a positional input operand treats "-" as standard input.
     val marked = !o.flag("R") && !o.flag("Q") && !o.flag("T")
-    val text = readData(if (file == "-") "/dev/stdin" else file.clone(),"","",marked)
+    val bytes = readData(if (file == "-") "/dev/stdin" else file.clone(),"")
+    var cuts: MutableMap<Int,Int> = mutableMapOf()
+    val text = if (marked) markedInput(bytes,&cuts) else unicode(bytes,false)
     if (o.flag("R")) {
         val total = lineCount(text.toCharArray())
         p.context.line = total
@@ -313,7 +312,7 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
                 record(&p,data.size,line)
             }
         }
-    } else framed(&p,text,o,&data,marked)
+    } else framed(&p,text,o,&data,marked,cuts)
 }
 
 fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int> {
@@ -340,6 +339,18 @@ fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int
 fun inputLocation(p: Pool): String {
     val name = inputName(p)
     return if (name == 0) "<unknown>" else p.text(name)+":"+inputNumber(p).toString()
+}
+
+// jq prints string exceptions through fprintf("%s"), including its NUL boundary.
+fun exceptionText(p: Pool): String {
+    if (p.kind(p.error) != 4) return " (not a string): "+json(p,p.error)
+    val message = p.text(p.error)
+    val nul = message.indexOfBytes(Char(0).toString())
+    if (nul >= 0) {
+        val prefix = message.sliceBytes(0,nul)
+        if (prefix is Ok) return ": "+prefix.success
+    }
+    return ": "+message
 }
 
 fun output(p: Pool, v: Int, o: Options): Result<Unit,IoError> {
@@ -379,34 +390,31 @@ fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
     p.data = data
     val nulDelimited = o.flag("0") && !o.flag("a")
     var last = -1
-    var rejected = false
+    var failed = false
     var once = o.flag("n")
     while (once || (!o.flag("n") && p.cursor < p.data.size)) {
         val x = if (once) 0 else p.data[p.cursor]
         if (x < 0) die(5,"parse error: "+p.text(-x))
         if (!once) p.cursor = p.cursor+1
         once = false
-        var current = -1
-        if (nulDelimited) {
-            var out = Emission(mutableListOf(),empty(),false,-1,-1,true,mutableListOf())
-            p.steps = 0
-            generate(syntax.nodes,filter.code,&p,x,filter.env,-1,&out)
-            rejected = out.rejected
-            current = writeResults(p,out.values,o)?
-        } else {
-            val values = runFilter(syntax.nodes,filter,&p,x)
-            current = writeResults(p,values,o)?
-        }
-        if (rejected) {
-            stderr.write("jq: error (at "+inputLocation(p)+"): Cannot dump a string containing NUL with --raw-output0 option\n")?
+        // Deliver prefixes before a late exception, including through pipes.
+        // Only --raw-output0 rejects a NUL in a terminal string.
+        var out = Emission(mutableListOf(),empty(),false,-1,-1,nulDelimited,mutableListOf())
+        p.steps = 0
+        if (filter.literal >= 0) deliver(syntax.nodes,&p,filter.literal,-1,&out)
+        else generate(syntax.nodes,filter.code,&p,x,filter.env,-1,&out)
+        val current = writeResults(p,out.values,o)?
+        // Each input replaces the process status, even if it produced nothing.
+        // Only a successful input can update the result remembered for -e.
+        failed = out.rejected || p.error >= 0
+        if (failed) {
+            val detail = if (out.rejected) ": Cannot dump a string containing NUL with --raw-output0 option"
+                         else exceptionText(p)
+            stderr.write("jq: error (at "+inputLocation(p)+")"+detail+"\n")?
             p.error = -1
-            continue
-        }
-        if (p.error >= 0) die(5,"error (at "+inputLocation(p)+"): "+stringOf(p,p.error))
-        // -e remembers only the last successful input with output.
-        if (current >= 0) last = current
+        } else if (current >= 0) last = current
     }
-    if (rejected) exitProcess(5)
+    if (failed) exitProcess(5)
     if (o.flag("e") && !truth(last)) exitProcess(if (last < 0) 4 else 1)
     return stdout.flush()
 }

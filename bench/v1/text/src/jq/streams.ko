@@ -102,6 +102,9 @@ fun tableFilter(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
                 put(&names,&items,stringOf(p,v),row)
             }
         }
+        // INDEX is a reduction. Its object is provisional until both
+        // the row stream and every key filter have finished.
+        if (halted(p)) return empty()
         return one(p.obj(names,items))
     }
     if (n.name == "JOIN" && count >= 2 && count <= 4) {
@@ -110,16 +113,27 @@ fun tableFilter(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
             val rows = if (count == 2) iterate(&p,x) else eval(t,arg(n,1),&p,x,env)
             val key = arg(n,if (count == 2) 1 else 2)
             for (row in rows) {
-                for (v in eval(t,key,&p,row,env)) {
+                // A JOIN row is one array. Only JOIN/2 also collects
+                // every row into a single outer array.
+                val keys = eval(t,key,&p,row,env)
+                if (halted(p)) break
+                var fields = one(row)
+                for (v in keys) {
                     val match = index(&p,table,v)
-                    if (match < 0) return empty()
-                    val pair = p.array(mutableListOf(row,match))
-                    if (count == 4) append(&out,eval(t,arg(n,3),&p,pair,env))
-                    else out.add(pair)
+                    if (match < 0) break
+                    fields.add(match)
                 }
+                if (halted(p)) break
+                val pair = p.array(fields)
+                if (count == 4) append(&out,eval(t,arg(n,3),&p,pair,env))
+                else out.add(pair)
+                if (halted(p)) break
             }
         }
-        if (count == 2) return one(p.array(out))
+        if (count == 2) {
+            if (halted(p)) return empty()
+            return one(p.array(out))
+        }
         return out
     }
     syntaxError("Invalid filter arity")
