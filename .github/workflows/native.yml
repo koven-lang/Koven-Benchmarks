@@ -1,0 +1,90 @@
+name: V1 native Linux
+on:
+  pull_request:
+    branches: [main, feature/benchmark-drivers]
+    paths: ['bench/**', 'scripts/**', '.github/workflows/native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 160
+    container:
+      image: ghcr.io/halckon/koven-ci-toolchain@sha256:b5ce8a4479579ecc57194e385f13109a52022114f0e19cab93fc426bdbb9500e
+      options: --user 1001:1001
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMPILER_REV: 66e82127ae8827ee78d4c27f4c0ef0b9a89ed87b
+      HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE_REV: ${{ github.event.pull_request.base.sha }}
+      SOURCE_REV: ${{ github.sha }}
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Halckon/Koven
+          ref: ${{ env.COMPILER_REV }}
+          path: compiler
+          persist-credentials: false
+      - name: Verify native host and pinned inputs
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 && "$(uname -m)" == x86_64 ]]
+          [[ "$(id -u)" == 1001 && -w "$RUNNER_TEMP" && -w "$HOME" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_REV" ]]
+          [[ "$(git -C compiler rev-parse HEAD)" == "$COMPILER_REV" ]]
+          bash compiler/scripts/verify_ci_toolchain_image.sh
+          mkdir -p "$HOME/.cargo" "$RUNNER_TEMP/results" "$RUNNER_TEMP/work"
+          echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          echo "EVIDENCE=$RUNNER_TEMP/results" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "CLI=$RUNNER_TEMP/work/target/release/kovenc" >> "$GITHUB_ENV"
+          printf '%s\n' "tested=$SOURCE_REV" "head=$HEAD_REV" "base=$BASE_REV" "compiler=$COMPILER_REV" "$(uname -sm)" > "$RUNNER_TEMP/results/revisions.txt"
+          git ls-files -z bench scripts .github/workflows/native.yml | xargs -0 sha256sum > "$RUNNER_TEMP/results/sources.sha256"
+      - name: Build compiler
+        id: compiler
+        working-directory: compiler
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p lang-cli --bin kovenc --target-dir "$WORK/target"
+          sha256sum "$CLI" > "$EVIDENCE/compiler.sha256"
+      - name: WAL generations and interrupted writers
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh queue
+      - name: File operands and partial writes
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh cat
+      - name: Kilo PTY sessions
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh terminal
+      - name: Ledger totals, arithmetic and lot reports
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh ledger
+      - name: Indexed CSV and partial writes
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh csv
+      - name: Verify unchanged inputs
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: sha256sum --quiet -c "$EVIDENCE/sources.sha256"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: native-${{ env.HEAD_REV }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+          if-no-files-found: error
