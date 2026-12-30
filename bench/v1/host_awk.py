@@ -24,6 +24,8 @@ COMMANDS = (
 
 
 def relay(directory, work, operation):
+    if operation not in (b"RUN\n",b"WRITE\n"):
+        raise ValueError("unexpected bytes on control channel")
     request = (directory/"command").read_text()
     payload = (directory/"payload").read_bytes()
     if operation==b"WRITE\n":
@@ -56,8 +58,29 @@ def relay(directory, work, operation):
     return child.returncode,child.stdout
 
 
+def serve(command, directory, work, handler, stderr=None, timeout=5):
+    with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,cwd=work,stderr=stderr,
+                          bufsize=0) as process:
+        try:
+            while True:
+                if not select.select([process.stdout],[],[],timeout)[0]:
+                    raise TimeoutError("unresponsive pipe fixture")
+                message = process.stdout.readline(32)
+                if message == b"":
+                    break
+                code,data = handler(directory,work,message)
+                (directory/"result").write_bytes(data)
+                process.stdin.write(f"{code}\n".encode())
+            status = process.wait(timeout=3)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    return status
+
+
 def main(app, args):
-    if "--relay-dir" in args or "--bytes-to" in args:
+    if "--file-relay-dir" in args or "--relay-dir" in args or "--bytes-to" in args:
         raise ValueError("relay owns both transport paths")
     if "-f" in args:
         i = args.index("-f")+1
@@ -69,25 +92,7 @@ def main(app, args):
         output = directory/"stdout"
         (directory/"input").write_bytes(sys.stdin.buffer.read())
         command = [app,"--relay-dir",directory,"--bytes-to",output,*args]
-        with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,cwd=work,
-                              bufsize=0) as process:
-            try:
-                while True:
-                    if not select.select([process.stdout],[],[],5)[0]:
-                        raise TimeoutError("unresponsive pipe fixture")
-                    message = process.stdout.readline(32)
-                    if message == b"":
-                        break
-                    if message not in (b"RUN\n",b"WRITE\n"):
-                        raise ValueError("unexpected bytes on control channel")
-                    code,data = relay(directory,work,message)
-                    (directory/"result").write_bytes(data)
-                    process.stdin.write(f"{code}\n".encode())
-                status = process.wait(timeout=3)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
+        status = serve(command,directory,work,relay)
         if status == 0:
             sys.stdout.buffer.write(output.read_bytes())
         return status

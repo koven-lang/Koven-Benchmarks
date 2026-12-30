@@ -22,9 +22,16 @@ fun outputPart(own s: String, crlf: Boolean): String {
     return s
 }
 
+// The file fixture transports program output separately from control messages,
+// including text already printed before a failed open or runtime error.
+fun fileRelay(vm: Machine): Boolean = vm.relay != "" && vm.outPath == ""
+
 fun send(inout vm: Machine, text: String): Unit {
     val s = if (vm.newline == "\r\n") translate(text) else text.clone()
-    if (vm.outPath != "") {
+    if (fileRelay(vm)) {
+        val status = exchange(vm,"OUTPUT","",s)
+        if (status.code != 0) problem("output")
+    } else if (vm.outPath != "") {
         for (v in asBytes(s)) { vm.bytes.add(v) }
     } else if (byteSize(s) == s.byteLength()) {
         val result = stdout.write(s)
@@ -149,9 +156,26 @@ fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, p
     }
     if (store.contains("<"+path)) problem("can't write to reader stream")
     val key = ">"+path
+    if (fileRelay(vm) && op != "|") {
+        // Use the literal stream name. Opening the same file through a second
+        // spelling creates another descriptor with an independent offset.
+        val verb = if (store.contains(key)) "WRITE" else if (op == ">>") "APPEND" else "CREATE"
+        // GoAWK's 64 KiB writer flushes only on overflow. An oversized
+        // write to an empty buffer goes straight to the descriptor.
+        val pending = asInt(global(store,key).n)
+        val size = byteSize(output)
+        val space = 65536-pending
+        val keep = if (size <= space) pending+size
+            else if (pending == 0 || size-space > 65536) 0 else size-space
+        val status = exchange(vm,verb+" "+keep.toString(),path,output)
+        if (status.code != 0) problem("output redirection error: "+status.data)
+        store[key] = integer(keep)
+        return
+    }
     var prefix = ""
-    if (store.contains(key)) prefix = setting(vm,store,key)
-    else if (op != "|" && !path.startsWith("/dev/")) {
+    if (store.contains(key)) {
+        if (!store.contains(":flushed:"+path)) prefix = setting(vm,store,key)
+    } else if (op != "|" && !path.startsWith("/dev/")) {
         // A rejected open must stop before a later close can overwrite another file.
         if (path == "") problem("output redirection error: open : no such file or directory")
         // Check existing ordinary files without creating or truncating them.
@@ -173,16 +197,18 @@ fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, p
         }
         if (op == ">>") {
             val old = File.readBytes(path,67108864)
-            when (old) {
-                is Ok -> prefix = decoded(old.success)
-                is Err -> {
-                    if (old.error.kind != IoErrorKind.NotFound) problem(old.error.description)
-                    store[emptyFileKey(path)] = integer(1)
-                }
+            if (old is Err) {
+                if (old.error.kind != IoErrorKind.NotFound) problem(old.error.description)
+                store[emptyFileKey(path)] = integer(1)
             }
-        } else store[emptyFileKey(path)] = integer(1)
+            store[":append:"+path] = integer(1)
+        } else {
+            store[emptyFileKey(path)] = integer(1)
+            store[":truncate:"+outputName(path)] = nil()
+        }
     }
     if (op == "|") store["|"+path] = integer(1)
+    val changed = store.remove(":flushed:"+path)
     store[key] = vm.str(prefix+output)
 }
 
@@ -224,18 +250,92 @@ fun redirectedWrite(vm: Machine, path: String, data: String, stage: String): Int
     return -1
 }
 
+// A negative offset appends. Writes past EOF leave a zero-filled gap.
+fun overlayBytes(prior: Array<UByte>, data: Array<UByte>, offset: Int): Array<UByte> {
+    val start = if (offset < 0) prior.size else offset
+    if (data.size > 2147483647-start) problem("file too large")
+    val end = start+data.size
+    val length = if (data.size == 0 || prior.size > end) prior.size else end
+    return Array<UByte>(length) { i ->
+        if (i >= start && i < end) data[i-start]
+        else if (i < prior.size) prior[i]
+        else 0u
+    }
+}
+
+// Positioned writes cannot extend a file or follow final links. In those
+// cases preserve the bytes actually present, including sibling writes.
+fun writeRange(path: String, data: Array<UByte>, offset: Int): Unit {
+    if (offset >= 0) {
+        if (data.size == 0) return
+        val positioned = File.writeBytesAt(path,offset.toLong(),data)
+        if (positioned is Ok) return
+        if (positioned.error.kind != IoErrorKind.InvalidInput && positioned.error.kind != IoErrorKind.Other)
+            problem(positioned.error.description)
+    }
+    val old = File.readBytes(path,67108864)
+    if (old is Err && old.error.kind != IoErrorKind.NotFound) problem(old.error.description)
+    val prior = if (old is Ok) old.success else arrayOf<UByte>()
+    val result = File.writeBytes(path,overlayBytes(prior,data,offset))
+    if (result is Err) problem(result.error.description)
+}
+
+fun commitOutput(inout vm: Machine, inout store: MutableMap<String,Value>, path: String, stage: String): Int {
+    if (fileRelay(vm)) {
+        val verb = if (stage == "flushing") "FLUSH" else "CLOSE"
+        val status = exchange(vm,verb,path,"")
+        if (status.code == 0) store[">"+path] = integer(0)
+        if (status.code != 0) {
+            val error = stderr.write("error "+stage+" "+quoted(charView(path.toCharArray()))+": "+status.data+"\n")
+            if (error is Err) problem("stderr")
+        }
+        return status.code
+    }
+    val data = setting(vm,store,">"+path)
+    if (path.startsWith("/dev/")) return redirectedWrite(vm,path,data,stage)
+    // Closing a stream with no new bytes must not undo a sibling's flush.
+    if (store.contains(":flushed:"+path)) return 0
+    if (stage == "flushing") store[":flushed:"+path] = integer(1)
+    val bytes = asBytes(data)
+    val truncate = ":truncate:"+outputName(path)
+    val key = ":offset:"+path
+    val offset = if (store.contains(":append:"+path)) -1 else asInt(global(store,key).n)
+    if (offset >= 0 && bytes.size > 2147483647-offset) problem("file too large")
+    if (offset == 0 && !store.contains(key) && store.contains(truncate)) {
+        val prior = asBytes(setting(vm,store,truncate))
+        val applied = store.remove(truncate)
+        val result = File.writeBytes(path,overlayBytes(prior,bytes,0))
+        if (result is Err) problem(result.error.description)
+    } else {
+        writeRange(path,bytes,offset)
+        // A sibling's pending truncation must not discard the original bytes
+        // on abort. Remember only what survives if that sibling commits.
+        if (store.contains(truncate)) {
+            val prior = asBytes(setting(vm,store,truncate))
+            store[truncate] = vm.storeString(markedText(overlayBytes(prior,bytes,offset)))
+        }
+    }
+    if (offset >= 0) store[key] = integer(offset+bytes.size)
+    return 0
+}
+
 fun closeStream(inout vm: Machine, inout store: MutableMap<String,Value>, path: String): Int {
     if (store.contains(">"+path)) {
-        val output = setting(vm,store,">"+path)
-        val old = store.remove(">"+path)
         if (store.contains("|"+path)) {
+            val output = setting(vm,store,">"+path)
+            val old = store.remove(">"+path)
             val removed = store.remove("|"+path)
             val result = pipeCommand(vm,path,output)
             send(&vm,result.data)
             return result.code
         }
+        val status = commitOutput(&vm,&store,path,"closing")
+        val old = store.remove(">"+path)
+        val append = store.remove(":append:"+path)
+        val offset = store.remove(":offset:"+path)
+        val flushed = store.remove(":flushed:"+path)
         val empty = store.remove(emptyFileKey(path))
-        return redirectedWrite(vm,path,output,"closing")
+        return status
     }
     if (store.contains("<"+path)) {
         val code = asInt(global(store,"!"+path).n)
@@ -273,7 +373,7 @@ fun finish(inout vm: Machine, inout store: MutableMap<String,Value>): Unit {
     if (r is Err) problem("output")
 }
 
-fun flushFiles(vm: Machine, inout store: MutableMap<String,Value>, path: String): Int {
+fun flushFiles(inout vm: Machine, inout store: MutableMap<String,Value>, path: String): Int {
     if (path != "" && !store.contains(">"+path)) {
         val result = stderr.write("error flushing \""+path+"\": not an output file or pipe\n")
         if (result is Err) problem("stderr")
@@ -283,8 +383,7 @@ fun flushFiles(vm: Machine, inout store: MutableMap<String,Value>, path: String)
     var status = 0
     for (name in names) {
         if (!store.contains("|"+name)) {
-            val value = setting(vm,store,">"+name)
-            if (redirectedWrite(vm,name,value,"flushing") != 0) status = -1
+            if (commitOutput(&vm,&store,name,"flushing") != 0) status = -1
             else {
                 val empty = store.remove(emptyFileKey(name))
             }
@@ -296,7 +395,7 @@ fun flushFiles(vm: Machine, inout store: MutableMap<String,Value>, path: String)
 
 fun ioFunction(inout vm: Machine, inout store: MutableMap<String,Value>, name: String, s: String): Value {
     if (name == "close") return integer(closeStream(&vm,&store,s))
-    if (name == "fflush") return integer(flushFiles(vm,&store,s))
+    if (name == "fflush") return integer(flushFiles(&vm,&store,s))
     val input = if (s == "cat" && vm.relay == "") readFile("-") else ""
     val result = pipeCommand(vm,s,input)
     send(&vm,result.data)

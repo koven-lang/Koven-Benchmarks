@@ -17,6 +17,25 @@ fun printNode(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mut
     val values = if (list >= 0) argumentsOf(t,t[list],&vm,&store) else argumentsOf(t,n,&vm,&store)
     if (vm.flow != "") return
     val crlf = vm.newline == "\r\n" && (n.name == ">" || n.name == ">>")
+    // GoAWK writes ordinary print fields, separators and ORS separately.
+    // Each write may expose a different prefix to another open stream.
+    if (fileRelay(vm) && n.kind != "printf" && vm.outputMode == "" && (n.name == ">" || n.name == ">>")) {
+        var parts: MutableList<String> = mutableListOf()
+        if (values.size == 0) parts.add(outputPart(currentLine(vm),crlf))
+        else {
+            val sep = outputPart(setting(vm,store,"OFS"),crlf)
+            for (v in values) {
+                if (parts.size > 0) parts.add(sep.clone())
+                parts.add(renderedField(vm,v,crlf))
+            }
+        }
+        parts.add(outputPart(setting(vm,store,"ORS"),crlf))
+        val target = eval(t,n.a,&vm,&store)
+        if (vm.flow != "") return
+        val path = text(vm,target)
+        for (part in parts) { emit(&vm,&store,n.name,path,part) }
+        return
+    }
     var output = ""
     if (n.kind == "printf") output = outputPart(format(vm,values),crlf)
     else if (values.size == 0) output = outputPart(currentLine(vm),crlf)+outputPart(setting(vm,store,"ORS"),crlf)

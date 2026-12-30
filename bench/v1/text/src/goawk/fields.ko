@@ -105,14 +105,17 @@ fun setRow(inout vm: Machine, inout store: MutableMap<String,Value>, value: Valu
     store["NF"] = integer(fields.size)
 }
 
+fun renderedField(vm: Machine, v: Value, crlf: Boolean): String {
+    val s = if (v.tag == 1) formattedNumber(vm,vm.ofmt,v.n,true) else text(vm,v)
+    return if (vm.outputMode != "") quoteCSV(s,vm.outputSep,crlf) else outputPart(s,crlf)
+}
+
 fun lineOf(vm: Machine, values: MutableList<Value>, sep: String, crlf: Boolean): String {
     return buildString { b ->
         var i = 0
         for (v in values) {
             if (i > 0) b.append(sep)
-            val s = if (v.tag == 1) formattedNumber(vm,vm.ofmt,v.n,true) else text(vm,v)
-            if (vm.outputMode != "") b.append(quoteCSV(s,vm.outputSep,crlf))
-            else b.append(outputPart(s,crlf))
+            b.append(renderedField(vm,v,crlf))
             i = i+1
         }
     }

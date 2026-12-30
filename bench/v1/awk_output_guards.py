@@ -11,7 +11,7 @@ SOURCE = ('BEGIN { print "bad" > ARGV[1]; if ((getline a < ("./" ARGV[1])) {test
           '{ print "corrupt" > "out"; close("out") } }')
 
 
-def trial(exe, kind, test, root):
+def trial(exe, kind, source, root, run=subprocess.run):
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
         out = work/'out'
@@ -22,24 +22,47 @@ def trial(exe, kind, test, root):
             target.symlink_to(path)
         elif kind == 'long':
             path = 'x'*300
-        elif kind == 'readonly':
-            target.write_bytes(b'prior\n')
-            target.chmod(0o444)
+        elif kind in ('readonly', 'link'):
+            original = work/'original' if kind == 'link' else target
+            original.write_bytes(b'prior\n')
+            original.chmod(0o444)
+            if kind == 'link':
+                target.symlink_to(original.name)
         else:
             target.mkdir()
             target.chmod(0o555 if kind == 'no-write' else 0)
             if kind != 'dir':
                 path += '/child'
         try:
-            p = subprocess.run([exe,SOURCE.replace('{test}', test),path], input=b'', capture_output=True, timeout=8, cwd=work)
+            p = run([exe,source,path], input=b'', capture_output=True, timeout=8, cwd=work)
         finally:
             if kind in ('dir', 'no-access', 'no-write'):
                 target.chmod(0o700)
-        if kind == 'readonly' and target.read_bytes() != b'prior\n':
+        if kind == 'link' and (not target.is_symlink() or os.readlink(target) != 'original'):
+            raise ValueError('symbolic link replaced')
+        if kind in ('readonly', 'link') and target.read_bytes() != b'prior\n':
             raise ValueError('read-only target overwritten')
         if kind in ('dir', 'no-access', 'no-write') and list(target.iterdir()):
             raise ValueError('unexpected output file')
-        return dict(exit=p.returncode, stdout=p.stdout.hex(), stderr=p.stderr.hex(), out=out.read_bytes().hex())
+        prior = work/'prior'
+        return dict(exit=p.returncode, stdout=p.stdout.hex(), stderr=p.stderr.hex(),
+                    out=out.read_bytes().hex(), prior=prior.read_bytes().hex() if prior.exists() else None)
+
+
+def alias_reads(exe, alias, root):
+    # A pending create cannot hide a successful, explicit close of another
+    # file. The kernel resolves links and "..", even across directory links.
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        (work/'d').mkdir()
+        (work/'link').symlink_to('f')
+        (work/'f').write_bytes(b'old\n')
+        (work/'out').write_bytes(b'keep\n')
+        source = ('BEGIN { print "ok" > "new"; print "good" > "f"; close("f"); '
+                  'if ((getline a < ARGV[1])!=1 || a!="good") { print "corrupt" > "out"; close("out") }; print a }')
+        p = subprocess.run([exe,source,alias], input=b'', capture_output=True, timeout=8, cwd=work)
+        return dict(exit=p.returncode, stdout=p.stdout.hex(), stderr=p.stderr.hex(),
+                    files={k:(work/k).read_bytes().hex() for k in ('f', 'new', 'out')})
 
 
 def run(ref, app, report):
@@ -55,12 +78,17 @@ def run(ref, app, report):
     if 'readonly' in cases:
         checks.extend([('readonly', '> 0'), ('readonly', '< 0')])
     for kind, test in checks:
-        reference, candidate = [trial(exe,kind,test,report.parent) for exe in (ref,app)]
+        reference, candidate = [trial(exe,kind,SOURCE.replace('{test}',test),report.parent) for exe in (ref,app)]
         if reference['exit'] != 1 or reference['stdout'] or not reference['stderr'] or reference['out'] != b'old\n'.hex():
             raise ValueError((kind,reference))
         protected = (candidate['exit'] == 1 and not candidate['stdout'] and bool(candidate['stderr'])
                      and candidate['out'] == reference['out'])
         rows.append(dict(kind=kind, test=test, reference=reference, candidate=candidate, protected=protected))
+    for alias in ('link', 'd/../f', './f'):
+        reference, candidate = [alias_reads(exe, alias, report.parent) for exe in (ref,app)]
+        if reference['exit'] or reference['stdout'] != b'good\n'.hex() or reference['files']['out'] != b'keep\n'.hex():
+            raise ValueError((alias,reference))
+        rows.append(dict(kind='alias', alias=alias, reference=reference, candidate=candidate, protected=candidate==reference))
     report.write_text(json.dumps(rows, indent=2)+'\n')
     print('failed-open guards', sum(r['protected'] for r in rows), '/', len(rows))
     return int(any(not r['protected'] for r in rows))

@@ -103,7 +103,7 @@ def streams():
             yield args, 'BEGIN { print "first" > ARGV[1]; print "second" > ARGV[1] } { print $0 }', {path:b'old\n'}, b'', 0
 
 
-def invoke(exe, args, source, files, data, root):
+def invoke(exe, args, source, files, data, root, run=subprocess.run):
     with tempfile.TemporaryDirectory(dir=root) as td:
         work = Path(td)
         (work/'script').write_text(source)
@@ -112,7 +112,7 @@ def invoke(exe, args, source, files, data, root):
             folder.mkdir(exist_ok=True)
         for name,content in files.items():
             (work/name).write_bytes(content)
-        p = subprocess.run([exe,*args], cwd=work, input=data, capture_output=True, timeout=4)
+        p = run([exe,*args], cwd=work, input=data, capture_output=True, timeout=4)
         if p.returncode < 0 or (work/'script').read_text() != source:
             raise ValueError((args, source, p))
         state = {str(f.relative_to(work)): f.read_bytes().hex() for f in sorted(work.rglob('*'))
