@@ -179,12 +179,83 @@ fun dcAmount(t: Transaction, p: Posting, base: Amount, o: Options): Amount {
     return Amount(v.text.clone(),v.n,v.style)
 }
 
-fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: Int, styles: MutableMap<String,Style>,
-               inout latest: MutableMap<String,String>, inout sums: MutableMap<String,Long>, inout seen: MutableMap<String,Int>, inout currencies: MutableMap<String,Int>): Unit {
+// -V normally values the display only. Rounding and immediate
+// valuation convert each posting before the balance is calculated.
+fun marketSort(o: Options): Boolean {
+    if (o.has("--round") || o.has("--immediate") || o.has("--price") || showLots(o) || o.has("--anon")) return false
+    for (part in split(o.opt("--sort"),",")) {
+        val field = part.trim()
+        if (marketField(if (field.startsWith("-")) rest(field,1) else field.clone())) return true
+    }
+    return false
+}
+
+fun rawBalanceOrder(o: Options): Boolean =
+    o.command == "bal" && o.has("--sort") && !o.has("--exchange") &&
+    (!o.has("--market") || marketSort(o)) &&
+    !o.has("--basis") && !o.has("--amount") && (!o.has("--total") || directDisplay(o)) && !o.has("--gain") && !o.has("--dc")
+
+// The displayed balance can combine several hidden lots. The sort
+// expression observes their identity before formatting.
+fun noteSortUnit(name: String, unit: String, n: Long, absolute: Boolean,
+                 inout sums: MutableMap<String,Long>, inout sortUnits: MutableMap<String,String>): Unit {
+    // abs(balance) builds a new balance, omitting exact zero components.
+    // An ordinary balance retains them after the first promotion.
+    if (absolute) {
+        val key = code("\0sort-lot"+name,unit)
+        val empty = amountFor(sums,key) == 0L
+        add(&sums,key,n)
+        if (empty) add(&sums,"\0sort-active"+name,1L)
+        else if (amountFor(sums,key) == 0L) add(&sums,"\0sort-active"+name,-1L)
+    }
+    val prior = get(sortUnits,name)
+    if (prior == unit || prior == "\0mixed") return
+    if (prior == "" || amountFor(sums,code(name,before(prior,"\0"))) == 0L)
+        sortUnits[name.clone()] = unit.clone()
+    else sortUnits[name.clone()] = "\0mixed"
+}
+
+fun sortByDate(o: Options): Boolean {
+    if (o.command != "bal" || !o.has("--sort")) return false
+    val parts = split(o.opt("--sort"),",")
+    for (part in parts) {
+        val key = part.trim()
+        if (key == "date" || key == "d" || key == "-date" || key == "-d") return true
+    }
+    return false
+}
+
+// A family's latest posting includes excluded descendants even in flat
+// reports. The cleared report keeps its own direct posting dates.
+fun noteSortDate(account: String, day: String, inout dates: MutableMap<String,String>): Unit {
+    var name = account.clone()
+    while (name != "") {
+        if (day <= get(dates,name)) return
+        dates[name.clone()] = day.clone()
+        name = parent(name)
+    }
+}
+
+fun collectSortDates(entries: MutableList<Entry>, o: Options, inout dates: MutableMap<String,String>): Unit {
+    for (e in entries) {
+        for (p in e.posts) { noteSortDate(p.account,postDate(e.transaction,p,o),&dates) }
+    }
+}
+
+fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: Int, styles: MutableMap<String,Style>, lines: Array<String>,
+               inout latest: MutableMap<String,String>, inout sortUnits: MutableMap<String,String>, inout sums: MutableMap<String,Long>, inout seen: MutableMap<String,Int>, inout currencies: MutableMap<String,Int>): Unit {
+    val ordered = rawBalanceOrder(o)
+    val market = ordered && o.has("--market")
+    val byAbs = o.has("--sort") && o.opt("--sort").contains("abs(")
     val deviation = o.has("--deviation") && terminalBalance(o)
     val invert = if (o.has("--gain") && terminalBalance(o)) invertAfter(o.flags,"--gain") else o.has("--invert")
     for (p in posts) {
-        if (!selected(t,p,o)) continue
+        if (!selected(t,p,o)) {
+            // The upstream iterator orders the account tree before
+            // hiding excluded rows. Such rows have no selected postings.
+            if (ordered && !seen.contains(p.account)) seen[p.account.clone()] = -1
+            continue
+        }
         val a = unit(p,o)
         val key = a.symbol.clone()
         val style = styles[key] ?: a.style
@@ -202,6 +273,8 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
         val adjustment = dc && (t.header == "unrealized" || t.header == "unrealized-credit")
         if (o.has("--amount") && !adjustment && !dcScalar(o) && !scalarMarket(o)) {
             var env = bindings(t,p,o)
+            env["\0amount-context"] = text(postingContext(o,p.line,lines))
+            env["amount_expr"] = valOf(p.units)
             val value = evalExpression(o.opt("--amount"),&env,0)
             if (value.kind != 1) unsupported("non-numeric --amount")
             n = value.n
@@ -210,14 +283,32 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
         // Synthetic adjustments already reconcile the displayed report.
         if (invert && !adjustment) n = -n
         val account = accountPath(p.account,depth)
+        // -V values the display after aggregation. Keep the original
+        // balance for sorting, including lots hidden by the conversion.
+        val raw = if (!market) n else if (invert) -p.units.n else p.units.n
+        val sorting = raw != 0L && ordered && !showLots(o) && !o.has("--anon")
+        val identity = if (!sorting) "" else if (!market) before(displayLot(t,p,o),"\n")
+            else if (hasTrade(p.raw) || hasDetails(p.raw) || o.pairRates.contains(p.line))
+                before(postingSymbol(t,p,o,true),"\n") else p.units.symbol.clone()
+        if (sorting) {
+            val key = if (market) rawKey(account) else account.clone()
+            noteSortUnit(key,identity,raw,byAbs,&sums,&sortUnits)
+            if (market) {
+                currencies[p.units.symbol.clone()] = 1
+                add(&sums,code(key,p.units.symbol),raw)
+            }
+        }
         currencies[symbol.clone()] = 1
         seen[account.clone()] = 1
         if (o.has("--inject") && o.has("--empty") && p.generated && t.header == "projected") {
             seen[p.original.clone()] = 1
         }
         // A collapsed child contributes to the parent's total, not its own amount.
-        if (!deviation || account == p.account) add(&sums,code(ownKey(account),symbol),n)
-        add(&sums,countKey(account,true),1L)
+        if (account == p.account || o.command != "bal") {
+            if (sorting && sortDirect(o)) noteSortUnit(ownKey(account),identity,n,byAbs,&sums,&sortUnits)
+            if (!deviation || account == p.account) add(&sums,code(ownKey(account),symbol),n)
+            add(&sums,countKey(account,true),1L)
+        }
         if (o.command == "budget") {
             budgetAmount(&sums,account,symbol,n,t.header == "budget")
             budgetAmount(&sums,"",symbol,n,t.header == "budget")
@@ -265,13 +356,18 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             else if (day > get(latest,account)) latest[account.clone()] = day.clone()
         }
         val parents = !o.has("--flat") || (deviation && !invertAfter(o.flags,"--deviation"))
-        if ((parents || o.has("--percent")) && !o.has("legacy") && o.command != "equity") {
+        if ((parents || o.has("--percent") || directDisplay(o)) && !o.has("legacy") && o.command != "equity") {
             var name = parent(account)
             while (name != "") {
                 if (parents && !seen.contains(name)) seen[name.clone()] = 0
                 if (o.command == "budget") budgetAmount(&sums,name,symbol,n,t.header == "budget")
                 if (residual) sums[settlementKey(name,symbol)] = 1L
                 if (basis) sums[code(origin+name,symbol)] = 1L
+                if (sorting) {
+                    val key = if (market) rawKey(name) else name.clone()
+                    noteSortUnit(key,identity,raw,byAbs,&sums,&sortUnits)
+                    if (market) add(&sums,code(key,p.units.symbol),raw)
+                }
                 if (swap) trackOffset(name,symbol,digits,&sums)
                 if (scaled) checkPayment(&sums,name,symbol,a.n)
                 addFamily(&sums,name,symbol,n,credit,o)
@@ -346,13 +442,29 @@ fun exchangeSingles(entries: MutableList<Entry>, depth: Int, names: MutableMap<S
 }
 
 fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metadata: MutableMap<String,String>, o: Options,
-            carried: Boolean, title: String): Boolean {
+            carried: Boolean, title: String, dates: MutableMap<String,String>, lines: Array<String>): Boolean {
     val depth = if (o.has("--collapse")) 1 else if (o.has("--depth")) integer(o.opt("--depth")) else 0
     var sums: MutableMap<String,Long> = mutableMapOf()
     var seen: MutableMap<String,Int> = mutableMapOf()
     var currencies: MutableMap<String,Int> = mutableMapOf()
     var latest: MutableMap<String,String> = mutableMapOf()
-    for (e in entries) { accumulate(e.transaction,e.posts,o,depth,styles,&latest,&sums,&seen,&currencies) }
+    var sortUnits: MutableMap<String,String> = mutableMapOf()
+    for (e in entries) { accumulate(e.transaction,e.posts,o,depth,styles,lines,&latest,&sortUnits,&sums,&seen,&currencies) }
+    // abs() rebuilds the balance without zero entries. Preserve the
+    // sole surviving lot's identity, even after the other lots cancel.
+    if (sortUnits.size > 0 && o.opt("--sort").contains("abs(")) {
+        val prefix = "\0sort-lot"
+        for ((key,n) in sums) {
+            if (n == 0L || !key.startsWith(prefix)) continue
+            // Direct and market keys contain NUL separators.
+            val direct = if (key.startsWith(prefix+ownKey(""))) ownKey("")
+                else if (key.startsWith(prefix+rawKey(""))) rawKey("") else ""
+            val part = rest(key,prefix.byteLength()+direct.byteLength())
+            val name = direct+before(part,"\0")
+            if (amountFor(sums,"\0sort-active"+name) == 1L)
+                sortUnits["\0absolute"+name] = after(part,"\0")
+        }
+    }
     // --dc values a pair of balances, so a lone lot cannot fall back
     // to its annotation as it can in a scalar balance report.
     if (o.command == "bal" && !o.has("--dc") && o.has("--exchange") && !o.has("--historical") && !o.has("--immediate") &&
@@ -361,7 +473,10 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
     }
     var names: MutableList<String> = mutableListOf()
     var symbols: MutableList<String> = mutableListOf()
-    for ((key,value) in seen) { names.add(key.clone()) }
+    for ((key,value) in seen) {
+        names.add(key.clone())
+        if (dates.size > 0) sortUnits["\0date"+key] = get(dates,key)
+    }
     // Equity writes a journal for re-import and retains the reduced unit.
     if (o.command == "bal" && o.largerUnits.size > 0 && !o.has("--base")) {
         var reduced: MutableList<String> = mutableListOf()
@@ -378,7 +493,16 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
         equity(names,symbols,sums,styles,get(latest,""))
         return true
     }
-    return finishBalance(names,seen,latest,Accounts(sums,symbols),styles,metadata,o,carried,title)
+    val data = Accounts(sums,symbols,sortUnits)
+    if (o.command == "bal" && o.has("--sort") && hasAccountComparison(entries,metadata,o.has("--flat"))) {
+        val env = accountFields("","",0,0,data,styles,metadata,o)
+        val parts = expressions(o.opt("--sort"))
+        for (part in parts) {
+            val term = if (part.startsWith("-")) rest(part,1) else part.clone()
+            checkSortName(term,env,true)
+        }
+    }
+    return finishBalance(names,seen,latest,data,styles,metadata,o,carried,title)
 }
 
 fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, latest: MutableMap<String,String>,
@@ -393,7 +517,9 @@ fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, late
         val name = names[i].clone()
         val count = children[name] ?: 0
         val direct = seen[name] ?: 0
-        var keep = o.has("--empty") || o.has("legacy") || visibleBalance(name,styles,data.sums,data.units,o)
+        if (direct < 0 && count == 0) continue
+        val shown = if (directDisplay(o)) ownKey(name) else name.clone()
+        var keep = o.has("--empty") || o.has("legacy") || visibleBalance(shown,styles,data.sums,data.units,o)
         if (o.command == "budget" && budgetVisible(name,data.sums,data.units)) keep = true
         // Count only visible branches. An unposted ancestor filtered by
         // --display cannot shorten its child's label or indent that row.
@@ -401,7 +527,7 @@ fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, late
             var env = accountFields(name,"",0,count,data,styles,metadata,o)
             keep = truth(evalExpression(o.opt("--display"),&env,0))
         }
-        val parentRow = count > 1 || (count == 1 && metadata.contains(code("posted",name)))
+        val parentRow = !flat && (count > 1 || (count == 1 && metadata.contains(code("posted",name))))
         if (parentRow || (keep && (flat || count != 1 || direct == 1 || carried))) {
             show[name.clone()] = 1
         }

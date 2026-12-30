@@ -454,7 +454,13 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
         }
     }
     if (cmd != "eval" && flags.contains("--display-account")) unsupported("option --display-account")
-    if (flags.contains("--display-total") && (cmd != "reg" || get(flags,"--display-total") != "total_expr")) unsupported("option --display-total")
+    if (flags.contains("--display-total")) {
+        val expr = get(flags,"--display-total")
+        if (cmd == "bal") {
+            if (expr == "a" || expr == "display_amount" || expr == "amount_expr") flags["--display-total"] = "amount"
+            else if (expr != "amount" && expr != "total_expr" && expr != "total") unsupported("balance display expression")
+        } else if (cmd != "reg" || expr != "total_expr") unsupported("option --display-total")
+    }
     if (cmd == "reg" && flags.contains("--format") && readsLotField(get(flags,"--format"),false) &&
         !flags.contains("--total") && !flags.contains("--amount") && !flags.contains("--average") &&
         !flags.contains("--deviation") && !flags.contains("--percent")) flags["lot-total"] = "true"
@@ -585,7 +591,9 @@ fun render(entries: MutableList<Entry>, book: Book, o: Options): Unit {
 
 fun report(entries: MutableList<Entry>, book: Book, o: Options): Unit {
     if (o.command == "budget" || o.command == "bal" || o.command == "equity" || o.command == "cleared") {
-        val displayed = balance(entries,book.styles,book.names,o,false,"")
+        var dates: MutableMap<String,String> = mutableMapOf()
+        if (sortByDate(o)) collectSortDates(book.entries,o,&dates)
+        val displayed = balance(entries,book.styles,book.names,o,false,"",dates,book.lines)
     } else if (o.command == "reg") register(entries,book,o)
     else if (o.command == "print") printBook(entries,book.styles,o,book.lines)
     else if (o.command == "stats") stats(entries,o)

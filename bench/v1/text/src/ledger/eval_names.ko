@@ -101,3 +101,23 @@ fun checkEvalArguments(name: String, args: MutableList<Value>, env: MutableMap<S
     if ((name == "unround" || name == "unrounded") && (args.size == 0 || (args.size == 1 && args[0].kind == 0)))
         evalBuiltinError(name,"",env,true)
 }
+
+// A field can be defined even if this evaluator cannot compute its value.
+// Keep those item getters distinct from report functions and unknown names.
+fun checkSortName(term: String, env: MutableMap<String,Value>, account: Boolean): Unit {
+    val key = evalArgumentList(term,0)
+    val name = if (key.endsWith("()")) drop(key,2).trim() else key.clone()
+    if (env.contains(name) || !parameterName(name) || knownEvalName(name)) return
+    val token = " "+name+" "
+    if (" N O addr all any has_meta has_tag is_account meta parent tag use_direct_amount ".contains(token)) return
+    if (account) {
+        if (" display_parent earliest earliest_checkin is_index l latest latest_checkout latest_checkout_cleared latest_cleared ".contains(token)) return
+    } else {
+        val fields = " L R X Y account_id actual_date beg_pos capital_gain checkin checkout comment cost_calculated count "+
+            "effective_date end_pos filebase filepath id index magnitude n payee_changed primary primary_date state status "+
+            "total uncleared uuid xact xact_id "
+        if (fields.contains(token)) return
+    }
+    evalErrorHeader(key,key.byteLength(),0)
+    die("Unknown identifier '"+name+"'")
+}

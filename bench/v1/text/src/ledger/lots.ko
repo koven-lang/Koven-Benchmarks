@@ -308,6 +308,9 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
         val price = rounded(applyRatio(scale,abs(cost.n),units),precision)
         return Lot(Value(1,cost.symbol.clone(),price,cost.style),false,postDate(t,p,o),"","","")
     }
+    // Account sorting inspects the price even when the printed balance
+    // omits lots. A unit price can exceed the fixed-scale amount range.
+    val widePrice = wideLotReport(o) || rawBalanceOrder(o)
     val written = before(tradeText(p.raw)," =")
     val raw = if (written.contains(" @") && after(written," @").contains(" {"))
         before(written," @")+" @"+before(after(written," @")," {") else written.clone()
@@ -337,16 +340,16 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
                     val scale = wide.basis/1000000000L
                     cost = Amount(wide.symbol.clone(),wide.n/scale,style)
                     extra = lotTail(wide.n,scale)
-                } else if (wideLotReport(o)) {
+                } else if (widePrice) {
                     val rate = displayRate(wide,pricePrecision(p,style,o)+p.units.style.precision)
                     val scale = rate.basis/1000000000L
                     cost = Amount(rate.symbol.clone(),rate.n/scale,style)
                     extra = lotTail(rate.n,scale)
                 } else cost = Amount(wide.symbol.clone(),applyRatio(1000000000L,wide.n,wide.basis),style)
             }
-            val digits = if (wideLotReport(o) && !explicit) pricePrecision(p,cost.style,o) else cost.style.precision
+            val digits = if (widePrice && !explicit) pricePrecision(p,cost.style,o) else cost.style.precision
             val divisor = if (total) abs(p.units.n) else 1000000000L
-            val rate = if (!explicit && wide == null && wideLotReport(o) && cost.symbol != "")
+            val rate = if (!explicit && wide == null && widePrice && cost.symbol != "")
                 largeTradeRate(cost.n,divisor,digits+6+p.units.style.precision) else ""
             if (rate != "" && oversizedRate(rate)) {
                 if (matching(o) || o.has("--average-lot-prices") || o.smallerUnits.contains(cost.symbol) ||
@@ -360,13 +363,13 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
                 val places = digits+6+p.units.style.precision
                 // The exact quotient can overflow before rounding back into range.
                 if (rate != "" && places <= 9) n = amount(rate,"",false).n
-                else if (places > 9 && wideLotReport(o)) {
+                else if (places > 9 && widePrice) {
                     val quotient = totalLotRate(n,p.units.n,places)
                     n = quotient.n
                     extra = quotient.extra.clone()
                 } else n = unitLotRate(n,p.units.n,places)
             }
-            if (!total && !explicit && wide == null && wideLotReport(o) && digits+p.units.style.precision < 3)
+            if (!total && !explicit && wide == null && widePrice && digits+p.units.style.precision < 3)
                 n = rounded(n,digits+p.units.style.precision+6)
             if (!explicit && !p.implied && !p.generated) {
                 val named = o.namedRates[p.line]

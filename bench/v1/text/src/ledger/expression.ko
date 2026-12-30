@@ -373,6 +373,13 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (lotField(s)) return evalBareLot(s,&env)
         return bareSession(s,env)
     }
+    // A display amount refers back to the expression being evaluated.
+    // Check on lookup so a skipped conditional arm does not recurse.
+    if ((key == "t" || key == "display_amount") && env.contains("\0amount-context")) {
+        val context = resolve(env,"\0amount-context")
+        reportEvalError(context.text)
+        die("Expression recursion depth exceeded (257)")
+    }
     if (env.contains(key)) return evalBinding(key,env)
     if (s == "display_account" && env.contains("\0display-account")) {
         val expr = resolve(env,"\0display-account")

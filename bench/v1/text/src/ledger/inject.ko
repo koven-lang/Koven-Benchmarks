@@ -60,7 +60,7 @@ fun originalRows(t: Transaction, posts: MutableList<Posting>, o: Options,
     }
 }
 
-fun missingInjectionAmount(o: Options, line: Int, lines: Array<String>): Nothing {
+fun postingContext(o: Options, line: Int, lines: Array<String>): String {
     var context = "While handling posting from streamed input:\n"
     if (o.path != "/dev/stdin" && line > 0 && line <= lines.size) {
         var last = line
@@ -69,8 +69,11 @@ fun missingInjectionAmount(o: Options, line: Int, lines: Array<String>): Nothing
         context = if (line != last) located("handling posting",o,lines,span)
             else "While handling posting from \""+o.path+"\", line "+line.toString()+":\n"+excerpt(lines,span)
     }
-    val result = stderr.write(context)
-    if (result is Err) exitProcess(2)
+    return context
+}
+
+fun missingInjectionAmount(o: Options, line: Int, lines: Array<String>): Nothing {
+    reportEvalError(postingContext(o,line,lines))
     die("No quantity specified for amount")
 }
 

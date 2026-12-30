@@ -210,6 +210,14 @@ fun groupedReports(entries: MutableList<Entry>, book: Book, o: Options): Unit {
         if (copied) markRewriteCopies(e,book.rewrites,&sums)
         collectRows(e.transaction,e.posts,o,book,&rows,&groups)
     }
+    // Dates span all groups. A pivot or rewrite creates new accounts,
+    // so gather their dates from the projected postings before splitting.
+    var dates: MutableMap<String,String> = mutableMapOf()
+    if (sortByDate(o)) {
+        if (splitTransactions(o) || book.rewrites.size > 0) {
+            for (row in rows) { noteSortDate(row.post.account,postDate(row.transaction,row.post,o),&dates) }
+        } else collectSortDates(book.entries,o,&dates)
+    }
     var names: MutableList<String> = mutableListOf()
     for ((key,count) in groups) { names.add(key.clone()) }
     names.sort()
@@ -244,7 +252,7 @@ fun groupedReports(entries: MutableList<Entry>, book: Book, o: Options): Unit {
             }
             if (registerFrom(selected,book,o,title,&sums,&symbols)) first = false
         } else if (o.command == "bal" || o.command == "cleared") {
-            if (balance(selected,book.styles,book.names,o,carried,title)) first = false
+            if (balance(selected,book.styles,book.names,o,carried,title,dates,book.lines)) first = false
             carried = o.has("--group-by-cumulative")
         } else {
             printText(title)

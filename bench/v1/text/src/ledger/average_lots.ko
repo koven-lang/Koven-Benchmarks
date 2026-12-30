@@ -80,7 +80,7 @@ fun projectAverage(parts: MutableMap<String,AveragePart>, account: String, sums:
             output[offset.clone()] = amountFor(sums,offset)
     }
     symbols.sort()
-    return Accounts(output,symbols)
+    return Accounts(output,symbols,mutableMapOf())
 }
 
 // Cancel identical lots before deciding fixation. A cancelled component
@@ -216,7 +216,7 @@ fun averageBalance(book: Book, o: Options): Unit {
     }
     symbols.sort()
     val latest: MutableMap<String,String> = mutableMapOf()
-    val shown = finishBalance(names,seen,latest,Accounts(output,symbols),styles,book.names,o,false,"")
+    val shown = finishBalance(names,seen,latest,Accounts(output,symbols,mutableMapOf()),styles,book.names,o,false,"")
 }
 
 // Average the running balance independently of each posting. Keep
