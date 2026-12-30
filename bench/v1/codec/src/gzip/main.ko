@@ -42,7 +42,6 @@ fun options(args: Array<String>, mini: Boolean, decode: Boolean, inout files: Mu
             if (i >= args.size || args[i] == "" || o.target != "") invalid("missing or repeated byte output")
             o.target = args[i].clone()
             i = i+1
-            o.stream = true
         } else {
             if (arg == "--decompress" || arg == "--uncompress") arg = "-d"
             if (arg == "--independent") arg = "-i"
@@ -100,6 +99,8 @@ fun options(args: Array<String>, mini: Boolean, decode: Boolean, inout files: Mu
     // The last -d or -t selects how to list. Keep the survey's existing
     // no-write guarantee for non-listing commands containing -t.
     if (o.listing) o.test = testList
+    // A listing ignores --bytes-to. Only explicit -c or -f follows links.
+    else if (o.target != "") o.stream = true
     if (files.size == 0) files.add("-")
     return o
 }
@@ -131,9 +132,19 @@ fun checkOutput(path: String, force: Boolean): Unit {
     val listing = Directory.list(folder,65536)
     when (listing) {
         is Ok -> {
+            val folded = foldedName(name)
+            var alias = false
             for (entry in listing.success) {
-                if (entry.name == name && (!force || entry.kind != DirectoryEntryKind.File)) invalid("output exists")
+                if (entry.name == name) {
+                    if (!force || entry.kind != DirectoryEntryKind.File) invalid("output exists")
+                    return
+                }
+                if (!alias && entry.name.byteLength() == name.byteLength() && foldedName(entry.name) == folded)
+                    alias = true
             }
+            // V1 cannot probe an output without potentially following a link
+            // or blocking on a FIFO. Reject case-only collisions even with -f.
+            if (alias) invalid("output exists")
         }
         is Err -> invalid("cannot inspect output directory")
     }
@@ -190,8 +201,10 @@ fun command(args: Array<String>, mini: Boolean, decodeByName: Boolean): Result<U
         if (o.target != "" && files.size == 1) dest = o.target.clone()
         else if (!o.test && file != "-" && !o.stream) {
             dest = derived(file,o)
+            val foldedDest = foldedName(dest)
             for (name in files) {
-                if (name == dest) invalid("output would replace input")
+                if (name == dest || (o.force && name.byteLength() == dest.byteLength() && foldedName(name) == foldedDest))
+                    invalid("output would replace input")
             }
             checkOutput(dest,o.force)
         }

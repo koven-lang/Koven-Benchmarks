@@ -6,6 +6,16 @@ import koven.text.*
 
 fun suffixes(): Array<String> = arrayOf(".z","-z","_z",".Z",".gz","-gz",".zz","-zz",".zip",".ZIP",".tgz")
 
+fun foldedName(text: String): String {
+    val chars = text.toCharArray()
+    return buildString { b ->
+        for (c in chars) {
+            if (c >= 'A' && c <= 'Z') b.append(Char(c.code+32))
+            else b.append(c)
+        }
+    }
+}
+
 fun listName(data: Array<UByte>, info: Header, path: String): Array<UByte> {
     if (info.name >= 0) return copyRange(data,info.name,if (info.length > 48) 49 else info.length)
     for (s in suffixes()) {
@@ -139,19 +149,34 @@ class Listing(var first: Boolean, var failed: Boolean) {
         while (j < endings.size) {
             val tail = if (j < 0) "" else endings[j].clone()
             val wanted = name+tail
+            val path = file+tail
+            val folded = foldedName(wanted)
+            var exact = false
+            var alias = false
             for (entry in scan.success) {
-                if (entry.name != wanted) continue
-                val path = file+tail
+                if (entry.name != wanted) {
+                    if (!alias && entry.kind == DirectoryEntryKind.File &&
+                        entry.name.byteLength() == wanted.byteLength() && foldedName(entry.name) == folded)
+                        alias = true
+                    continue
+                }
                 if (entry.kind == DirectoryEntryKind.Directory) return this.skip(path," is a directory")
                 if (entry.kind == DirectoryEntryKind.Symlink && !follow) return this.skip(path," is a symbolic link")
                 if (entry.kind == DirectoryEntryKind.Other) return this.skip(path," is a special file or device")
+                exact = true
+                break
+            }
+            // Only probe a regular-file candidate after ruling out exact
+            // entries (including links). Let the host resolve the requested
+            // spelling, and keep it for diagnostics and the displayed name.
+            if (exact || alias) {
                 val data = File.readBytes(path,67108864)
                 if (data is Ok) return this.show(data.success,path,test)
-                if (data.error.kind == IoErrorKind.NotFound) {
+                if (data.error.kind != IoErrorKind.NotFound) return Err(data.error)
+                if (exact) {
                     stderr.write("pigz: abort: read error on "+path+" (No such file or directory)\n")?
                     exitProcess(2)
                 }
-                return Err(data.error)
             }
             j = j+1
         }
