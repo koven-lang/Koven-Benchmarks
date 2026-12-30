@@ -26,6 +26,19 @@ prepare_sbase() {
     [[ "$(git -C "$up/sbase" rev-parse HEAD)" == "$rev" ]]
     git -C "$up/sbase" diff --quiet HEAD --
 }
+# PNG and gzip share one static build. Either slice can run first.
+prepare_zlib() {
+    local rev=51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+    if [[ ! -d "$up/zlib" ]]; then
+        checkout zlib https://github.com/madler/zlib.git "$rev"
+        (cd "$up/zlib" && CC=clang ./configure --static && make -j2 libz.a)
+        sha256sum "$up/zlib/"{Makefile,zconf.h,libz.a} > "$EVIDENCE/zlib.sha256"
+    fi
+    [[ "$(git -C "$up/zlib" rev-parse HEAD)" == "$rev" ]]
+    # configure regenerates these two tracked files.
+    git -C "$up/zlib" diff --quiet HEAD -- . ':!Makefile' ':!zconf.h'
+    sha256sum -c "$EVIDENCE/zlib.sha256"
+}
 case "$1" in
 queue)
     bash scripts/build_references.sh queue
@@ -69,6 +82,9 @@ ledger)
     sha256sum "$WORK/ledger" >> "$EVIDENCE/ledger.sha256"
     args=("$WORK/ledger" "$up/bin/ledger" "$up/ledger")
     python3 -B "$p/ledger_price_checks.py" --totals "${args[@]}" "$EVIDENCE/ledger_totals.json"
+    python3 -B "$p/ledger_price_checks.py" --amounts "${args[@]}" "$EVIDENCE/ledger_amounts.json"
+    python3 -B "$p/ledger_price_checks.py" --range "${args[@]}" "$EVIDENCE/ledger_range.json"
+    python3 -B "$p/ledger_price_checks.py" --lot-limits "${args[@]}" "$EVIDENCE/ledger_lot_limits.json"
     for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
@@ -231,16 +247,26 @@ wc)
     python3 -B "$p/wc_checks.py" "$WORK/wc" | tee "$EVIDENCE/wc.txt"
     python3 -B "$p/wc_host_checks.py" --fixed "$WORK/wc" | tee "$EVIDENCE/wc-hints.txt"
     ;;
+gzip)
+    export TMPDIR="$WORK/gzip-tmp"
+    mkdir -m 700 "$TMPDIR"
+    prepare_zlib
+    make -C "$up/zlib" minigzip
+    cp "$up/zlib/minigzip" "$up/bin/minigzip"
+    checkout pigz https://github.com/madler/pigz.git fe4894f57739e3039a2ffc2a2a360d35e19bacbe
+    make -C "$up/pigz" -j2 CC=clang CFLAGS="-O2 -I$up/zlib" LIBS="-lm -lpthread $up/zlib/libz.a" pigz
+    "$CLI" build --project "$p/codec/project.toml" --entry gzip.minigzip -o "$WORK/minigzip"
+    "$CLI" build --project "$p/codec/project.toml" --entry gzip.run -o "$WORK/pigz"
+    sha256sum "$up/bin/minigzip" "$up/pigz/pigz" "$WORK/minigzip" "$WORK/pigz" > "$EVIDENCE/gzip.sha256"
+    python3 -B "$p/gzip_checks.py" "$WORK/minigzip" "$WORK/pigz" --upstream "$up" --require-case-sensitive | tee "$EVIDENCE/gzip.txt"
+    python3 -B "$p/gzip_list_checks.py" "$WORK/pigz" "$up/pigz/pigz" | tee "$EVIDENCE/gzip-list.txt"
+    sha256sum -c "$EVIDENCE/gzip.sha256" "$EVIDENCE/zlib.sha256"
+    ;;
 png)
     checkout libpng https://github.com/pnggroup/libpng.git cd08bc1a156bbea2a981977936c7405d985a06f6
-    checkout zlib https://github.com/madler/zlib.git 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+    prepare_zlib
     src="$up/libpng"
     build="$up/png-build"
-    (
-        cd "$up/zlib"
-        CC=clang ./configure --static
-        make -j2 libz.a
-    )
     (
         prefix="$WORK/ledger-deps/usr"
         export PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu"

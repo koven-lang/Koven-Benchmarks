@@ -111,6 +111,9 @@ jobs:
       - name: PNG color metadata and decoded samples
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh png
+      - name: Pigz and minigzip streams, output protection and listings
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh gzip
       - name: LevelDB offline snapshots and native compaction
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh leveldb

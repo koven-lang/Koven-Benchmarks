@@ -52,6 +52,9 @@ python3 -B "$d/posting_reports.py" "$WORK" "$CLI" "$p" "$work/posting"
 python3 -B "$p/ledger_ratio_checks.py" "$CLI"
 "$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/ledger"
 python3 -B "$p/ledger_price_checks.py" --totals "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/totals.json"
+python3 -B "$p/ledger_price_checks.py" --amounts "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/amounts.json"
+python3 -B "$p/ledger_price_checks.py" --range "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/range.json"
+python3 -B "$p/ledger_price_checks.py" --lot-limits "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/lot_limits.json"
 python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/expressions.json"
 ```
 
