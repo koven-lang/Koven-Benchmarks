@@ -1,11 +1,13 @@
 """Compare Rust Book 12-24 with three Koven entries (macOS and Linux).
 
 Usage: python3 -B minigrep_checks.py RUST_BOOK_CHECKOUT ORIGINAL DIRECT LIBRARY ADAPTED OUT_JSON
-Only DIRECT receives the original environment. LIBRARY and ADAPTED exercise
-case-insensitive search separately and never count as direct CLI matches.
+Run the host adapter alone with --bridge ADAPTED [QUERY [PATH ...]].
+Only DIRECT counts as a direct CLI match. The bridge receives the same argv and
+environment as Rust and translates IGNORE_CASE into the ADAPTED entry's switch.
 """
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -46,6 +48,27 @@ def direct_cases():
     yield "beyond-64MiB", ["needle", "large.txt"], None, None
 
 
+def bridge(exe, args):
+    # Config::build takes only the first two arguments. Never turn a missing
+    # path into a filename or interpret a user's trailing switch as an option.
+    args = args[:2]
+    value = os.environb.pop(b"IGNORE_CASE", None)
+    if len(args) == 2 and value is not None:
+        try:
+            value.decode("utf-8")  # Rust env::var().is_ok() accepts even "" and "0".
+        except UnicodeDecodeError:
+            pass
+        else:
+            args.append("--ignore-case")
+    os.execv(exe, [exe, *args])
+
+
+def bridge_edges():
+    yield "env-missing-path", ["rUsT"], None, b"1"
+    yield "env-switch-file", ["rUsT", "--ignore-case"], BOOK, b"1"
+    yield "invalid-env-switch", ["rUsT", "input", "--ignore-case"], BOOK, b"1\xff"
+
+
 def insensitive_cases():
     yield "book-insensitive", ["rUsT", "input"], BOOK, b"1"
     sigma = "Σ\nαΣ\nαΣ'Α\nαΣ́\nαΣ’\nΣΣ\n"
@@ -67,9 +90,10 @@ def digest(path):
     return h.hexdigest()
 
 
-def run(exe, args, work, value):
+def run(exe, args, work, value, via_bridge=False):
     env = {} if value is None else {b"IGNORE_CASE": value}
-    p = subprocess.run([exe, *args], cwd=work, env=env, input=b"", capture_output=True, timeout=30)
+    cmd = [sys.executable, "-B", Path(__file__).resolve(), "--bridge", exe] if via_bridge else [exe]
+    p = subprocess.run([*cmd, *args], cwd=work, env=env, input=b"", capture_output=True, timeout=30)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -83,7 +107,7 @@ def compare(work, binaries, modes, case):
     name, args, data, value = case
     fixture = None
     if data is not None or name == "beyond-64MiB":
-        path = work / ("input" if data is not None else "large.txt")
+        path = work / ("input" if name == "non-directory" else args[1])
         if data is None:
             with path.open("wb") as stream:
                 stream.seek(64 * 1024 * 1024)
@@ -92,15 +116,19 @@ def compare(work, binaries, modes, case):
             path.write_bytes(data)
         fixture = dict(name=path.name, size=path.stat().st_size, sha256=digest(path))
     ref = run(binaries["original"], args, work, value)
-    error = name in ("missing-args", "missing-path", "missing-file", "invalid-text", "directory", "non-directory")
+    error = name in ("missing-args", "missing-path", "env-missing-path", "missing-file",
+                     "invalid-text", "directory", "non-directory")
     if ref[0] != int(error) or bool(ref[2]) != error or (error and ref[1]):
         raise ValueError(f"invalid reference status or streams: {name}")
-    if (name == "book-insensitive" or (name in GAPS and not error)) and ref != MATCHES:
+    if name == "book-sensitive" and ref != (0, b"safe, fast, productive.\n", b""):
+        raise ValueError("unexpected case_sensitive result")
+    if (name in ("book-insensitive", "env-switch-file") or name in GAPS) and ref != MATCHES:
         raise ValueError(f"reference did not enable IGNORE_CASE: {name}")
     for mode in modes:
         argv = args + ["--ignore-case"] if mode == "adapted" else args
-        env = value if mode == "direct" else None
-        got = run(binaries[mode], argv, work, env)
+        env = value if mode in ("direct", "bridge") else None
+        exe = binaries["adapted"] if mode == "bridge" else binaries[mode]
+        got = run(exe, argv, work, env, via_bridge=mode == "bridge")
         status = "match" if got == ref else "unexpected"
         if status != "match" and mode == "direct" and got == GAPS.get(name):
             status = "known_gap"
@@ -114,12 +142,13 @@ def check(source, original, direct, library, adapted, output):
         raise ValueError("unexpected Rust Book revision or listing 12-24 sources")
     binaries = dict(original=original, direct=direct, library=library, adapted=adapted)
     rows = []
-    for modes, cases in [(("direct",), direct_cases()), (("library", "adapted"), insensitive_cases())]:
+    for modes, cases in [(("direct", "bridge"), direct_cases()), (("bridge",), bridge_edges()),
+                         (("library", "adapted"), insensitive_cases())]:
         for case in cases:
             with tempfile.TemporaryDirectory() as tmp:
                 rows.extend(compare(Path(tmp), binaries, modes, case))
     counts = {}
-    for mode, total in (("direct", 20), ("library", 14), ("adapted", 14)):
+    for mode, total in (("direct", 20), ("bridge", 23), ("library", 14), ("adapted", 14)):
         selected = [row for row in rows if row["mode"] == mode]
         if len(selected) != total or len({row["name"] for row in selected}) != total:
             raise ValueError(f"incomplete {mode} case inventory")
@@ -133,6 +162,8 @@ def check(source, original, direct, library, adapted, output):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--bridge":
+        bridge(sys.argv[2], sys.argv[3:])
     if len(sys.argv) != 7:
         sys.exit(__doc__)
     sys.exit(check(*(Path(arg).resolve() for arg in sys.argv[1:])))
