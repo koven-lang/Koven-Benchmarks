@@ -27,33 +27,34 @@ fun enqueue(index: Int, own segment: String, own sink: Sender<String>): Thread<I
     })
 }
 
-fun whitespace(c: Int): Boolean =
-    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 ||
-    (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+// Rust split_whitespace includes NEL, but not the four ASCII separators
+// that Koven trim also accepts.
+fun whitespace(c: Char): Boolean =
+    c.code == 133 || ((c.code < 28 || c.code > 31) && c.isWhitespace())
 
 fun segments(data: String): MutableList<String> {
     val a = data.toCharArray()
     var words: MutableList<String> = mutableListOf()
     var i = 0
+    var offset = 0
     while (i < a.size) {
-        if (whitespace(a[i].code)) {
+        if (whitespace(a[i])) {
+            // Every separator in this set occupies one, two or three bytes.
+            offset = offset+(if (a[i].code < 128) 1 else if (a[i].code < 2048) 2 else 3)
             i = i+1
             continue
         }
-        val start = i
-        while (i < a.size && !whitespace(a[i].code)) {
-            if (a[i] < '0' || a[i] > '9') exitProcess(1)
+        val start = offset
+        while (i < a.size && a[i] >= '0' && a[i] <= '9') {
             i = i+1
+            offset = offset+1
         }
-        val end = i
-        val word = buildString { b ->
-            var j = start
-            while (j < end) {
-                b.append(a[j])
-                j = j+1
-            }
+        if (start == offset) exitProcess(1)
+        val word = data.sliceBytes(start,offset)
+        when (word) {
+            is Ok -> words.add(word.success)
+            is Err -> exitProcess(2)
         }
-        words.add(word)
     }
     return words
 }

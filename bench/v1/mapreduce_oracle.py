@@ -7,9 +7,11 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 import tempfile
+import time
 
 import check
 from check import execute, reduction, sha256_file, write_json_atomic
@@ -36,6 +38,32 @@ def workloads():
     yield "separators", ("0" + "".join(c + str(i) for i,c in enumerate(spaces, 1))).encode()
 
 
+def pressure_workloads():
+    # Keep both inputs within 1 MiB. Distinct prefixes expose swapped segments.
+    yield "wide-64", b" ".join(f"{i:03}".encode() + b"7"*16380 for i in range(64))
+    yield "skew-256", b"8"*786432 + b"".join(
+        f" {i:03}".encode() + b"9"*1024 for i in range(1, 256))
+
+
+def paused_reader(cmd, data):
+    # Use a file for stdin so feeding input cannot deadlock the paused reader.
+    with tempfile.TemporaryFile() as source:
+        source.write(data)
+        source.seek(0)
+        with subprocess.Popen(cmd, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                if not select.select([proc.stdout], [], [], 10)[0]:
+                    raise ValueError("timeout before first output")
+                time.sleep(0.05)
+                if proc.poll() is not None:
+                    raise ValueError("process exited before reader resumed")
+                out, err = proc.communicate(timeout=10)
+                return proc.returncode, out, err
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+
 def reference(exe):
     code, out, err = execute([exe])
     if code or err:
@@ -56,12 +84,12 @@ def mode_order(cmd, output, normalized):
     return "--after-join" not in cmd or lines[count:-1] == ordered[count:-1][::-1]
 
 
-def compare(cmd, data, want, trials):
+def compare(cmd, data, want, trials, reader=execute):
     failures = Counter()
     orders = set()
     for _ in range(trials):
         try:
-            code, out, err = execute(cmd, data)
+            code, out, err = reader(cmd, data)
             if code or err:
                 failures[f"exit={code} stderr={err[:96]!r}"] += 1
             elif reduction(out) != want:
@@ -77,16 +105,16 @@ def compare(cmd, data, want, trials):
     return dict(trials=trials, failed=sum(failures.values()), failures=failures, orders=len(orders))
 
 
-def case(name, data, exe, want, app, trials):
+def case(name, data, exe, want, app, trials, reader=execute):
     embedded = name == "embedded"
     cmd, stdin = ([app], b"") if embedded else ([app, "--stdin"], data)
-    modes = {key: compare([*cmd, *flags], stdin, want, trials) for key, flags in MODES.items()}
+    modes = {key: compare([*cmd, *flags], stdin, want, trials, reader) for key, flags in MODES.items()}
     print(name, {k: row["failed"] for k, row in modes.items()}, "failed of", trials, flush=True)
     return dict(bytes=len(data), sha256=sha256(data).hexdigest(), stdin=not embedded,
                 reference=sha256_file(exe), expected=sha256(want).hexdigest(), modes=modes)
 
 
-def run(up, app, work, trials):
+def run(up, app, work, trials, pressure=False):
     md, src, ref = up/"mapreduce.md", up/"mapreduce.rs", up/"bin/mapreduce"
     markdown, template = md.read_bytes(), src.read_bytes()
     if (sha256(markdown).hexdigest() != MARKDOWN or
@@ -97,11 +125,19 @@ def run(up, app, work, trials):
     report = dict(driver=sha256_file(Path(__file__)), check=sha256_file(Path(check.__file__)),
                   candidate=sha256_file(app),
                   markdown=MARKDOWN, source=sha256(template).hexdigest(), cases={})
+    # Rust excludes ASCII information separators from split_whitespace.
+    # Unlike Rust panic output, Koven rejects these before launching workers.
+    if not pressure:
+        report["non_digits"] = []
+        for cp in (28, 29, 30, 31, 0x200b, 0x10000):
+            if execute([app, "--stdin"], ("3"+chr(cp)+"5").encode()) != (1, b"", b""):
+                raise ValueError(("non-digit accepted or emitted a partial result", cp))
+            report["non_digits"].append(cp)
     # Rebuild the original too, to check the prepared binary against the pinned source.
     prepared = reference(ref)
     source, exe = work/"case.rs", work/"reference"
     edited = literal.sub(b'let data = include_str!("input.txt");', template)
-    for name, data in [("original", original), *workloads()]:
+    for name, data in [("original", original), *(pressure_workloads() if pressure else workloads())]:
         (work/"input.txt").write_bytes(data)
         source.write_bytes(template if name == "original" else edited)
         subprocess.run(["rustc", "-O", source, "-o", exe], check=True, timeout=60)
@@ -111,6 +147,9 @@ def run(up, app, work, trials):
         if name == "original":
             report["cases"]["embedded"] = case("embedded", data, ref, prepared, app, trials)
         report["cases"][name] = case(name, data, exe, want, app, trials)
+        if pressure and name != "original":
+            key = name + "-paused"
+            report["cases"][key] = case(key, data, exe, want, app, trials, paused_reader)
     if sha256_file(app) != report["candidate"]:
         raise ValueError("candidate changed during run")
     report["failed"] = sum(mode["failed"] for case in report["cases"].values() for mode in case["modes"].values())
@@ -123,12 +162,13 @@ def main():
     for arg in ("upstream", "app", "report"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("--trials", type=int, default=8, help="repetitions per case and mode")
+    parser.add_argument("--pressure", action="store_true", help="run original controls and large normal/paused pipes")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
     try:
         with tempfile.TemporaryDirectory(dir=args.report.parent) as tmp:
-            report = run(args.upstream.resolve(), args.app.resolve(), Path(tmp), args.trials)
+            report = run(args.upstream.resolve(), args.app.resolve(), Path(tmp), args.trials, args.pressure)
         write_json_atomic(args.report, report)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
