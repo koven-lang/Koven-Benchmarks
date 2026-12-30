@@ -23,11 +23,21 @@ private fun replInput(inout p: Parser, inout vm: Machine, inout store: MutableMa
     p.constants = 0
     p.failed = false
     p.recovering = false
+    val start = p.nodes.size
     val root = statements(&p,false)
     if (!p.failed) {
         // The VM reports the error and unwinds only this input.
         val status = interpret(&vm,&store,p.nodes,root)
-        if (status is Err) return
+    }
+    // Only a closure or class can refer to syntax from this input later.
+    // Older methods and instances still point at the original declaration.
+    if (vm.retainedNode < start) {
+        while (vm.constants.size > start) { val removed = vm.constants.removeLast() }
+        while (p.nodes.size > start) { val removed = p.nodes.removeLast() }
+        while (vm.strings.size > vm.retainedStrings) { val removed = vm.strings.removeLast() }
+    } else {
+        // The retained nodes may still load any literal in this input.
+        vm.retainedStrings = vm.strings.size
     }
 }
 
@@ -99,40 +109,73 @@ public fun run(args: Array<String>): Result<Unit,IoError> {
     return stdout.flush()
 }
 
-// Encode all high bytes, including split UTF-8 and literal wire markers.
-private fun recordedLine(bytes: Array<UByte>, start: Int, end: Int): String = buildString { b ->
-    var i = start
-    while (i < end) {
-        b.append(asByte(bytes[i].toInt()))
-        i = i+1
+// Both entry points feed the same byte-oriented REPL. A transport packet
+// may end in the middle of a statement, a UTF-8 scalar, or a CRLF pair.
+private fun byteSession(own initial: Array<UByte>, live: Boolean): Result<Unit,IoError> {
+    var vm = machine()
+    vm.binary = true
+    var store: MutableMap<String,Value> = mutableMapOf()
+    define(&vm,&store,"clock",Value(4,0.0,0,0,0,0,0,0))
+    var p = parserFromTokens(scan(""),true)
+    var line = Array<Char>(1023) { i -> Char(0) }
+    var used = 0
+    var bytes = initial
+    prompt()?
+    while (true) {
+        if (live) {
+            val packet = stdin.readLine(8192)?
+            if (packet == null) break
+            val digits = packet.toCharArray()
+            if (digits.size == 0 || digits.size%2 != 0) badPacket()
+            bytes = Array<UByte>(digits.size/2) { i ->
+                (nibble(digits[i*2])*16+nibble(digits[i*2+1])).toUByte()
+            }
+        }
+        // fgets(line,1024) keeps LF and consumes bytes beyond a NUL.
+        for (byte in bytes) {
+            line[used] = asByte(byte.toInt())
+            used = used+1
+            if (used == line.size || byte == 10u) {
+                replInput(&p,&vm,&store,slice(line,0,used))
+                prompt()?
+                used = 0
+            }
+        }
+        if (!live) break
     }
+    if (used > 0) {
+        replInput(&p,&vm,&store,slice(line,0,used))
+        prompt()?
+    }
+    println("")
+    return stdout.flush()
 }
 
-// Offline only. A recording retains terminators that stdin.readLine strips.
+private fun badPacket(): Nothing {
+    report("Invalid clox input packet.")
+    exitProcess(65)
+}
+
+private fun nibble(c: Char): Int {
+    if (digit(c)) return c.code-48
+    if (c >= 'a' && c <= 'f') return c.code-87
+    return badPacket()
+}
+
+// The host only transports bytes as lowercase hex over the line API.
+public fun stream(args: Array<String>): Result<Unit,IoError> {
+    if (args.size != 0) {
+        report("Usage: clox-stream")
+        exitProcess(64)
+    }
+    return byteSession(arrayOf<UByte>(),true)
+}
+
 public fun replay(args: Array<String>): Result<Unit,IoError> {
     if (args.size != 1) {
         report("Usage: clox-replay <recording>")
         exitProcess(64)
     }
     val bytes = File.readBytes(args[0],67108864)?
-    var vm = machine()
-    vm.binary = true
-    var store: MutableMap<String,Value> = mutableMapOf()
-    define(&vm,&store,"clock",Value(4,0.0,0,0,0,0,0,0))
-    var p = parserFromTokens(scan(""),true)
-    var pos = 0
-    prompt()?
-    while (pos < bytes.size) {
-        // fgets(line,1024) keeps LF and consumes bytes beyond a NUL in the line.
-        val start = pos
-        while (pos < bytes.size && pos-start < 1023) {
-            val c = bytes[pos].toInt()
-            pos = pos+1
-            if (c == 10) break
-        }
-        replInput(&p,&vm,&store,recordedLine(bytes,start,pos))
-        prompt()?
-    }
-    println("")
-    return stdout.flush()
+    return byteSession(bytes,false)
 }

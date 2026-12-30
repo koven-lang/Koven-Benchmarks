@@ -26,7 +26,11 @@ class Machine(var strings: MutableList<String>, var frames: MutableList<Frame>,
               var returning: Boolean, var returned: Value, val start: TimeMark, var pinned: Int, var constants: MutableList<Value>, var threshold: Int,
               var binary: Boolean, var interactive: Boolean, var bases: MutableList<Int>,
               var active: MutableList<String>, var interrupted: MutableMap<String,Int>,
-              var scalars: MutableMap<Int,Value>) {
+              var scalars: MutableMap<Int,Value>, var retainedNode: Int, var retainedStrings: Int) {
+    // Assignments and bindings can outlive the input, including on error.
+    inout fun retain(value: Value): Unit {
+        if (value.tag == 3 && value.id >= this.retainedStrings) this.retainedStrings = value.id+1
+    }
     inout fun uid(): Int {
         this.nextId = this.nextId+1
         return this.nextId
@@ -124,6 +128,7 @@ fun lookup(vm: Machine, store: MutableMap<String,Value>, name: String, line: Int
 fun define(inout vm: Machine, inout store: MutableMap<String,Value>, name: String, v: Value): Unit {
     val key = binding(vm.env,name)
     if (vm.interactive && vm.env != 0 && name != "super") vm.active.add(key.clone())
+    vm.retain(v)
     store[key] = v
 }
 
