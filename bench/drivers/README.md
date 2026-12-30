@@ -126,6 +126,25 @@ python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices"
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
 
+矩阵默认对照上游 C、分块 C 和分块 Koven。要测旧版 Koven 的普通三重循环，
+将 `KOVEN` 指向有相应 Git 对象的编译器仓，按下列命令导出源码。驱动先核实 SHA-256，
+再用同一个编译器构建旧版和现版。跨宿主对照接受另一端的 `checks.json`，
+也接受 [1497 的 Linux 回执](https://github.com/Halckon/Koven/actions/runs/52296554131/artifacts/18051885844) 中的 `matrix.json`。
+两端都须保留相同的输入源码、校验副本和 39 个尺寸。Koven 输出摘要不同时返回非零，需要进一步对照实际数值。
+
+```sh
+git -C "$KOVEN" show 1acda016f2784af1ed9c27faf22a32bf3b045143:bench/v1/matmul.ko > "$work/scalar.ko"
+python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/scalar" --scalar "$work/scalar.ko"
+python3 -B "$d/matrix_compare.py" "$OTHER_HOST_CHECKS" "$work/matrix/checks.json"
+```
+
+FFT 精度检查需要 NumPy。使用同一版 KissFFT 的 `fftutil`，分别核对上游、复写与 NumPy 的结果。
+
+```sh
+"$CLI" build "$p/fft.ko" -o "$work/fft"
+python3 -B "$p/fft_precision.py" "$work/fft" "$UP/bin/fftutil" "$work/precision.json"
+```
+
 - `record_costs.py --help` 列出其他组。默认组需要 jq、rg 和 LevelDB。
 - `compare.py FROZEN CLI OUTPUT` 对照旧编译器的替代写法、新编译器的替代写法和直接写法。
   `recheck.py CLI P OUTPUT` 使用本仓 `bench/v1/repro` 的历史预期，遇到差异即停止。
@@ -134,6 +153,23 @@ python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
   [原始配方](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/README.md)
   中的历史导出和 [program_costs.py](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/program_costs.py)
   依赖冻结 Git 对象、补丁阶段或编译器所有权检查，按原提交复现。本仓无需应用历史补丁。
+
+## GoAWK 文件输出与 cron 字段
+
+以普通用户运行。文件用例只在临时目录内比较，刻意制造写入失败和软链别名。
+`awk_stream_checks.py` 要求转接后与上游完全相同，并检查原生各组的已知匹配下限。
+原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
+
+```sh
+entry=goawk.run
+if test "$(uname -s)" = Darwin; then entry=goawk.runDarwin; fi
+"$CLI" build --project "$p/text/project.toml" --entry "$entry" -o "$work/goawk"
+for group in output_checks output_guards abort_checks stream_checks; do
+    python3 -B "$p/awk_$group.py" "$UP/bin/goawk" "$work/goawk" "$work/$group.json"
+done
+"$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$work/cron"
+python3 -B "$p/cron_field_checks.py" "$UP/bin/cronexpr" "$work/cron" "$work/cron.json"
+```
 
 ## 实时字节与长输入
 

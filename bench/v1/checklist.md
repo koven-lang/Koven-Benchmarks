@@ -15,6 +15,8 @@
 - [ ] **双宿主复验**。用相同的编译器和程序提交、上游版本及输入，定向复跑 macOS ARM64 和原生 Linux x86_64；独立记录仿真结果。
 - [ ] **性能基线**。先保证同输入下行为一致，再按后文三组对照记录时间、内存与绕路成本。不得将未跑或超时视为通过。
 
+[PR #2 原生 Linux 回放](coverage.md#独立仓首批-linux-回放)已覆盖 WAL、cat、Kilo、Ledger 和 xsv。其他程序与后续变更仍需单独验证。
+
 ## 先处理的事项
 
 以下顺序按错误影响和既有证据建议。程序清单按领域排列，不代表执行顺序。
@@ -29,12 +31,12 @@
 ### 01 算法
 
 - [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、历史 Linux 52/52。下一步用混合键对照两端各组保留的行。
-- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 51/51。让合并流直写对照从 8/24 追上缓冲转接的 24/24，管道和文件分别核对。
+- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 51/51。合并流管道直写 8/24、转接 24/24。已复现[描述符差异](coverage.md#tsort-描述符与合并流)，待标准库可识别终端与块大小后移除转接。
 
 ### 02 数据结构
 
 - [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)仍有六处差异。待支持字节分块后复测描述符、拒绝时机和超过 64 MiB 的输入。
-- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。继续检查旧段回收、孤立短记录和原生 Linux。
+- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。继续检查旧段回收、孤立短记录和物理断电。
 
 ### 03 POSIX
 
@@ -69,7 +71,7 @@
 ### 09 解释器
 
 - [ ] [lox](../drivers/clox/run.sh)　固定清单 279/285，原生实时 85/103，录制和[实时字节转接](coverage.md#lox-交互与对象保留)各 103/103。继续复测覆盖绑定和函数参数的长期内存占用，待原生字节读取可用后撤掉转接。
-- [ ] [GoAWK](awk_abort_checks.py)　89 条退出码及双流一致。文件状态 42 条一致，47 条保护原文件。[打开失败保护](awk_output_guards.py) 12/12，[输出时机](awk_output_checks.py)与原版完全一致 14/22。继续验证不可写父目录、符号链接和同文件多写流，保留原文件保护。
+- [ ] [GoAWK](awk_abort_checks.py)　89 条退出码及双流一致。文件状态 42 条一致，47 条保护原文件。[打开与别名读取](awk_output_guards.py) 15/15。[同文件多写流](coverage.md#goawk-同文件多写流)定向输出与上游一致 118/129。[文件描述符对照](coverage.md#goawk-真实文件描述符对照)原生 264/375，转接 375/375。原生仍需处理 16 项延迟报错和 24 项链接双写差异，优先复测可持续写入的文件句柄。
 
 ### 10 存储
 
@@ -88,13 +90,13 @@
 
 ### 13 科学计算
 
-- [ ] [FFT](fft_upstream.py)　复数与实数六例最低 91.9 dB，另 132 项至少 90 dB。补浮点溢出、非有限输出和两端数值误差分布。
-- [ ] [矩阵乘法](../drivers/matrix_costs.py)　39 种尺寸按 1e-12 容差比对。补跨宿主全矩阵误差、分块收益及内存数据。
+- [ ] [FFT](fft_upstream.py)　复数与实数六例最低 91.9 dB，另 132 项至少 90 dB。[精度与溢出](coverage.md#fft-半周期与溢出)另验 96 项，26 项拒绝、2 项上游中间溢出。补原生 Linux 复测。
+- [ ] [矩阵乘法](../drivers/matrix_costs.py)　39 种尺寸按 1e-12 容差比对。[分块与内存](coverage.md#矩阵乘法的分块对照)已测。Koven 全矩阵摘要与历史 Linux 39/39 一致。补同版本 Linux 的逐元素误差和计时。
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。继续检查自定义单位、极端精度、Python 绑定与原生 Linux。
-- [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。复核四个上游中止样例，单列时区数据库和守护进程边界。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。继续检查自定义单位、极端精度与 Python 绑定。
+- [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前
 
