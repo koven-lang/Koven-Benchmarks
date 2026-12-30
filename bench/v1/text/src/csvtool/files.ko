@@ -95,7 +95,8 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         paths.add(filename(pattern,"0"))
         heads.add(-1)
     }
-    var blocked = false
+    var regular: MutableMap<String, Int> = mutableMapOf()
+    var blocked = ""
     while (i < end) {
         val k = if (byKey) prefix(t.get(i,col),limit) else "${((i-first)/size)*size}"
         val groupId = groups[k] ?: -1
@@ -107,11 +108,42 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
                 suffix = suffix + 1
             }
             val file = filename(pattern,name)
-            // Stop at a directory collision in input order. Probe read-only:
-            // an earlier write may fail before a later file should be opened.
-            if (byKey && !o.has("--paths") && isDirectory(dir + "/" + file)) {
-                blocked = true
-                break
+            // Probe in input order without creating later files. Both a
+            // missing destination and an ordinary file report NotFound.
+            // Preserve earlier rows if path lookup itself fails (e.g. a
+            // component exceeds the host filesystem's name limit).
+            if (byKey && !o.has("--paths")) {
+                val path = dir + "/" + file
+                val probe = Directory.list(path,0)
+                if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded) {
+                    blocked = "Is a directory (os error 21)"
+                    break
+                }
+                if (probe is Err && probe.error.kind != IoErrorKind.NotFound) {
+                    blocked = probe.error.description.clone()
+                    break
+                }
+                // Only list a fixed parent once, after validating the first
+                // filename. Opening a FIFO to probe access can lose its reader.
+                if (paths.size == 0 && !pattern[1].contains("/")) {
+                    val bytes = file.toBytes()
+                    var k = bytes.size
+                    while (k > 0 && bytes[k-1].toInt() != 47) { k = k-1 }
+                    val prefix = part(file,0,k)
+                    val entries = Directory.list(dir+"/"+prefix,8192)
+                    if (entries is Ok) {
+                        for (entry in entries.success) {
+                            if (entry.kind == DirectoryEntryKind.File) regular[prefix+entry.name] = 1
+                        }
+                    }
+                }
+                if (regular.contains(file)) {
+                    val access = File.writeBytesAt(path,0L,arrayOf<UByte>())
+                    if (access is Err && access.error.kind == IoErrorKind.PermissionDenied) {
+                        blocked = "Permission denied (os error 13)"
+                        break
+                    }
+                }
             }
             used[name] = 1
             paths.add(file)
@@ -145,7 +177,7 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         }
         j = j + 1
     }
-    if (blocked) die("Is a directory (os error 21)")
+    if (blocked != "") die(blocked)
     if (bad && !o.has("--paths")) {
         val pos = t.offsets[lastRow]
         die(lengthMessage(lastRow,pos.line,pos.offset,t.cols(lastRow),t.cols(0)))
