@@ -8,7 +8,7 @@
 
 [GitHub Actions](.github/workflows/native.yml) 对主干和拆仓分支的相关 PR 检查合并候选，记录 head、base、
 实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、Kilo、
-Ledger 和 xsv。各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
+GoAWK、cronexpr、FFT、矩阵乘法、Ledger 和 xsv。各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
 [上游构建](scripts/build_references.sh)和[执行脚本](scripts/native_checks.sh)使用临时目录，依赖网络获取固定版本。
 通过表示符合各驱动的断言，已知差异见[复核记录](bench/v1/coverage.md)。
 

@@ -23,7 +23,7 @@ jobs:
       run:
         shell: bash
     env:
-      COMPILER_REV: 66e82127ae8827ee78d4c27f4c0ef0b9a89ed87b
+      COMPILER_REV: 65568413e3b8adfb003d26f5dfba8a4437b71603
       HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE_REV: ${{ github.event.pull_request.base.sha }}
       SOURCE_REV: ${{ github.sha }}
@@ -72,6 +72,18 @@ jobs:
       - name: Kilo PTY sessions
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh terminal
+      - name: GoAWK upstream CLI and file streams
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh goawk
+      - name: Cron fields, formats and upstream bridge
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh cron
+      - name: KissFFT reference and precision
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh fft
+      - name: PLB2 full products and timing
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh matrix
       - name: Ledger totals, arithmetic and lot reports
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh ledger

@@ -41,11 +41,12 @@ checkout bbolt etcd-io/bbolt eeed89eccab9a8ebfe00e5f6f18d5bbce20148e5
 (cd bbolt && go build -mod=readonly -o ../bin/bbolt ./cmd/bbolt)
 python3 "$driver" bbolt 129 bolt_cases
 ;;
-cron)
+cron|cron-cli)
 checkout supercronic aptible/supercronic f3c366a413c50a240d91f52df125c3d5d2ad2896
 mkdir "$WORK/cron"
 cp -R supercronic/cronexpr "$WORK/cron/"
 (cd "$WORK/cron" && go mod init github.com/aptible/supercronic && go build -o "$WORK/upstream/bin/cronexpr" ./cronexpr/cronexpr/main.go)
+if [[ $1 == cron-cli ]]; then exit 0; fi
 python3 "$driver" cron 70 cron_cases
 ;;
 lox)
@@ -53,9 +54,10 @@ checkout craftinginterpreters munificent/craftinginterpreters 71981404a0e283ef6a
 clang -O2 -std=c99 -Icraftinginterpreters/c craftinginterpreters/c/*.c -o bin/clox
 python3 "$driver" lox 246 corpora lox
 ;;
-goawk)
+goawk|goawk-cli)
 checkout goawk benhoyt/goawk 3ac14d1fcb42a3a28b7b6d7c855edc33ae757c0c
 (cd goawk && go build -mod=readonly -o ../bin/goawk .)
+if [[ $1 == goawk-cli ]]; then exit 0; fi
 python3 "$driver" goawk 464 corpora goawk
 ;;
 vectors)

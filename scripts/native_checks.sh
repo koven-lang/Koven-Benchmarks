@@ -75,5 +75,58 @@ csv)
         python3 -B "$d/xsv/$name.py" "$WORK/xsv" "$WORK/partition/reference" "$EVIDENCE/$name.json"
     done
     ;;
+goawk|cron)
+    # Reuse the existing Go archive digest and upstream pins. Only the
+    # reference build runs here, without the historical hosted suites.
+    export GOTELEMETRY=off GOTOOLCHAIN=local GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomod"
+    if [[ ! -x "$WORK/go/bin/go" ]]; then
+        bash "$p/upstream.sh" go
+    fi
+    export PATH="$WORK/go/bin:$PATH"
+    go version > "$EVIDENCE/go-version.txt"
+    bash "$p/upstream.sh" "$1-cli"
+    if [[ $1 == goawk ]]; then
+        "$CLI" build --project "$p/text/project.toml" --entry goawk.run -o "$WORK/goawk"
+        ref="$up/bin/goawk"
+        sha256sum "$ref" "$WORK/goawk" > "$EVIDENCE/goawk.sha256"
+        python3 -B "$p/awk_cli_upstream.py" "$up/goawk" "$ref" "$WORK/goawk" "$EVIDENCE/awk_cli.json"
+        for name in output_checks output_guards input_checks file_guards abort_checks stream_checks; do
+            python3 -B "$p/awk_$name.py" "$ref" "$WORK/goawk" "$EVIDENCE/awk_$name.json"
+        done
+    else
+        "$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$WORK/cron-koven"
+        ref="$up/bin/cronexpr"
+        sha256sum "$ref" "$WORK/cron-koven" > "$EVIDENCE/cron.sha256"
+        for name in field layout; do
+            python3 -B "$p/cron_${name}_checks.py" "$ref" "$WORK/cron-koven" "$EVIDENCE/cron_$name.json"
+        done
+        python3 -B "$p/cron_go_checks.py" "$up/supercronic" "$WORK/cron-koven" "$EVIDENCE/cron_go.json"
+    fi
+    ;;
+fft)
+    checkout kissfft https://github.com/mborgerding/kissfft.git de93ec32a1bed6360d6c37a71bea4d984394bb42
+    (cd "$up/kissfft" && clang -O2 -I. tools/fftutil.c kiss_fft.c kiss_fftr.c kiss_fftnd.c kiss_fftndr.c -lm -o "$up/bin/fftutil")
+    "$CLI" build "$p/fft.ko" -o "$WORK/fft"
+    sha256sum "$up/bin/fftutil" "$WORK/fft" "$up/kissfft/test/testkiss.py" > "$EVIDENCE/fft.sha256"
+    python3 -B "$p/fft_checks.py" "$WORK/fft" "$up/bin/fftutil" "$EVIDENCE/fft.json" | tee "$EVIDENCE/fft.txt"
+
+    # The Ubuntu toolchain has CPython 3.14 and no pip. Extract the pinned wheel locally.
+    [[ "$(python3 -c 'import sys; print(sys.implementation.cache_tag)')" == cpython-314 ]]
+    wheel=numpy-2.5.5-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+    curl -fsS --retry 3 --max-time 180 "https://files.pythonhosted.org/packages/a4/1f/fcdce1061fba2bfb2e9bfda01fbd8132d5f7522a4f7c8e2b2f629d54ee38/$wheel" -o "$WORK/$wheel"
+    echo "c48960d420e90cf305cb1fde0d4e6082cc90512cda87a9acf0b6e04e91cf4abe  $wheel" > "$EVIDENCE/numpy.sha256"
+    (cd "$WORK" && sha256sum --check --strict "$EVIDENCE/numpy.sha256")
+    python3 -B -m zipfile -e "$WORK/$wheel" "$WORK/fft-deps"
+    export PYTHONPATH="$WORK/fft-deps" PYTHONNOUSERSITE=1 OPENBLAS_NUM_THREADS=1
+    python3 -B "$p/fft_upstream.py" "$up/kissfft/test/testkiss.py" "$up/bin/fftutil" "$WORK/fft" "$EVIDENCE/testkiss.json"
+    python3 -B "$p/fft_precision.py" "$WORK/fft" "$up/bin/fftutil" "$EVIDENCE/fft_precision.json"
+    ;;
+matrix)
+    checkout plb2 https://github.com/attractivechaos/plb2.git 1181b3b83fea52ee85a66548845f8bf92e33fb67
+    clang -O2 "$up/plb2/src/c/matmul.c" -o "$up/bin/matmul"
+    python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$up" "$WORK/matrix"
+    mkdir "$EVIDENCE/matrix"
+    cp "$WORK/matrix/"{checks,batch-a,batch-b}.json "$EVIDENCE/matrix/"
+    ;;
 *) exit 2 ;;
 esac
