@@ -75,6 +75,29 @@ fun emitChunk(inout out: MutableList<UByte>, kind: UInt, content: Array<UByte>):
     put32(&out,crc32(body,0,body.size),false)
 }
 
+// libpng writes the leading color information before PLTE in this order.
+// Retain each complete chunk, including its original data and CRC. Stop at
+// other metadata instead of moving unknown chunks across an ordering boundary.
+fun copyColors(data: Array<UByte>, inout out: MutableList<UByte>): Int {
+    // sBIT, cLLI, mDCV, cICP, iCCP, sRGB, gAMA, cHRM
+    val order = arrayOf<UInt>(0x73424954u,0x634c4c49u,0x6d444356u,0x63494350u,
+                             0x69434350u,0x73524742u,0x67414d41u,0x6348524du)
+    var offsets = Array<Int>(order.size) { i -> 0 }
+    var pos = 33
+    while (pos < data.size) {
+        val kind = big(data,pos+4)
+        var slot = 0
+        while (slot < order.size && order[slot] != kind) { slot = slot+1 }
+        if (slot == order.size || offsets[slot] != 0) break
+        offsets[slot] = pos
+        pos = pos+big(data,pos).toInt()+12
+    }
+    for (start in offsets) {
+        if (start != 0) append(&out,copyRange(data,start,big(data,start).toInt()+12))
+    }
+    return pos
+}
+
 fun encode(data: Array<UByte>, image: Image, pixels: Array<UByte>): Array<UByte> {
     val scanlines = filtered(image,pixels)
     val stream = zlib(scanlines,6)
@@ -83,7 +106,7 @@ fun encode(data: Array<UByte>, image: Image, pixels: Array<UByte>): Array<UByte>
     val ihdr = copyRange(data,16,13)
     emitChunk(&out,0x49484452u,ihdr)
     var imageWritten = false
-    var pos = 33
+    var pos = copyColors(data,&out)
     while (pos < data.size) {
         val n = big(data,pos).toInt()
         val kind = big(data,pos+4)
