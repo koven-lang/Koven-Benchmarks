@@ -46,6 +46,64 @@ fun stdinIsDirectory(): Boolean {
     return false
 }
 
+// On Darwin a numeric path in /dev/fd can look like a regular file even
+// through a directory symlink. Reject ambiguous descriptors rather than
+// reopening them at the offset consumed by the first attempt.
+fun mayBeDescriptor(name: String): Boolean {
+    if (parseInt(name) is Err) return false
+    val entries = Directory.list("/dev/fd",8192)
+    if (entries is Err) return true
+    for (entry in entries.success) {
+        if (entry.name == name && entry.kind == DirectoryEntryKind.File) return true
+    }
+    return false
+}
+
+// Only a matching, non-symlink regular file may be retried once. The first
+// attempt already consumed up to 64 MiB + 1, so never retry a stream.
+fun retrySize(path: String): Int {
+    val bytes = path.toBytes()
+    var start = bytes.size
+    while (start > 0 && bytes[start-1] != 47u) { start = start-1 }
+    val parent = path.sliceBytes(0,start)
+    val name = path.sliceBytes(start,bytes.size)
+    if (parent is Err) return 0
+    if (name is Err) return 0
+    val entries = Directory.list(if (start == 0) "." else parent.success.clone(),8192)
+    if (entries is Err) return 0
+    for (entry in entries.success) {
+        if (entry.name != name.success || entry.kind != DirectoryEntryKind.File) continue
+        val size = entry.size ?: 0L
+        if (size <= 67108864L || size > 2147483647L || mayBeDescriptor(entry.name)) return 0
+        return size.toInt()
+    }
+    return 0
+}
+
+fun readInput(path: String): Result<Array<UByte>, IoError> {
+    val first = File.readBytes(path,67108864)
+    if (first is Ok) return first
+    if (path == "/dev/stdin" || path.startsWith("/dev/fd/") ||
+        first.error.kind != IoErrorKind.LimitExceeded ||
+        first.error.description != "file is larger than maxBytes") return first
+    val size = retrySize(path)
+    if (size == 0) return first
+    val retry = File.readBytes(path,size)
+    // A shorter second read cannot confirm that we copied the whole file.
+    if (retry is Ok && retry.success.size != size) return first
+    return retry
+}
+
+fun otherReason(path: String, fallback: String): String {
+    val parts = path.split("/")
+    if (parts is Ok) {
+        for (part in parts.success) {
+            if (part.byteLength() > 255) return "File name too long"
+        }
+    }
+    return fallback.clone()
+}
+
 // Preserve bytes and missing final newlines without reopening the inherited output.
 fun main(args: Array<String>): Result<Unit, IoError> {
     var index = 0
@@ -74,13 +132,24 @@ fun main(args: Array<String>): Result<Unit, IoError> {
         val input = if (path == "-") "/dev/stdin" else path.clone()
         if (path != "-" || !used) {
             if (path == "-") used = true
-            val bytes = File.readBytes(input, 67108864)
+            val bytes = readInput(input)
             when (bytes) {
-                is Ok -> stdout.writeBytes(bytes.success)?
+                is Ok -> {
+                    val written = stdout.writeBytes(bytes.success)
+                    if (written is Err) {
+                        // Stop immediately, retaining any prefix already written.
+                        // The runtime groups file size and quota errors together.
+                        if (written.error.kind != IoErrorKind.LimitExceeded) return Err(written.error)
+                        stderr.write("cat: write <stdout>: File too large\n")?
+                        stderr.flush()?
+                        exitProcess(1)
+                    }
+                }
                 is Err -> {
                     val reason = when (bytes.error.kind) {
                         IoErrorKind.NotFound -> missingReason(input)
                         IoErrorKind.PermissionDenied -> "Permission denied"
+                        IoErrorKind.Other -> otherReason(input,bytes.error.description)
                         else -> bytes.error.description.clone()
                     }
                     val dir = Directory.list(input,0)
