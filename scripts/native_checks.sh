@@ -18,6 +18,14 @@ checkout() {
     [[ "$(git -C "$folder" rev-parse HEAD)" == "$revision" ]]
     printf '%s\t%s\n' "$url" "$revision" >> "$EVIDENCE/upstream.tsv"
 }
+prepare_sbase() {
+    local rev=52f075d1fbaea818ae220cf90f800cde38d7fe44
+    if [[ ! -d "$up/sbase" ]]; then
+        checkout sbase https://git.suckless.org/sbase "$rev"
+    fi
+    [[ "$(git -C "$up/sbase" rev-parse HEAD)" == "$rev" ]]
+    git -C "$up/sbase" diff --quiet HEAD --
+}
 case "$1" in
 queue)
     bash scripts/build_references.sh queue
@@ -36,13 +44,23 @@ terminal)
     done
     ;;
 cat)
-    checkout sbase https://git.suckless.org/sbase 52f075d1fbaea818ae220cf90f800cde38d7fe44
+    prepare_sbase
     make -C "$up/sbase" CC=clang CFLAGS=-O2 cat
     "$CLI" build "$p/cat.ko" -o "$WORK/cat"
     sha256sum "$up/sbase/cat" "$WORK/cat" > "$EVIDENCE/cat.sha256"
     python3 -B "$p/cat_checks.py" "$WORK/cat" "$up/sbase/cat" | tee "$EVIDENCE/cat.txt"
     python3 -B "$p/cat_paths.py" "$up/sbase/cat" "$WORK/cat" "$EVIDENCE/paths.json"
     python3 -B "$p/cat_large.py" "$WORK/cat" "$up/sbase/cat" | tee "$EVIDENCE/large.txt"
+    ;;
+sort)
+    prepare_sbase
+    make -C "$up/sbase" CC=clang CFLAGS=-O2 sort
+    clang -std=c11 -Wall -Wextra -Werror -I "$up/sbase" "$d/sort_representative.c" -o "$WORK/host-sort"
+    "$CLI" build --project "$p/text/project.toml" --entry linesort.run -o "$WORK/sort"
+    sha256sum "$up/sbase/sort" "$WORK/host-sort" "$WORK/sort" > "$EVIDENCE/sort.sha256"
+    python3 -B "$p/sort_key_checks.py" "$WORK/sort" "$up/sbase/sort" | tee "$EVIDENCE/sort-keys.txt"
+    python3 -B "$p/sort_numeric_checks.py" "$WORK/sort" "$up/sbase/sort" | tee "$EVIDENCE/sort-numeric.txt"
+    python3 -B "$p/sort_representative_checks.py" "$up/sbase/sort" "$WORK/sort" "$WORK/host-sort" "$EVIDENCE/sort.json"
     ;;
 ledger)
     python3 -B "$p/ledger_ratio_checks.py" "$CLI" | tee "$EVIDENCE/arithmetic.txt"
@@ -54,10 +72,15 @@ ledger)
     for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
+    mkdir -p "$WORK/previous"
+    "$CLI" build --project "$previous/text/project.toml" --entry ledger.run -o "$WORK/previous/ledger"
+    python3 -B "$d/record_costs.py" "$p" "$up" "$WORK/previous" "$WORK" "$WORK/ledger-costs" --ledger-prices
+    mkdir "$EVIDENCE/ledger-costs"
+    cp "$WORK/ledger-costs/"{checks,batch-a,batch-b}.json "$EVIDENCE/ledger-costs/"
     ;;
 csv)
     checkout xsv https://github.com/BurntSushi/xsv.git 2b4cbaa0eecf7b507a612632fe00289b1b358c15
-    (cd "$up/xsv" && cargo test --locked --no-run --test tests --target-dir "$WORK/xsv-target" \
+    (cd "$up/xsv" && cargo test --locked --release --no-run --test tests --target-dir "$WORK/xsv-target" \
         --message-format=json > "$WORK/xsv-build.jsonl")
     "$CLI" build --project "$p/text/project.toml" --entry csvtool.run -o "$WORK/xsv"
     result=0
@@ -75,6 +98,10 @@ csv)
     for name in chunk_cases file_cases; do
         python3 -B "$d/xsv/$name.py" "$WORK/xsv" "$WORK/partition/reference" "$EVIDENCE/$name.json"
     done
+    "$CLI" build --project "$previous/text/project.toml" --entry csvtool.run -o "$WORK/previous-xsv"
+    python3 -B "$d/partition_costs.py" "$WORK/partition/reference" "$WORK/previous-xsv" "$WORK/xsv" "$WORK/xsv-costs"
+    mkdir "$EVIDENCE/xsv-costs"
+    cp "$WORK/xsv-costs/"{checks,batch-a,batch-b}.json "$EVIDENCE/xsv-costs/"
     ;;
 goawk|cron)
     # Reuse the existing Go archive digest and upstream pins. Only the
