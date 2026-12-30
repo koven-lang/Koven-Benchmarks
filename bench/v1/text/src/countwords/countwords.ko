@@ -69,7 +69,7 @@ public fun run(): Result<Unit, IoError> {
         var ascii = first >= 0 && first < 128
         i = i + width(first)
         var separator = 0
-        while (i < data.size) {
+        while (i < data.size && i - start < 65536) {
             val c = scalar(data, i)
             if (space(c)) {
                 separator = width(c)

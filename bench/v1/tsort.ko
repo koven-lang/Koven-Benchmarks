@@ -39,9 +39,6 @@ fun tokenize(data: Array<UByte>, inout tokens: MutableList<String>, inout names:
     }
 }
 
-// Borrow through a parameter to avoid both L0136 and a copy of each lookup key.
-fun lookup(ids: MutableMap<String, Int>, token: String): Int = ids[token] ?: -1
-
 fun usage(): Nothing {
     val message = stderr.write("usage: tsort [file]\n")
     if (message is Err) exitProcess(2)
@@ -208,8 +205,8 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
     var link = Array<Int>(m) { idx -> -1 }
     i = 0
     while (i < m) {
-        val a = lookup(ids, tokens[2*i])
-        val b = lookup(ids, tokens[2*i+1])
+        val a = ids[tokens[2*i]] ?: -1
+        val b = ids[tokens[2*i+1]] ?: -1
         vertex[i] = a
         link[i] = incoming[b]
         incoming[b] = i

@@ -134,16 +134,12 @@ class Listing(var first: Boolean, var failed: Boolean) {
             if (scan.error.kind == IoErrorKind.NotFound) return this.skip(file," does not exist")
             return Err(scan.error)
         }
-        return this.lookup(file,name,scan.success,test,follow)
-    }
-
-    inout fun lookup(file: String, name: String, entries: Array<DirectoryEntry>, test: Boolean, follow: Boolean): Result<Unit,IoError> {
         val endings = suffixes()
         var j = -1
         while (j < endings.size) {
             val tail = if (j < 0) "" else endings[j].clone()
             val wanted = name+tail
-            for (entry in entries) {
+            for (entry in scan.success) {
                 if (entry.name != wanted) continue
                 val path = file+tail
                 if (entry.kind == DirectoryEntryKind.Directory) return this.skip(path," is a directory")
