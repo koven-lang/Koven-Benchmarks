@@ -2,7 +2,15 @@
 
 用真实程序检查 Koven 能否表达原版逻辑、哪些写法需要绕路，以及行为对齐后的运行成本。
 [程序目录](bench/v1/README.md)覆盖 14 个领域的 28 个目标，共用 24 个构建入口。部分目标仅实现原版的一个子集。
-[核查增量](bench/v1/coverage.md)记录已测范围和差异。[对照与计时](bench/drivers/README.md)列出直接使用本仓源码的运行方法。
+[逐程序推进清单](bench/v1/checklist.md)列出下一项验收条件。[核查增量](bench/v1/coverage.md)记录已测范围和差异。[对照与计时](bench/drivers/README.md)列出直接使用本仓源码的运行方法。
+
+## 原生 Linux 定向验证
+
+[GitHub Actions](.github/workflows/native.yml) 对主干和拆仓分支的相关 PR 检查合并候选，记录 head、base、
+实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、Kilo、
+Ledger 和 xsv。各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
+[上游构建](scripts/build_references.sh)和[执行脚本](scripts/native_checks.sh)使用临时目录，依赖网络获取固定版本。
+通过表示符合各驱动的断言，已知差异见[复核记录](bench/v1/coverage.md)。
 
 ## 快速验证
 
@@ -16,7 +24,7 @@ python3 -B scripts/smoke.py "$CLI"
 
 脚本在临时目录构建 cat 和 tsort，核对二进制标准输入、标准输出、诊断及文件输出。不下载依赖，也不向源码目录写入结果。
 
-## 复跑 Ledger 交易配对
+## 复跑 Ledger 批次估值与交易配对
 
 `LEDGER` 指向原版可执行文件，`UPSTREAM` 指向对应的 [Ledger 源码检出目录](https://github.com/ledger/ledger/tree/81c26c7b97cb511a5d274dd4017a289ef820877b)。
 驱动读取上游测试文件，校验输入摘要，再比较退出码、标准输出和错误流。原版未启用 Python 绑定时会明确列出跳过的一项。
@@ -25,6 +33,9 @@ python3 -B scripts/smoke.py "$CLI"
 work=$(mktemp -d)
 p=bench/v1
 "$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/ledger"
+python3 -B "$p/ledger_fuzzy_checks.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/lot-prices.json"
+python3 -B "$p/ledger_value_lot_checks.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/lot-values.json"
+python3 -B "$p/ledger_lot_inventory.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/inventory.json"
 python3 -B "$p/ledger_matching.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/matching.json"
 python3 -B "$p/ledger_match_amounts.py" "$work/ledger" "$LEDGER" "$work/amounts.json"
 python3 -B "$p/ledger_match_sessions.py" "$work/ledger" "$LEDGER" "$work/sessions.json"

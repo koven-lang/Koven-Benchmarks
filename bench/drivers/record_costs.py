@@ -132,6 +132,35 @@ def period_workloads():
         yield "awk-" + name, "goawk", ['{ print match($1,$2), RLENGTH }', name + ".txt"], data
 
 
+def price_workloads():
+    # One terminating and one recurring per-second rate. Reject a short
+    # approximation before timing, even when the promoted column matches.
+    for key, cost in (("exact", "$-36"), ("repeating", "$-60")):
+        data = f"2024/01/01 Exchange\n    Stock    1h\n    Bank    {cost}\n\n" * 64
+        args = ["--args-only", "--columns=80", "--now=2024/02/01", "reg", "Stock",
+                "--lots", "--format", "%(amount)|%t\\n", "-f", key+".dat"]
+        yield key, "ledger", args, data.encode()
+    # Keep one previously correct expression as a cost control. The old
+    # program must match the oracle to enter the timing schedule.
+    for key, units, payment, expr in (
+        ("price-control", "1h", "$-60", "abs(-lot_price)"),
+        ("price-promote", "60m", "$-1", "lot_price * 60"),
+        ("price-wide", "0.00000001 BTC", "$-10000", "(lot_price + $1) / 7"),
+        ("price-fixed", "1 DEF {=$0.123456789123}", "", "lot_price * 3"),
+    ):
+        data = f"2024/01/01 Exchange\n    Stock    {units}\n    Bank    {payment}\n\n" * 64
+        args = ["--args-only", "--columns=80", "--now=2024/02/01", "reg", "Stock",
+                "--lots", "--format", "%(" + expr + ")\\n", "-f", key+".dat"]
+        yield key, "ledger", args, data.encode()
+    # Start and end with the same bytes. Reading back the halfway value
+    # prevents a writer that skips the whole loop from passing validation.
+    script = ('BEGIN { for (i=0;i<300;i++) { print i > ARGV[1]; '
+              'if (close(ARGV[1]) != 0) exit 1; '
+              'if (i == 149) { if ((getline v < ARGV[1]) != 1 || v != i) exit 1; '
+              'if (close(ARGV[1]) != 0) exit 1 } }; print i }')
+    yield "reopen", "goawk", [script, "existing"], b"299\n"
+
+
 def input_cases():
     yield "cat-text", "cat", ["text"], b"hello\r\n\0" * 32768
     yield "cat-binary", "cat", ["binary"], bytes(range(256)) * 1024
@@ -214,6 +243,9 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
                      stdin_path=root/redirected if redirected else None)
         if not row['ok']:
             raise ValueError((key, side, turn, row))
+        # A later invocation would overwrite an incorrect final write.
+        if key == "reopen" and sha256_file(root / checks[key]["argv"][-1]) != checks[key]["input"]:
+            raise ValueError(("unexpected output file", key, side, turn))
         for stream in ('stdout', 'stderr'):
             del row[stream+'_b64']
         samples.append(dict(case=key, side=side, turn=turn, **row))
@@ -226,7 +258,10 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
             rows = [s for s in samples if s['case'] == key and s['side'] == side]
             if posix:
                 metrics = run_metrics(rows)
-                metrics["input_MB_s"] = check["size"] / (1000 * metrics["wall_ms"]["median"])
+                if key == "reopen":
+                    metrics["opens_per_second"] = 300000 / metrics["wall_ms"]["median"]
+                else:
+                    metrics["input_MB_s"] = check["size"] / (1000 * metrics["wall_ms"]["median"])
                 stats[key][side] = metrics
                 continue
             if [s['turn'] for s in rows] != list(range(MIN_ROUNDS + 1)):
@@ -237,10 +272,12 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
     return dict(stats=stats, samples=samples)
 
 
-def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False):
+def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False):
     sys.path.insert(0, str(replay))
-    balanced = bool(gnu_wc or streams or terminal or period)
-    if period:
+    balanced = bool(gnu_wc or streams or terminal or period or prices)
+    if prices:
+        tools, workloads = ("ledger", "goawk"), price_workloads()
+    elif period:
         tools, workloads = ("ledger", "goawk"), period_workloads()
     elif terminal:
         tools, workloads = ("ledger",), terminal_workloads()
@@ -302,6 +339,7 @@ if __name__ == '__main__':
     groups.add_argument("--streams", action="store_true", help="redirect matched files to tsort and countwords")
     groups.add_argument("--terminal", action="store_true", help="measure Ledger valuation and cutoff")
     groups.add_argument("--period", action="store_true", help="measure Ledger periods and GoAWK patterns")
+    groups.add_argument("--prices", action="store_true", help="measure Ledger implicit prices and GoAWK file reopens")
     args = parser.parse_args()
     main(args.replay.resolve(), args.upstream.resolve(), args.previous.resolve(),
-         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period)
+         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices)

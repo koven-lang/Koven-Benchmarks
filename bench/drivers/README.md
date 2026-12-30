@@ -49,29 +49,105 @@ Ledger 的 `WORK` 下应有 `upstream/ledger` 81c26c7b 和 `upstream/bin/ledger`
 
 ```sh
 python3 -B "$d/posting_reports.py" "$WORK" "$CLI" "$p" "$work/posting"
+python3 -B "$p/ledger_ratio_checks.py" "$CLI"
+"$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/ledger"
+python3 -B "$p/ledger_price_checks.py" --totals "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/totals.json"
+python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/expressions.json"
 ```
 
 历史对照 `ledger_delta.py --reports` 要求旧版严格符合 #997 的 116 条通过记录摘要。
 按[原配方](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/README.md#定向复跑-ledger-与-wc)
 用 `stage.py --before-reports` 准备旧版，确保两侧源码不同，驱动、测试输入、夹具、编译器和参考程序一致。
 
+## sort 同值代表行
+
+令 `UP/sbase` 含 `52f075d1` 的源码和已构建的 `sort`。只复制排序入口所需的包和数值转换文件。
+
+```sh
+mkdir -p "$work/text/src/numbers"
+cp "$p/text/project.toml" "$work/text/"
+for pkg in linesort pattern runes wire; do cp -R "$p/text/src/$pkg" "$work/text/src/"; done
+cp "$p/text/src/numbers/number.ko" "$p/text/src/numbers/parse.ko" "$work/text/src/numbers/"
+"$CLI" build --project "$work/text/project.toml" --entry linesort.run -o "$work/sort"
+cc -std=c11 -I "$UP/sbase" "$d/sort_representative.c" -o "$work/host-sort"
+python3 -B "$p/sort_numeric_checks.py" "$work/sort" "$UP/sbase/sort"
+python3 -B "$p/sort_representative_checks.py" "$UP/sbase/sort" "$work/sort" "$work/host-sort" "$work/representatives.json"
+```
+
+[同值对照](../v1/coverage.md#sort-同值代表行复查)按输入顺序记录从零开始的行号。
+脚本正常结束表示选行符合探针或稳定排序的预期，严格匹配数看 `same representative` 和各项 `exact`。
+
+## 队列和存储的定向验收
+
+队列回放使用本机回环端口。令 `WORK` 为已有输入根目录，包含 `upstream/beanstalkd` 25085c5f 的源码和同名可执行程序、
+`extended/legacy-bin/real-1.4.6` 历史写入器。小写 `work` 为本轮新建的空结果目录。
+`crash.py` 向自己启动的临时写入进程发送 SIGKILL，重启时两端各读独立副本。
+`current_costs.py` 只依赖当前 network 源码及工具链，可单独运行，不要求旧版编译器或开启套接字。
+
+```sh
+python3 -B "$d/wal/crash.py" "$CLI" "$WORK" "$work/crash"
+python3 -B "$d/wal/generations.py" "$CLI" "$WORK" "$work/generations"
+python3 -B "$d/wal/current_costs.py" "$CLI" "$p" "$work/wal-costs"
+```
+
+C 原测保留原版断言。锁定版本的 `binlog_v5` 在重启后仍期望未加引号的管道名，现代参考程序和 Koven 都带引号，
+所以第一条命令当前会返回失败。第二条只在临时副本里改重启后的两处引号，回执标为 `compat-quoted-v5-restart`，单独运行。
+省略 `--compiler` 时沿用冻结编译器门禁，本地编译器模式只记录二进制摘要。
+
+```sh
+python3 -B "$p/queue_cases.py" "$WORK" '^binlog_' --compiler "$CLI" --out "$work"
+python3 -B "$p/queue_cases.py" "$WORK" '^binlog_v5$' --quoted-v5 --compiler "$CLI" --out "$work"
+```
+
+bbolt 使用 `UP/bbolt` eeed89ec 和同一版本的 `UP/bin/bbolt`。原版夹具在临时目录中做回滚、提交和跨提交快照，
+父进程分别在提交前和提交返回后终止专用写入进程。两个 CLI 读取同一组关闭后的文件。最后一条为独立的 Go 桥接测试。
+
+```sh
+"$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$work/info"
+go -C "$UP/bbolt" build -mod=readonly -buildvcs=false -o "$work/create-tx" "$p/fixtures/bbolt/transactions.go"
+python3 -B "$p/bolt_transactions.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" > "$work/transactions.json"
+python3 -B "$p/bolt_upstream.py" "$UP/bbolt" "$work/info" "$work/bridge.json"
+```
+
+上面的 LevelDB 驱动也会执行 [两份 WAL 的重启测试](../v1/level_restart.py)，使用真实原版生成的数据库和第二份日志，
+首份日志由 Koven 生成并与原生字节比对。只合成带正确校验和的 VersionEdit，覆盖 32 位与 64 位变长整数边界。
+
 ## 同输入计时
 
 先核对退出码、输出、诊断和副作用，再查看每组实际参与计时的版本与样本。
 `UP` 是上游构建目录，`PREVIOUS` 和 `CURRENT` 是两版已构建的程序目录。
 流对照要求两份目录都含 `tsort`、`countwords`，上游提供 `sbase/tsort`、`bin/countwords`。
+隐式报价和重复打开文件的对照要求三方都有 `ledger` 和 `goawk`。每组 Ledger 检查 64 笔原始秒价及显示列，或等量的价格表达式，包括换算、超大单价和固定成本，另验 300 次打开、写入和关闭的中间值和最终文件内容。结果不符的旧版不计时。
 矩阵对照使用 clang、`plb2` 1181b3b8 和 `bin/matmul`，直接构建当前源码。
 
 ```sh
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/streams" --streams
+python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices" --prices
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
 
 - `record_costs.py --help` 列出其他组。默认组需要 jq、rg 和 LevelDB。
 - `compare.py FROZEN CLI OUTPUT` 对照旧编译器的替代写法、新编译器的替代写法和直接写法。
   `recheck.py CLI P OUTPUT` 使用本仓 `bench/v1/repro` 的历史预期，遇到差异即停止。
-- `replay_costs.py`、`codec_costs.py` 和 `wal/` 需要相应旧版二进制、原有行为或特定源码结构。
-  例如 WAL 插桩依赖仍采用整段写的旧版，不能用当前源码冒充旧版。
+- `replay_costs.py`、`codec_costs.py` 和 `wal/` 下的历史对照需要相应旧版二进制、原有行为或特定源码结构。
+  例如 WAL 整段写对照依赖仍采用整段写的旧版，不能用当前源码冒充旧版。
   [原始配方](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/README.md)
   中的历史导出和 [program_costs.py](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/program_costs.py)
   依赖冻结 Git 对象、补丁阶段或编译器所有权检查，按原提交复现。本仓无需应用历史补丁。
+
+## 实时字节与长输入
+
+上方 `clox/run.sh` 同时构建文本、录制与实时转接入口。[转接](clox/byte_stream.py)只做传输。
+[同输入回放](clox/recording.py)保留原生差异，[生命周期检查](clox/lifetime.py)核对实时提示符、跨包字节与存活值。
+xsv 的 [文件差分](xsv/file_cases.py)同时报告上游逐字节一致数和预置文件保护数。
+[分块与分区](xsv/chunk_cases.py)单独检查首个文件写入超限后的其余输出。文件大小限制只作用于测试子进程。
+
+以下命令分别演示实时转接和复跑 countwords。`UP` 包含 countwords 检出目录和 `bin/countwords`。
+最后一条是严格对照，当前已知差异会令其退出 1，详见[边界记录](../v1/coverage.md#countwords-词长与描述符)。
+
+```sh
+printf 'print 7;' | python3 -B "$d/clox/byte_stream.py" "$work/clox/bin/stream"
+"$CLI" build --project "$p/text/project.toml" --entry countwords.run -o "$work/countwords"
+python3 -B "$p/countwords_checks.py" "$work/countwords" "$UP" --corpus
+python3 -B "$p/countwords_checks.py" "$work/countwords" "$UP" --limits --memory
+```
