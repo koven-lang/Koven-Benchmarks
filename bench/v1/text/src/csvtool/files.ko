@@ -1,31 +1,27 @@
 package csvtool
 import koven.io.*
 import koven.text.*
+import runes.intervalOffset
+import runes.properties
+import wire.asBytes
+import wire.byteSize
+import wire.markedText
 
 // The V1 Directory API lists entries but cannot make a directory. --paths
 // exposes only the computed destinations for the optional host adapter.
-fun filename(pattern: String, name: String): String {
-    val parts = pattern.split("{}")
-    return when (parts) {
-        is Ok -> {
-            if (parts.success.size != 2) die("Expected one {} in filename")
-            val a = itemArray(parts.success,0)
-            val b = itemArray(parts.success,1)
-            val s = a + name + b
-            if (s.startsWith("/") || ("/" + s + "/").contains("/../") || s.contains("\n") || s.contains("\r")) die("Invalid filename")
-            s
-        }
-        is Err -> die("Invalid filename")
-    }
+fun filename(pattern: Array<String>, name: String): String {
+    val s = pattern[0] + name + pattern[1]
+    if (s.startsWith("/") || ("/" + s + "/").contains("/../") || s.contains("\n") || s.contains("\r")) die("Invalid filename")
+    return s
 }
 
-fun itemArray(a: Array<String>, i: Int): String = a[i].clone()
-
-fun safe(s: String): String {
+// Group by raw bytes, including incomplete UTF-8 prefixes. Only filenames
+// discard non-word scalars and isolated bytes, before collision handling.
+fun safe(s: String, ranges: Array<Int>): String {
     val name = buildString { b ->
         for (c in s.toCharArray()) {
-            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                (c >= 'a' && c <= 'z') || c == '_' || c.code >= 128) b.append(c)
+            val at = intervalOffset(ranges,c.code,3)
+            if (at >= 0 && (ranges[at+2] and 8) != 0) b.append(c)
         }
     }
     return if (name == "") "empty" else name
@@ -33,40 +29,54 @@ fun safe(s: String): String {
 
 fun prefix(s: String, n: Int): String {
     if (n >= s.byteLength()) return s.clone()
-    val a = s.toCharArray()
-    return buildString { b ->
-        var i = 0
-        while (i < n && i < a.size) {
-            b.append(a[i])
-            i = i + 1
-        }
-    }
+    val data = asBytes(s)
+    if (n >= data.size) return s.clone()
+    return markedText(Array<UByte>(n) { i -> data[i] })
 }
 
-fun group(t: Table, start: Int, links: Array<Int>, first: Int): String {
+fun group(t: Table, start: Int, links: Array<Int>, first: Int, path: String, chunk: Int): String {
+    val delim = joinDelimiter(path)
     val n = t.cols(0)
     return buildString { b ->
         if (first == 1) {
-            b.append(row(t,0,n))
+            b.append(if (n == 0) "\"\"" else joinRow(t,0,delim,n))
             b.append('\n')
         }
-        var r = start
+        // byte_headers() leaves the reader at record 1 even with -n.
+        // Only a real seek resets BOM handling and can expose a quoted field.
+        val seek = chunk > 0 && start > 1 && t.offsets[start].reset
+        if (seek) appendSeek(&b,t,start,chunk.toULong(),delim,path)
+        var r = if (seek) -1 else start
         while (r >= 0) {
-            b.append(row(t,r,n))
+            b.append(joinRow(t,r,delim,n))
             b.append('\n')
             r = links[r]
         }
     }
 }
 
-fun distribute(t: Table, o: Options): Result<Unit, IoError> {
+fun distribute(input: String, o: Options): Result<Unit, IoError> {
     val byKey = o.cmd == "partition"
+    val parts = o.option("--filename","{}.csv").split("{}")
+    if (parts is Err) die("Invalid filename")
+    val pattern = parts.success
+    if (pattern.size != 2) die("The --filename argument must contain one '{}'.")
     val size = o.amount("--size", 500)
-    if (size == 0) die("Expected positive chunk size")
+    if (size == 0) die("--size must be greater than 0.")
     val first = o.first()
-    val col = if (byKey) column(t, o.file(0), first, 0) else 0
+    val t = load(input,o)
+    var indexed = false
+    if (!byKey) {
+        val index = readIndex(input,true)
+        if (index.size > 0) {
+            val count = indexValue(index,index.size-8)
+            if (count <= first.toULong()) return stdout.flush()
+            if (count != t.rows().toULong()) die("The CSV file was modified after the index file. Please re-create the index.")
+            indexed = true
+        }
+    }
+    val col = if (byKey) partitionColumn(t, o.file(0), first) else 0
     val dir = o.file(if (byKey) 1 else 0)
-    val pattern = o.option("--filename", "{}.csv")
     val limit = o.amount("--prefix-length", 2147483647)
     var paths: MutableList<String> = mutableListOf()
     var heads: MutableList<Int> = mutableListOf()
@@ -76,17 +86,33 @@ fun distribute(t: Table, o: Options): Result<Unit, IoError> {
     var next = Array<Int>(t.rows()) { i -> -1 }
     var suffix = 1
     var i = first
-    while (i < t.rows()) {
+    val ranges = if (byKey) properties() else Array<Int>(0) { i -> 0 }
+    val lastRow = t.rows()-1
+    val bad = lastRow > 0 && t.cols(lastRow) != t.cols(0)
+    val end = if (bad) lastRow else t.rows()
+    // Sequential split opens its first file even without any data records.
+    if (!byKey && first >= end) {
+        paths.add(filename(pattern,"0"))
+        heads.add(-1)
+    }
+    var blocked = false
+    while (i < end) {
         val k = if (byKey) prefix(t.get(i,col),limit) else "${((i-first)/size)*size}"
         val groupId = groups[k] ?: -1
         if (groupId < 0) {
-            val base = safe(k)
+            val base = if (byKey) safe(k,ranges) else k.clone()
             var name = base.clone()
             while (used.contains(name)) {
                 name = base + "_${suffix}"
                 suffix = suffix + 1
             }
             val file = filename(pattern,name)
+            // Stop at a directory collision in input order. Probe read-only:
+            // an earlier write may fail before a later file should be opened.
+            if (byKey && !o.has("--paths") && isDirectory(dir + "/" + file)) {
+                blocked = true
+                break
+            }
             used[name] = 1
             paths.add(file)
             heads.add(i)
@@ -99,12 +125,30 @@ fun distribute(t: Table, o: Options): Result<Unit, IoError> {
         }
         i = i + 1
     }
+    // No mtime in V1. Check every indexed destination before the first
+    // write, including later chunks that could otherwise be overwritten.
+    if (indexed && !o.has("--paths")) {
+        for (name in paths) {
+            val probe = File.readBytes(dir + "/" + name,0)
+            if (probe is Ok || probe.error.kind != IoErrorKind.NotFound)
+                die("Cannot verify index freshness before overwriting output.")
+        }
+    }
     var j = 0
     while (j < paths.size) {
-        val name = paths[j].clone()
-        if (o.has("--paths")) println(dir + "/" + name)
-        else File.writeText(dir + "/" + name, group(t,heads[j],next,first))?
+        val path = dir + "/" + paths[j]
+        if (o.has("--paths")) println(path)
+        else {
+            val data = group(t,heads[j],next,first,path,if (indexed) size else 0)
+            if (byteSize(data) == data.byteLength()) File.writeText(path,data)?
+            else File.writeBytes(path,asBytes(data))?
+        }
         j = j + 1
+    }
+    if (blocked) die("Is a directory (os error 21)")
+    if (bad && !o.has("--paths")) {
+        val pos = t.offsets[lastRow]
+        die(lengthMessage(lastRow,pos.line,pos.offset,t.cols(lastRow),t.cols(0)))
     }
     return stdout.flush()
 }
@@ -155,14 +199,23 @@ fun indexedCount(path: String, o: Options): Int {
     return -1
 }
 
+fun isDirectory(path: String): Boolean {
+    val entries = Directory.list(path,0)
+    return entries is Ok || entries.error.kind == IoErrorKind.LimitExceeded
+}
+
 // Only explicit files have an automatic sidecar. The last big-endian u64
 // counts records. Validate a seek only if the requested range is nonempty.
-fun sliceIndex(path: String): Array<UByte> {
+fun readIndex(path: String, writing: Boolean): Array<UByte> {
     if (path != "-") {
         val file = File.readBytes(path+".idx",67108864)
         if (file is Ok) {
             if (file.success.size < 8) die("Invalid argument (os error 22)")
             return file.success
+        }
+        if (writing && file.error.kind != IoErrorKind.NotFound) {
+            if (isDirectory(path+".idx")) die("Is a directory (os error 21)")
+            die(file.error.description)
         }
         if (file.error.kind == IoErrorKind.LimitExceeded) die(file.error.description)
     }

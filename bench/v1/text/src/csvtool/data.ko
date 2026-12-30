@@ -42,12 +42,12 @@ fun readRows(text: String, delim: Char, flexible: Boolean, quote: Char, escape: 
 // A nonzero start seeks to a single indexed record. A BOM may reveal
 // a quoted field spanning multiple physical lines, so scan the actual source.
 fun scanRows(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean, from: Int): Table {
-    return scanFrom(a,delim,flexible,quote,escape,deferLength,from,from > 0)
+    return scanFrom(a,delim,flexible,quote,escape,deferLength,from,if (from > 0) 1uL else 18446744073709551615uL)
 }
 
-// Join seeks to one record. An indexed slice keeps reading from the seek
+// Join seeks to one record. An indexed slice or split chunk reads from the seek
 // point, which may reveal a BOM and a previously unrecognized quoted field.
-fun scanFrom(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean, from: Int, firstOnly: Boolean): Table {
+fun scanFrom(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape: Int, deferLength: Boolean, from: Int, take: ULong): Table {
     var data: MutableList<String> = mutableListOf()
     var ends: MutableList<Int> = mutableListOf()
     var starts: MutableList<RowStart> = mutableListOf()
@@ -111,7 +111,7 @@ fun scanFrom(a: Array<Char>, delim: Char, flexible: Boolean, quote: Char, escape
             ends.add(data.size)
             // Keep the first malformed row so the consumer can report it
             // in read order after writing the preceding output.
-            if (firstOnly || unequal) break
+            if (ends.size.toULong() >= take || unequal) break
             startLine = line
             last = data.size
             offset = byte
@@ -151,7 +151,8 @@ fun joinDelimiter(path: String): String {
 
 fun loadRecords(path: String, o: Options, inout binary: Boolean): Table {
     val file = if (path == "-") "/dev/stdin" else path.clone()
-    val deferLength = o.cmd == "index" || o.cmd == "slice" || o.cmd == "join" || o.cmd == "flatten" || o.cmd == "frequency"
+    val deferLength = o.cmd == "index" || o.cmd == "slice" || o.cmd == "join" || o.cmd == "flatten" || o.cmd == "frequency" ||
+                      o.cmd == "partition" || o.cmd == "split"
     binary = deferLength
     val raw = binary || o.cmd == "select" || o.cmd == "count" ||
               o.cmd == "fmt" || o.cmd == "input" || o.cmd == "fixlengths" ||
@@ -165,8 +166,16 @@ fun loadRecords(path: String, o: Options, inout binary: Boolean): Table {
     return when (input) {
         is Ok -> readRows(input.success,delim,o.cmd == "slice" || o.cmd == "fixlengths" || o.cmd == "fmt",quote,escape,deferLength)
         is Err -> {
-            if (o.cmd == "slice" && input.error.kind == IoErrorKind.NotFound)
-                die("failed to open " + path + ": No such file or directory (os error 2)")
+            if (input.error.kind == IoErrorKind.NotFound) {
+                // An automatic sidecar opens the data file directly, before reading its trailer.
+                if ((o.cmd == "frequency" || o.cmd == "split") && path != "-") {
+                    val probe = File.readBytes(path+".idx",0)
+                    if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded)
+                        die("No such file or directory (os error 2)")
+                }
+                if (o.cmd == "slice" || o.cmd == "frequency" || o.cmd == "split" || o.cmd == "partition")
+                    die("failed to open " + path + ": No such file or directory (os error 2)")
+            }
             die(input.error.description)
         }
     }
