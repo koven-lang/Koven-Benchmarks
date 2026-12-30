@@ -16,6 +16,7 @@ for check in jq_file_checks jq_file_errors jq_atom_checks jq_escape_order jq_fil
              jq_diagnostics jq_literals jq_decimals jq_decimal_compare; do
     python3 -B "$P/$check.py" "$JQ_REF" "$PWD/jq" "receipts/$check.json"
 done
+python3 -B "$P/jq_program_name.py" "$JQ_REF" "$PWD/jq" receipts/jq_atom_checks.json receipts/jq_program_name.json
 python3 -B "$P/jq_numeric_upstream.py" "$JQ_SRC" "$JQ_REF" "$PWD/jq" "receipts/jq_numeric_upstream.json"
 python3 -B "$P/jq_entry_checks.py" "$JQ_SRC" "$JQ_REF" "$PWD/jq" "receipts/jq_entry_checks.json"
 python3 -B "$P/jq_order_checks.py" "$JQ_REF" "$PWD/jq" "receipts/jq_order_checks.json"

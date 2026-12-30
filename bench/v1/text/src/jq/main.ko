@@ -8,8 +8,10 @@ import runes.width
 import wire.quote
 import wire.markedText
 
-fun die(code: Int, message: String): Nothing {
-    val result = stderr.write("jq: "+message+"\n")
+fun die(code: Int, message: String): Nothing = diagnostic(code,"jq: "+message)
+
+fun diagnostic(code: Int, message: String): Nothing {
+    val result = stderr.write(message+"\n")
     if (result is Err) exitProcess(2)
     exitProcess(code)
 }
@@ -54,6 +56,9 @@ fun options(args: Array<String>, inout p: Pool): Options {
     var i = 0
     var more = true
     var filter = false
+    // V1 omits argv[0]. The host may pass its original spelling separately
+    // from the directory used by get_jq_origin.
+    var programName = "jq"
     var home = ""
     var explicit = false
     var colors = ""
@@ -71,6 +76,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
             val value = args[i].clone()
             i = i+1
             if (s == "--host-cwd") p.context.cwd = value.clone()
+            else if (s == "--host-program") programName = value.clone()
             else if (s == "--host-origin") p.context.executable = value.clone()
             else if (s == "--host-home") home = value.clone()
             else if (s == "--host-colors") colors = value.clone()
@@ -111,7 +117,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
         } else if (more && (s == "--arg" || s == "--argjson" || s == "--rawfile" || s == "--slurpfile")) {
             if (i+1 >= args.size) {
                 val kind = if (s == "--arg") "value" else if (s == "--argjson") "text" else "filename"
-                optionError(s+" takes two parameters (e.g. "+s+" varname "+kind+")")
+                optionError(programName,s+" takes two parameters (e.g. "+s+" varname "+kind+")")
             }
             val key = "$"+args[i]
             // Named options bind once. A shadowed argument consumes both
@@ -122,15 +128,15 @@ fun options(args: Array<String>, inout p: Pool): Options {
                 if (s == "--arg") v = p.str(value.clone())
                 else if (s == "--argjson") v = parseJson(&p,value)
                 else {
-                    val context = "Bad JSON in "+s+" "+args[i]+" "+value+": "
-                    val contents = readData(value,s,context)
+                    val context = programName+": Bad JSON in "+s+" "+args[i]+" "+value+": "
+                    val contents = readData(value,s,context,s == "--slurpfile")
                     if (s == "--rawfile") v = p.str(contents)
                     else {
                         val data = records(&p,contents,false,context)
                         v = p.array(data)
                     }
                 }
-                if (v < 0) optionError("invalid JSON text passed to "+s)
+                if (v < 0) optionError(programName,"invalid JSON text passed to "+s)
                 put(&labels,&values,args[i].clone(),v)
                 o.env = p.bind(o.env,key,v,-1,-1)
             }
@@ -172,7 +178,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
     // -f can follow its operand. Named options must finish parsing
     // before the program file is opened, including when it is stdin.
     if (o.flag("f") && !o.flag("X")) {
-        val program = readData(o.filter,"-f","")
+        val program = readData(o.filter,"-f",programName+": ",false)
         o.filter = program
     }
     if (!explicit && home != "" && !o.flag("X")) {
@@ -216,7 +222,7 @@ fun records(inout p: Pool, text: String, raw: Boolean, context: String): Mutable
         while (r.pos < chars.size) {
             val id = r.read(chars,&p,0)
             if (id < 0) {
-                if (slurpFile) die(2,context+fileProblem(chars,r.pos,r.reason))
+                if (slurpFile) diagnostic(2,context+fileProblem(chars,r.pos,r.reason))
                 die(5,"parse error: Invalid JSON")
             }
             data.add(id)
@@ -255,11 +261,13 @@ fun unicode(data: Array<UByte>, groupInvalid: Boolean): String {
     }
 }
 
-fun readData(path: String, option: String, context: String): String {
+fun readData(path: String, option: String, context: String, marked: Boolean): String {
     val contents = File.readBytes(path,67108864)
     return when (contents) {
         // Keep bytes reversible until Reader has validated and unescaped each string.
-        is Ok -> if (option == "--slurpfile") markedText(contents.success) else unicode(contents.success,option != "")
+        is Ok -> if (!marked) unicode(contents.success,option != "")
+                 else if (option == "") markedInput(contents.success)
+                 else markedText(contents.success)
         is Err -> {
             if (option == "") die(2,contents.error.description)
             val problem = when (contents.error.kind) {
@@ -268,7 +276,7 @@ fun readData(path: String, option: String, context: String): String {
                 IoErrorKind.Other -> fileFailure(path,contents.error.description)
                 else -> contents.error.description.clone()
             }
-            die(2,context+"Could not open "+path+": "+problem)
+            diagnostic(2,context+"Could not open "+path+": "+problem)
         }
     }
 }
@@ -290,7 +298,8 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
     val label = p.str(name)
     p.context.last = label
     // Only a positional input operand treats "-" as standard input.
-    val text = readData(if (file == "-") "/dev/stdin" else file.clone(),"","")
+    val marked = !o.flag("R") && !o.flag("Q") && !o.flag("T")
+    val text = readData(if (file == "-") "/dev/stdin" else file.clone(),"","",marked)
     if (o.flag("R")) {
         val total = lineCount(text.toCharArray())
         p.context.line = total
@@ -304,7 +313,7 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
                 record(&p,data.size,line)
             }
         }
-    } else framed(&p,text,o,&data)
+    } else framed(&p,text,o,&data,marked)
 }
 
 fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int> {

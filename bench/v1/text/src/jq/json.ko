@@ -243,6 +243,11 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
         // Never accept a parsed prefix such as the 1 in 1true.
         val begin = this.pos
         val id = this.atom(a,&p)
+        // jq passes numbers to a NUL-terminated decimal parser. Keywords
+        // still require an exact token length, and strings reject raw NUL.
+        if (id >= 0 && this.pos < a.size && a[this.pos].code == 0 && p.kind(id) == 3) {
+            while (this.pos < a.size && atomChar(a[this.pos])) { this.pos = this.pos+1 }
+        }
         if (id >= 0 && (this.pos == a.size || !atomChar(a[this.pos]))) return id
         while (this.pos < a.size && atomChar(a[this.pos])) { this.pos = this.pos+1 }
         val keyword = c == 't' || c == 'f' || (c == 'n' && begin+1 < this.pos && a[begin+1] == 'u')

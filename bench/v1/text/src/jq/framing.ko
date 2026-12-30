@@ -2,6 +2,7 @@ package jq
 import koven.text.*
 import koven.io.*
 import pattern.segment
+import wire.markedText
 
 fun location(chars: Array<Char>, at: Int): String {
     val line = lineAt(chars,at)
@@ -16,9 +17,34 @@ fun warning(o: Options, message: String): Unit {
     if (result is Err) die(2,"cannot write diagnostic")
 }
 
+// jq 1.7.1 reads positional JSON with fgets into a 4096-byte buffer.
+// Only chunks without LF use strlen. A later chunk is still input.
+fun markedInput(own data: Array<UByte>): String {
+    var bytes = data
+    var start = 0
+    var written = 0
+    var nul = -1
+    var i = 0
+    while (i < bytes.size) {
+        val byte = bytes[i]
+        if (byte.toInt() == 0 && nul < 0) nul = written
+        if (written < i) bytes[written] = byte
+        written = written+1
+        i = i+1
+        if (byte.toInt() == 10 || i-start == 4095 || i == bytes.size) {
+            if (byte.toInt() != 10 && nul >= 0) written = nul
+            start = i
+            nul = -1
+        }
+    }
+    if (written == bytes.size) return markedText(bytes)
+    val kept = bytes
+    return markedText(Array<UByte>(written) { j -> kept[j] })
+}
+
 // V1 reads a bounded file image. Emit the same leaf and closing records
 // after each complete JSON root, without claiming streaming memory usage.
-fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>): Unit {
+fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>, marked: Boolean): Unit {
     val chars = text.toCharArray()
     val seq = o.flag("Q")
     val total = lineCount(chars)
@@ -35,7 +61,7 @@ fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>
         var end = if (seq) pos else chars.size
         while (end < chars.size && chars[end].code != 30) { end = end+1 }
         val part = segment(chars,pos,end).toCharArray()
-        var reader = Reader(0,empty(),"",o.flag("E"),false)
+        var reader = Reader(0,empty(),"",o.flag("E"),marked)
         reader.skip(part)
         while (reader.pos < part.size) {
             val v = reader.read(part,&p,0)
@@ -46,7 +72,9 @@ fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>
                 } else {
                     val at = if (reader.pos < part.size) reader.pos+1 else part.size
                     val msg = if (reader.reason == "") "Unfinished JSON term at EOF" else reader.reason.clone()
-                    val problem = msg+location(chars,pos+at)
+                    // The marked reader already consumed the failing delimiter.
+                    // Keep its byte column, including invalid bytes before it.
+                    val problem = if (marked) fileProblem(chars,pos+reader.pos,reader.reason) else msg+location(chars,pos+at)
                     if (o.flag("E")) {
                         var path = empty()
                         append(&path,reader.path)
@@ -61,6 +89,12 @@ fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>
                     record(&p,data.size,total)
                 }
                 break
+            }
+            // jq checks the character that terminated a bare atom before
+            // emitting it. Let the reader diagnose illegal root delimiters.
+            if (marked && reader.pos < part.size && atomChar(part[reader.pos-1])) {
+                val next = part[reader.pos]
+                if (next == ']' || next == '}' || next == ',' || next == ':') continue
             }
             if (o.flag("T")) {
                 val prefix = p.array(empty())

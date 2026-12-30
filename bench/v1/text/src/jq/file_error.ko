@@ -3,8 +3,8 @@ import koven.text.*
 import wire.isByte
 import koven.io.*
 
-fun optionError(message: String): Nothing {
-    die(2,message+"\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq")
+fun optionError(program: String, message: String): Nothing {
+    diagnostic(2,program+": "+message+"\nUse "+program+" --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq")
 }
 
 // Count input bytes after the optional BOM. Invalid bytes are represented
