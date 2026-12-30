@@ -119,30 +119,43 @@ fun numeric(text: String): Double {
 
 class Bound(val field: Int, val character: Int, val flags: String)
 
+// Like C-locale strtol, leave the cursor in place if no digit follows
+// the optional whitespace and sign. End bounds accept zero, including -0.
+fun keyNumber(chars: Array<Char>, inout cursor: Int): Int {
+    var i = cursor
+    while (i < chars.size && (chars[i] == ' ' || (chars[i].code >= 9 && chars[i].code <= 13))) { i = i+1 }
+    val first = i
+    val negative = i < chars.size && chars[i] == '-'
+    if (negative || (i < chars.size && chars[i] == '+')) i = i+1
+    if (i == chars.size || !digit(chars[i])) return 0
+    while (i < chars.size && digit(chars[i])) { i = i+1 }
+    cursor = i
+    // sbase narrows a saturated LP64 strtol result to signed 32 bits.
+    // Koven's toInt checks its range, so interpret the low bits first.
+    val parsed = parseLong(segment(chars,first,i))
+    if (parsed is Err) return if (negative) 0 else -1
+    val low = parsed.success and 4294967295L
+    return (if (low > 2147483647L) low-4294967296L else low).toInt()
+}
+
 fun bound(spec: String, start: Boolean): Bound {
     val chars = spec.toCharArray()
     var i = 0
-    var column = 0
+    val column = keyNumber(chars,&i)
     var pos = 0
     var flags = ""
-    if (!start && spec.startsWith("-")) fail("sort: invalid end column in key definition",2)
-    while (i < chars.size && digit(chars[i])) {
-        if (column > 1000000) usage()
-        column = column * 10 + chars[i].code - 48
-        i = i + 1
-    }
-    if (start && column == 0) fail("sort: invalid start column in key definition", 2)
+    if (start && column < 1) fail("sort: invalid start column in key definition",2)
+    if (column < 0) fail("sort: invalid end column in key definition",2)
     if (i < chars.size && chars[i] == '.') {
-        i = i + 1
-        if (!start && i < chars.size && chars[i] == '-') fail("sort: invalid end character in key definition",2)
-        while (i < chars.size && digit(chars[i])) {
-            if (pos > 1000000) usage()
-            pos = pos * 10 + chars[i].code - 48
-            i = i + 1
-        }
-        if (start && pos == 0) fail("sort: invalid start character in key definition", 2)
+        i = i+1
+        pos = keyNumber(chars,&i)
+        if (start && pos < 1) fail("sort: invalid start character in key definition",2)
+        if (pos < 0) fail("sort: invalid end character in key definition",2)
     }
     while (i < chars.size) {
+        val c = chars[i]
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
+            fail("sort: invalid key definition",2)
         if (!"bdfinr".contains("${chars[i]}")) {
             if (start) fail("sort: invalid start flags in key definition",2)
             fail("sort: invalid end flags in key definition",2)
@@ -160,9 +173,9 @@ fun key(spec: String, global: String): Key {
     when (split) {
         is Ok -> {
             val fields = split.success
-            if (fields.size > 2) fail("sort: invalid key definition",2)
             val first = bound(fields[0], true)
             val last = if (fields.size > 1) bound(fields[1], false) else Bound(0, 0, "")
+            if (fields.size > 2) fail("sort: invalid key definition",2)
             val flags = global + first.flags + last.flags
             return Key(first,last,flags,global.contains("b"))
         }

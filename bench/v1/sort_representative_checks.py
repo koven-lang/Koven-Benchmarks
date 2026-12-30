@@ -25,6 +25,50 @@ def selected(executable, data, lines):
     return lines.index(out)
 
 
+def mixed_inputs():
+    yield "two-blocks", [b"0 a", b"0 b", b"0 c", b"0 d", b"1 e", b"1 f", b"1 g", b"1 h"]
+    for n in (7, 8, 9, 16, 31, 40, 41, 128, 512):
+        for pattern, keys in (("alternating", [i % 2 for i in range(n)]),
+                              ("blocks", [i * 3 // n - 1 for i in range(n)]),
+                              ("scattered", [(i * 5 % 7) - 3 for i in range(n)])):
+            # Different spellings have the same exact integral value.
+            rows = [f"{k}{('', '.0', 'e0')[i % 3]} row_{i}".encode() for i, k in enumerate(keys)]
+            yield f"{pattern}/{n}", rows
+            yield f"{pattern}-reversed/{n}", rows[::-1]
+
+
+def mixed(reference, candidate, probe):
+    results = {}
+    for label, rows in mixed_inputs():
+        data = b"".join(row+b"\n" for row in rows)
+        positions = {row: i for i, row in enumerate(rows)}
+        keys = [float(row.split()[0]) for row in rows]
+        if len(positions) != len(rows):
+            raise ValueError(("duplicate row", label))
+        for direction, flag in (("forward", "-nu"), ("reverse", "-nru")):
+            ordered = sorted(set(keys), reverse=direction == "reverse")
+            stable = [keys.index(key) for key in ordered]
+            p = subprocess.run([probe, direction, *rows], capture_output=True, check=True, timeout=5)
+            native = list(map(int, p.stdout.splitlines()))
+            if p.stderr or any(i < 0 or i >= len(rows) for i in native) or [keys[i] for i in native] != ordered:
+                raise ValueError(("invalid qsort result", label, direction, p))
+            selected_rows = []
+            for exe in (reference, candidate):
+                code, out, err = run(exe, [flag], data)
+                if code or err or not out.endswith(b"\n"):
+                    raise ValueError((label, flag, code, out, err))
+                selected_rows.append([positions[row] for row in out[:-1].split(b"\n")])
+            ref, actual = selected_rows
+            if ref != native or actual != stable:
+                raise ValueError((label, flag, ref, native, actual, stable))
+            results[label+"/"+direction] = dict(input=sha256(data).hexdigest(), flag=flag,
+                                                 qsort=native, first=stable, reference=ref,
+                                                 candidate=actual, exact=ref == actual)
+    if len(results) != 110:
+        raise ValueError("mixed-key inventory")
+    return results
+
+
 def check(original, candidate, probe, output):
     binaries = [original, candidate, probe]
     identities = [sha256(path.read_bytes()).hexdigest() for path in binaries]
@@ -47,9 +91,11 @@ def check(original, candidate, probe, output):
                            reference=ref, candidate=actual, exact=ref == actual)
         if ref != positions[n] or actual not in (0, ref):
             raise ValueError(('unexplained representative', name, cases[name]))
+    groups = mixed(original, candidate, probe)
     if len(cases) != 52 or identities != [sha256(path.read_bytes()).hexdigest() for path in binaries]:
         raise ValueError('inputs changed during replay')
-    output.write_text(json.dumps(dict(programs=identities, cases=cases), indent=2)+'\n')
+    output.write_text(json.dumps(dict(programs=identities, cases=cases, mixed=groups), indent=2)+'\n')
+    print('same representatives for mixed keys', sum(x['exact'] for x in groups.values()), '/', len(groups))
     print('same representative', sum(x['exact'] for x in cases.values()), '/', len(cases))
 
 
