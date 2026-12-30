@@ -44,11 +44,20 @@ def expressions():
 # pinned Go executable. Expect a bounded no-result response in Koven.
 EMPTY = ('1-0/1 * * * * * *', '5-1/2 * * * *', '0 5-1/2 * * *', '0 0 1 DEC-MAR/2 *')
 
+# A valid alternative in the same field must still produce three occurrences.
+MIXED = ('1-0/1,45 * * * * * *', '5-1/2,45 * * * *', '0 5-1/2,15 * * *', '0 0 1 DEC-MAR/2,JUN *')
+
 
 def result(exe, expr):
     proc = subprocess.run(['cronexpr', '-t', START, '-n', '3', expr], executable=exe.resolve(),
                           env={**os.environ, 'TZ': 'UTC'}, capture_output=True, timeout=3)
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def record(expr, expected, actual):
+    return dict(expr=expr, match=expected == actual, exits=[expected[0], actual[0]],
+                stdout=[sha256(r[1]).hexdigest() for r in (expected, actual)],
+                stderr=[sha256(r[2]).hexdigest() for r in (expected, actual)])
 
 
 def main(reference, candidate, output):
@@ -59,20 +68,32 @@ def main(reference, candidate, output):
         if (expected[0] not in (0, 1) or bool(expected[1]) != (expected[0] == 0)
                 or bool(expected[2]) != (expected[0] == 1)):
             raise ValueError((expr, expected))
-        rows.append(dict(expr=expr, match=expected == actual, exits=[expected[0], actual[0]],
-                         stdout=[sha256(r[1]).hexdigest() for r in (expected, actual)],
-                         stderr=[sha256(r[2]).hexdigest() for r in (expected, actual)]))
+        rows.append(record(expr, expected, actual))
     if len(rows) != 130 or len({r['expr'] for r in rows}) != 130 or sum(r['exits'][0] == 0 for r in rows) != 62:
         raise ValueError('unexpected field inventory')
+    guards, mixed = [], []
+    if len(EMPTY) != 4 or len(MIXED) != 4 or len(set(EMPTY + MIXED)) != 8:
+        raise ValueError('unexpected empty range inventory')
     for expr in EMPTY:
         header = f'# "{expr}" + "{START}" =\n'.encode()
         code, out, err = result(reference, expr)
+        actual = result(candidate, expr)
         if (code != 2 or out != header or not err.startswith(b'panic: runtime error: index out of range [0] with length 0\n')
-                or result(candidate, expr) != (0, header, b'')):
+                or actual != (0, header, b'')):
             raise ValueError(('unexpected empty range behavior', expr))
-    output.write_text(json.dumps(dict(cases=rows, empty=EMPTY), indent=2)+'\n')
-    print('fields', sum(r['match'] for r in rows), '/', len(rows), 'local guards', len(EMPTY))
-    return int(not all(r['match'] for r in rows))
+        # Only the panic headline is stable; stack frames contain addresses.
+        guards.append(dict(expr=expr, match=False, exits=[code, actual[0]],
+                           stdout=[sha256(stream).hexdigest() for stream in (out, actual[1])],
+                           stderr_first_line=[err.splitlines()[0].decode(), actual[2].decode()]))
+    for expr in MIXED:
+        expected = result(reference, expr)
+        if expected[0] or expected[2] or len(expected[1].splitlines()) != 4:
+            raise ValueError(('expected three occurrences', expr, expected))
+        mixed.append(record(expr, expected, result(candidate, expr)))
+    output.write_text(json.dumps(dict(cases=rows, empty=EMPTY, guards=guards, mixed=mixed), indent=2)+'\n')
+    print('fields', sum(r['match'] for r in rows), '/', len(rows), 'expected differences', len(guards),
+          'mixed', sum(r['match'] for r in mixed), '/', len(mixed))
+    return int(not all(r['match'] for r in rows + mixed))
 
 
 if __name__ == '__main__':
