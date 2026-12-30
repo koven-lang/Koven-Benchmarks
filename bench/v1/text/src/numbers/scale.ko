@@ -1,0 +1,25 @@
+package numbers
+import koven.text.*
+
+// Scale a nonnegative decimal without narrowing its coefficient to Long.
+// The small multiplier bound keeps digit*factor + 10*limb within Int.
+public fun scaledDecimal(raw: String, factor: Int, divisor: Int, places: Int): String? {
+    if (factor < 0 || factor > 10000000 || divisor <= 0 || places < 0 || places > 4096) return null
+    var num: MutableList<Int> = mutableListOf(0)
+    var den = productDigits(divisor.toLong(),1L)
+    var point = false
+    var digit = false
+    for (c in raw.toCharArray()) {
+        if (c == '.' && !point && digit) {
+            point = true
+            digit = false
+        } else {
+            if (c < '0' || c > '9') return null
+            multiply(&num,10,(c.code-48)*factor)
+            if (point) multiply(&den,10,0)
+            digit = true
+        }
+    }
+    if (!digit) return null
+    return ratioDigits(num,den,false,places)
+}

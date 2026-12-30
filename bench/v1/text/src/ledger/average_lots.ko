@@ -1,0 +1,256 @@
+package ledger
+import koven.text.*
+import koven.algorithms.*
+import numbers.weightedRatio
+
+// The entered precision participates in division even when trailing
+// zeroes disappear from the displayed lot price.
+fun averageDigits(p: Posting, o: Options): Int {
+    val raw = before(tradeText(p.raw)," @")
+    val scale = p.units.style.precision
+    if (raw.contains(" {")) {
+        val digits = settlementPrice(raw,o).style.precision
+        return if (raw.contains(" {{")) digits+scale+6 else digits
+    }
+    return p.weight.style.precision+scale+6+(if (p.raw.contains(" @@")) 0 else scale)
+}
+
+class AveragePart(val lot: Lot, val digits: Int)
+class AverageGroup(val unit: String, var quantity: Long, var cost: Long, var currency: String,
+                   var priced: Boolean, var fixed: Boolean, var day: String, var precision: Int, var scale: Int)
+
+fun averageGroup(unit: String): AverageGroup = AverageGroup(unit.clone(),0L,0L,"",false,true,"",0,0)
+
+fun averageLots(): AverageLots = AverageLots(mutableMapOf())
+
+// Quantities live in the caller's account or running balance. Only
+// immutable lot metadata is shared between independent projections.
+class AverageLots(var parts: MutableMap<String,AveragePart>) {
+    inout fun record(t: Transaction, p: Posting, o: Options): String {
+        val lot = details(t,p,o)
+        val key = annotated(p.units.symbol,lot,o,true)
+        if (!this.parts.contains(key)) {
+            if (lot.extra != "" || lot.formula != "") unsupported("average lot valuation")
+            val priced = lot.price.kind == 1
+            val digits = if (priced) averageDigits(p,o) else 0
+            this.parts[key.clone()] = AveragePart(lot,digits)
+        }
+        return key
+    }
+
+    borrow fun project(account: String, sums: MutableMap<String,Long>, book: Book, o: Options): Accounts {
+        return projectAverage(this.parts,account,sums,book,o)
+    }
+}
+
+fun projectAverage(parts: MutableMap<String,AveragePart>, account: String, sums: MutableMap<String,Long>,
+                   book: Book, o: Options): Accounts {
+    var keys: MutableList<String> = mutableListOf()
+    for ((key,part) in parts) {
+        if (sums.contains(code(account,key))) keys.add(key.clone())
+    }
+    keys.sort()
+    var output: MutableMap<String,Long> = mutableMapOf()
+    var symbols: MutableList<String> = mutableListOf()
+    var i = 0
+    while (i < keys.size) {
+        val symbol = before(keys[i],"\0")
+        var group = averageGroup(symbol)
+        while (i < keys.size && before(keys[i],"\0") == symbol) {
+            val key = keys[i].clone()
+            borrow val part = parts.requireValue(key)
+            val n = amountFor(sums,code(account,key))
+            if (group.priced && part.lot.price.kind == 1 && group.currency != part.lot.price.text) {
+                val context = totals(sums,keys,book.styles,account,0,o)
+                reportEvalError("While calling function 'averaged_lots "+context+"':\n")
+                if (o.has("--market"))
+                    reportEvalError("While calling function 'market (<#EXPR display_total>, <#EXPR value_date>, <#EXPR exchange>)':\n")
+                die("Adding amounts with different commodities: '"+group.currency+"' != '"+part.lot.price.text+"'")
+            }
+            averagePart(&group,part,n,amountFor(sums,averageScale(account,key)).toInt())
+            i = i+1
+        }
+        if (group.quantity == 0L) continue
+        val a = averageAmount(group,book.styles,o,book)
+        val key = code(account,a.symbol)
+        if (!output.contains(key)) symbols.add(a.symbol.clone())
+        add(&output,key,a.n)
+        val offset = offsetDigits(account,a.symbol)
+        if (sums.contains(offset) && amountFor(sums,key) == amountFor(output,key))
+            output[offset.clone()] = amountFor(sums,offset)
+    }
+    symbols.sort()
+    return Accounts(output,symbols)
+}
+
+// Cancel identical lots before deciding fixation. A cancelled component
+// still contributes its currency, date and precision to the average.
+fun averagePart(inout group: AverageGroup, part: AveragePart, n: Long, scale: Int): Unit {
+    group.quantity = checkedAdd(group.quantity,n)
+    if (scale > group.scale) group.scale = scale
+    val day = part.lot.day.clone()
+    if (day != "" && (group.day == "" || day < group.day)) group.day = day.clone()
+    if (n != 0L && !part.lot.fixed) group.fixed = false
+    if (part.lot.price.kind != 1) return
+    group.priced = true
+    group.currency = part.lot.price.text.clone()
+    val digits = part.digits+scale
+    if (digits > group.precision) group.precision = digits
+    val rate = part.lot.price.n
+    if ((n%1000000000L)*(rate%1000000000L)%1000000000L != 0L)
+        unsupported("average lot cost precision")
+    group.cost = checkedAdd(group.cost,multiply(n,rate))
+}
+
+fun averageAmount(group: AverageGroup, styles: MutableMap<String,Style>, o: Options, book: Book): Amount {
+    val unit = group.unit.clone()
+    val currency = group.currency.clone()
+    val base = quantity(group.quantity,unit,styles)
+    if (o.has("--market") && !primaryUnit(unit,book.rates) && !book.names.contains(code("no-market",unit))) {
+        if (group.priced && group.fixed) return quantity(group.cost,currency,styles)
+        val value = if (currency == "") marketValue(base,cutoff(o),book) else convert(base,currency,cutoff(o),book)
+        if (value.symbol != unit) return value
+    }
+    var label = ""
+    if (group.priced) {
+        val raw = weightedRatio(group.cost,1L,0L,1L,group.quantity,group.precision+group.scale+6)
+        if (raw == null) unsupported("average price precision")
+        val shown = priceLabel(raw,commodityName(currency,true),priceStyle(o.lotStyles,currency))
+        label = (if (group.fixed) " {=" else " {")+shown+"}"
+    }
+    if (group.day != "" && (o.has("--lot-dates") || o.has("--lots"))) {
+        val day = if (o.has("--date-format")) shortDate(group.day,o.opt("--date-format")) else group.day.clone()
+        label = label+" ["+day+"]"
+    }
+    if (label == "") return base
+    return Amount(code(unit,"\n"+label),group.quantity,base.style)
+}
+
+fun averageScale(account: String, key: String): String = code("\0average-scale"+account,key)
+
+// The price scale belongs to the lot, but the quantity scale belongs to
+// each account. A single implied payment keeps its written cost precision.
+fun addAverage(name: String, key: String, p: Posting, n: Long, o: Options,
+               inout sums: MutableMap<String,Long>, inout scalar: MutableMap<String,String>): Unit {
+    // A zero scalar disappears before the first transition
+    // to a balance. A cancelled balance component persists.
+    if (!scalar.contains(name)) scalar[name.clone()] = key.clone()
+    else {
+        val first = get(scalar,name)
+        if (first != "" && first != key) {
+            val previous = code(name,first)
+            if (amountFor(sums,previous) == 0L) {
+                val removed = sums.remove(previous) ?: 0L
+                val oldScale = sums.remove(averageScale(name,first)) ?: 0L
+                val oldPayment = sums.remove(offsetDigits(name,first)) ?: 0L
+                scalar[name.clone()] = key.clone()
+            } else scalar[name.clone()] = ""
+        }
+    }
+    val precision = averageScale(name,key)
+    val scale = p.units.style.precision.toLong()
+    if (scale > amountFor(sums,precision)) sums[precision] = scale
+    val payment = offsetDigits(name,key)
+    if (sums.contains(payment)) {
+        val removed = sums.remove(payment) ?: 0L
+    } else if (p.implied && !sums.contains(code(name,key)) && key == p.units.symbol &&
+               n%1000000000L != 0L && priceStyle(o.lotStyles,key).precision == 0) {
+        sums[payment] = scale
+    }
+    addFamily(&sums,name,key,n,false,o)
+}
+
+fun averageBalance(book: Book, o: Options): Unit {
+    if (o.has("--exchange") || o.has("--gain") || o.has("--basis") || o.has("--price") || o.has("--historical") ||
+        o.has("--immediate") || o.has("--dc") || o.has("--average") || o.has("--deviation") || o.has("--percent") ||
+        o.has("--amount") || o.has("--total") || o.has("--display") || o.has("--format") || o.has("--lots-actual") ||
+        o.has("lot-order") || o.has("--unrealized") || o.has("--inject") || o.has("--revalued-only") ||
+        o.has("--sort") || o.has("--round") || o.has("--unround") || o.has("--anon") || o.has("--time-report") ||
+        o.has("--prepend-format") || o.has("--append-format") || o.has("--bold-if") || o.has("--force-color") ||
+        book.values.size > 0 || repeating(o) || projects(o,book.rewrites))
+        unsupported("average lot report")
+    val depth = if (o.has("--collapse")) 1 else if (o.has("--depth")) integer(o.opt("--depth")) else 0
+    var lots = averageLots()
+    var sums: MutableMap<String,Long> = mutableMapOf()
+    var scalar: MutableMap<String,String> = mutableMapOf()
+    var seen: MutableMap<String,Int> = mutableMapOf()
+    for (e in book.entries) {
+        for (p in e.posts) {
+            if (!selected(e.transaction,p,o)) continue
+            val key = lots.record(e.transaction,p,o)
+            val n = if (o.has("--invert")) -p.units.n else p.units.n
+            var name = accountPath(p.account,depth)
+            seen[name.clone()] = 1
+            while (true) {
+                addAverage(name,key,p,n,o,&sums,&scalar)
+                if (name == "") break
+                if (!seen.contains(name)) seen[name.clone()] = 0
+                name = if (o.has("--flat")) "" else parent(name)
+            }
+        }
+    }
+    var names: MutableList<String> = mutableListOf()
+    for ((name,n) in seen) { names.add(name.clone()) }
+    names.sort()
+    var output: MutableMap<String,Long> = mutableMapOf()
+    var symbols: MutableList<String> = mutableListOf()
+    var units: MutableMap<String,Int> = mutableMapOf()
+    var styles: MutableMap<String,Style> = mutableMapOf()
+    var i = 0
+    while (i < names.size || (i == names.size && !o.has("--no-total") && names.size > 1)) {
+        val name = if (i == names.size) "" else names[i].clone()
+        val row = lots.project(name,sums,book,o)
+        for (key in row.units) {
+            if (!units.contains(key)) {
+                symbols.add(key.clone())
+                // A trade's cost is not a declaration of its currency.
+                val unit = before(key,"\0")
+                styles[unit.clone()] = priceStyle(o.lotStyles,unit)
+            }
+            units[key.clone()] = 1
+            output[code(name,key)] = amountFor(row.sums,code(name,key))
+            val payment = offsetDigits(name,key)
+            if (row.sums.contains(payment)) output[payment.clone()] = amountFor(row.sums,payment)
+        }
+        i = i+1
+    }
+    symbols.sort()
+    val latest: MutableMap<String,String> = mutableMapOf()
+    val shown = finishBalance(names,seen,latest,Accounts(output,symbols),styles,book.names,o,false,"")
+}
+
+// Average the running balance independently of each posting. Keep
+// distinct lots until cancellation, before stripping their dates.
+fun averageRegister(book: Book, o: Options): Unit {
+    for ((flag,value) in o.flags) {
+        if (flag == "--average-lot-prices" || flag == "--lot-dates" || flag == "--lot-prices" ||
+            flag == "--args-only" || flag == "--now" || flag == "position-date" || flag == "--columns" ||
+            flag == "--no-rounding" || flag == "--date-format" || flag == "--empty" || flag == "filter" || flag == "balance-lots" ||
+            flag == "--begin" || flag == "--end" || flag == "--cleared" || flag == "--uncleared" ||
+            flag == "--pending" || flag == "--actual" || flag == "--real") continue
+        unsupported("average register option "+flag)
+    }
+    var lots = averageLots()
+    var sums: MutableMap<String,Long> = mutableMapOf()
+    var scalar: MutableMap<String,String> = mutableMapOf()
+    var styles: MutableMap<String,Style> = mutableMapOf()
+    for (e in book.entries) {
+        var first = true
+        for (p in e.posts) {
+            if (!selected(e.transaction,p,o) || (p.units.n == 0L && !o.has("--empty"))) continue
+            val key = lots.record(e.transaction,p,o)
+            if (!styles.contains(p.units.symbol))
+                styles[p.units.symbol.clone()] = priceStyle(o.lotStyles,p.units.symbol)
+            var row: MutableMap<String,Long> = mutableMapOf()
+            var single: MutableMap<String,String> = mutableMapOf()
+            addAverage("",key,p,p.units.n,o,&row,&single)
+            addAverage("",key,p,p.units.n,o,&sums,&scalar)
+            val item = lots.project("",row,book,o)
+            val total = lots.project("",sums,book,o)
+            val money = totals(item.sums,item.units,styles,"",0,o)
+            val sum = totals(total.sums,total.units,styles,"",0,o)
+            registerLine(e.transaction,p,o,money,sum,sum,first,p.units.n < 0L,false)
+            first = false
+        }
+    }
+}

@@ -1,6 +1,7 @@
 package ledger
 import koven.text.*
 import koven.algorithms.*
+import numbers.weightedRatio
 
 class Quote(val day: String, val clock: String, val source: String, val target: String,
             val rate: Long, val basis: Long, val precision: Int, val seq: Int, val explicit: Boolean, val directed: Boolean)
@@ -95,18 +96,33 @@ fun conversionPrice(n: Long, q: Quote, forward: Boolean): Long {
 
 // Journal C declarations add a per-unit exchange edge dated 1970-01-01.
 // Built-in time units are converted separately and do not supply prices.
-fun conversionLine(raw: String, o: Options, inout prices: MutableList<Quote>, inout styles: MutableMap<String,Style>,
-                   inout conversions: MutableMap<String,Conversion>): Unit {
+fun conversionLine(raw: String, inout o: Options, inout prices: MutableList<Quote>, inout styles: MutableMap<String,Style>,
+                   inout conversions: MutableMap<String,Conversion>, inout scales: MutableMap<String,Int>): Unit {
     val text = before(raw,";").trim()
     if (!text.contains("=")) unsupported("commodity conversion")
     val source = amount(before(text,"=").trim(),"",o.has("--decimal-comma"))
     val target = amount(after(text,"=").trim(),"",o.has("--decimal-comma"))
     if (source.n <= 0L || target.n <= 0L || source.symbol == "" || target.symbol == "" ||
         source.symbol == target.symbol) unsupported("commodity conversion")
-    remember(&styles,source.symbol,source.style)
+    if (unitLotReport(o)) {
+        if (conversions.contains(source.symbol) || source.n >= target.n) unsupported("commodity unit ratio")
+        if (o.largerUnits.contains(target.symbol)) unsupported("multiple larger units")
+        o.largerUnits[target.symbol.clone()] = Conversion(target.n,copyAmount(source))
+        o.smallerUnits[source.symbol.clone()] = Conversion(source.n,copyAmount(target))
+        // A leading symbol in C does not force subsequent amounts into prefix notation.
+        val fmt = source.style
+        val style = Style(fmt.precision,false,fmt.spaced,fmt.grouped,fmt.comma)
+        remember(&styles,source.symbol,style)
+        remember(&styles,"\0quote"+source.symbol,style)
+        remember(&styles,"\0quote"+target.symbol,target.style)
+    } else remember(&styles,source.symbol,source.style)
     remember(&styles,target.symbol,target.style)
-    styles["\0converted"+target.symbol] = target.style
+    // A declared lot unit is a denomination, not a converted market quote.
+    if (!unitLotReport(o)) styles["\0converted"+target.symbol] = target.style
     styles["\0conversionSource"+source.symbol] = source.style
+    // The quantities in a conversion supply their own display styles.
+    scales[source.symbol.clone()] = 0
+    scales[target.symbol.clone()] = 0
     checkConversion(source,target,conversions)
     conversions[source.symbol.clone()] = Conversion(source.n,copyAmount(target))
     val seq = prices.size
@@ -140,17 +156,25 @@ fun reducedAmount(a: Amount, conversions: MutableMap<String,Conversion>): Amount
 
 // Reduce before balancing. A subsequent P quote cannot reprice a
 // quantity already expressed in its smaller unit.
-fun reducePosting(p: Posting, conversions: MutableMap<String,Conversion>): Posting {
-    if (p.raw.contains(" @") || p.raw.contains(" {") || p.raw.contains(" =")) unsupported("conversion with cost or assignment")
-    var a = copyAmount(p.units)
+fun reducePosting(p: Posting, conversions: MutableMap<String,Conversion>, o: Options): Posting {
+    val cost = hasTrade(p.raw) || p.raw.contains(" {")
+    if (p.raw.contains(" =") || (cost && (!unitLotReport(o) || (hasTrade(p.raw) && hasDetails(p.raw)))))
+        unsupported("conversion with cost or assignment")
+    val a = reduceAmount(p.units,conversions,unitLotReport(o))
+    val weight = if (cost) copyAmount(p.weight) else copyAmount(a)
+    return Posting(p.account.clone(),a,weight,p.note.clone(),p.raw.clone(),p.marker.clone(),
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+}
+
+fun reduceAmount(input: Amount, conversions: MutableMap<String,Conversion>, exact: Boolean): Amount {
+    var a = copyAmount(input)
     while (conversions.contains(a.symbol)) {
         val next = reducedAmount(a,conversions)
         if (next == null) break
         a = next
     }
-    val weight = copyAmount(a)
-    return Posting(p.account.clone(),a,weight,p.note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+    if (exact && conversions.contains(a.symbol)) unsupported("inexact commodity reduction")
+    return a
 }
 
 fun priceLine(raw: String, o: Options, inout prices: MutableList<Quote>, inout styles: MutableMap<String,Style>): Unit {
@@ -175,61 +199,102 @@ fun priceLine(raw: String, o: Options, inout prices: MutableList<Quote>, inout s
     // A basket expression does not establish a single currency style.
     if (!wantPrices(o) && quote.startsWith("(")) return
     val cost = amount(quote,"",o.has("--decimal-comma"))
-    remember(&styles,"\0quote"+cost.symbol,cost.style)
+    // A P directive supplies precision, not a posting's prefix or spacing.
+    val key = "\0quote"+cost.symbol
+    val old = priceStyle(styles,key)
+    if (cost.style.precision > old.precision) {
+        styles[key] = Style(cost.style.precision,old.prefix,old.spaced,old.grouped,old.comma)
+    }
     if (styles.contains("\0lotScale"+cost.symbol)) remember(&styles,cost.symbol,cost.style)
     val seq = prices.size
     prices.add(Quote(day,clock,unquote(source),cost.symbol.clone(),cost.n,1000000000L,cost.style.precision,seq,true,true))
 }
 
-// In journal order, the first decimal P price can supply a missing
-// precision even without valuation. Explicit amounts and formats win.
-fun registerPriceScale(prices: MutableList<Quote>, names: MutableMap<String,String>, inout styles: MutableMap<String,Style>): Unit {
-    var sources: MutableMap<String,Boolean> = mutableMapOf()
-    for (q in prices) {
-        if (!q.explicit) continue
-        sources[q.source.clone()] = true
-        val key = q.target.clone()
-        if (q.precision == 0 || sources.contains(key) ||
-            names.contains(code("format",key)) || names.contains(code("no-market",key))) continue
-        val prior = priceStyle(styles,key)
-        if (prior.precision == 0) styles[key] = Style(q.precision,prior.prefix,prior.spaced,prior.grouped,prior.comma)
+// Only the first decimal P price supplies a tentative scale. Once a
+// commodity is a price source or has an N directive, it is already known.
+fun rememberPriceScale(q: Quote, names: MutableMap<String,String>, inout scales: MutableMap<String,Int>): Unit {
+    if (!scales.contains(q.source)) scales[q.source.clone()] = 0
+    if (q.precision > 0 && !scales.contains(q.target) && !names.contains(code("no-market",q.target)))
+        scales[q.target.clone()] = q.precision
+}
+
+fun registerPriceScale(scales: MutableMap<String,Int>, names: MutableMap<String,String>, entries: MutableList<Entry>,
+                       inout styles: MutableMap<String,Style>): Unit {
+    var written: MutableMap<String,Style> = mutableMapOf()
+    for ((key,precision) in scales) {
+        if (precision == 0 || names.contains(code("format",key))) continue
+        // Only real quantities override the provisional scale. A lot cost
+        // or implied payment cannot establish a display format.
+        if (written.size == 0) {
+            for (entry in entries) { recordLotStyles(entry.posts,&written) }
+        }
+        val prior = priceStyle(written,key)
+        val digits = if (prior.precision == 0) precision else prior.precision
+        val style = Style(digits,prior.prefix,prior.spaced,prior.grouped,prior.comma)
+        styles["\0quote"+key] = style
+        styles[key.clone()] = style
     }
 }
 
-// A plain two-leg exchange implies its exact countervalue. Never round
-// a unit rate and multiply it back into the amount. The two balancing
-// groups infer independently, excluding informational postings.
+// For an implicit exchange, the rate is the ratio of group balances.
+// Keep that fraction until each posting's signed share is known.
+class PairBasis(val source: String, val units: Long, val cost: Amount)
+
 fun pairBasis(posts: MutableList<Posting>, virtual: Boolean, prices: MutableList<Quote>,
-              prior: MutableMap<String,Boolean>, inout cost: Amount): Int {
-    var head = -1
-    var first = -1
-    var last = -1
-    var index = -1
+              prior: MutableMap<String,Boolean>): PairBasis? {
+    var totals: MutableMap<String,Long> = mutableMapOf()
+    var styles: MutableMap<String,Style> = mutableMapOf()
+    var head = ""
+    var first = ""
     for (p in posts) {
-        index = index+1
         if (p.virtual != virtual || (virtual && !p.original.startsWith("["))) continue
-        if (p.implied || hasTrade(p.raw) || hasDetails(p.raw)) return -1
-        if (head == -1) head = index
-        if (p.units.n == 0L) continue
-        if (first == -1) first = index
-        else if (last == -1) last = index
-        else return -1
+        if (p.implied || hasTrade(p.raw) || hasDetails(p.raw) || p.units.symbol == "") return null
+        val key = p.units.symbol.clone()
+        if (totals.size == 0) {
+            head = key.clone()
+            // Reference the written hours/minutes before reduction to seconds.
+            if (key == "s" && (p.raw.endsWith("h") || p.raw.endsWith("m"))) head = ""
+        }
+        // Only a nonzero scalar enters the balance when the second
+        // commodity arrives. A cancelled transfer can delay that choice.
+        if (first == "" && totals.size == 1 && !totals.contains(key)) {
+            for ((unit,n) in totals) {
+                if (n != 0L) first = unit.clone()
+            }
+        }
+        add(&totals,key,p.units.n)
+        if (first == "" && totals.size > 1 && p.units.n != 0L) first = key.clone()
+        remember(&styles,key,p.units.style)
     }
-    if (last == -1) return -1
-    val left = copyAmount(posts[first].units)
-    val right = copyAmount(posts[last].units)
-    if (left.symbol == right.symbol || (left.n < 0L && right.n < 0L) || (left.n > 0L && right.n > 0L)) return -1
-    // A price source from a prior transaction takes precedence. Otherwise
-    // the first amount, even an explicit zero, chooses the exchange direction.
-    val a = prior.contains(left.symbol) || primaryUnit(left.symbol,prices)
-    val b = prior.contains(right.symbol) || primaryUnit(right.symbol,prices)
-    val reverse = posts[head].units.symbol == right.symbol
-    if ((a && !b) || (a == b && reverse)) {
-        cost = Amount(left.symbol.clone(),-left.n,left.style)
-        return last
+    var keys: MutableList<String> = mutableListOf()
+    for ((key,n) in totals) {
+        if (n != 0L) keys.add(key.clone())
     }
-    cost = Amount(right.symbol.clone(),-right.n,right.style)
-    return first
+    if (keys.size != 2) return null
+    keys.sort()
+    val left = keys[0].clone()
+    val right = keys[1].clone()
+    val x = amountFor(totals,left)
+    val y = amountFor(totals,right)
+    if ((x < 0L) == (y < 0L)) return null
+    val a = prior.contains(left) || primaryUnit(left,prices)
+    val b = prior.contains(right) || primaryUnit(right,prices)
+    val reverse = head == right || (head != left && first == right)
+    if ((a && !b) || (a == b && reverse))
+        return PairBasis(right,abs(y),quantity(abs(x),left,styles))
+    return PairBasis(left,abs(x),quantity(abs(y),right,styles))
+}
+
+fun exchangePosting(p: Posting, real: PairBasis?, virtual: PairBasis?): Posting? {
+    if (p.units.n == 0L || (p.virtual && !p.original.startsWith("["))) return null
+    if (p.virtual) return exchangeCost(p,virtual)
+    return exchangeCost(p,real)
+}
+
+fun exchangeCost(p: Posting, basis: PairBasis?): Posting? {
+    if (basis == null || p.units.symbol != basis.source) return null
+    val paid = applyRatio(p.units.n,basis.cost.n,basis.units)
+    return withWeight(p,Amount(basis.cost.symbol.clone(),paid,basis.cost.style))
 }
 
 fun inferredPrices(t: Transaction, posts: MutableList<Posting>, o: Options, inout prices: MutableList<Quote>): Unit {

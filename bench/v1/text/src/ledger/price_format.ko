@@ -1,0 +1,74 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// Ledger reads every expression in the format before evaluating the first
+// field. A later currency literal can raise the scale of an earlier field.
+// Inspect decimal tokens only. Do not evaluate branches or quoted text.
+fun priceDigits(key: String, inout units: MutableMap<String,Style>): Unit {
+    val a = key.toCharArray()
+    var i = 0
+    while (i < a.size) {
+        val c = a[i]
+        if (c == '"' || c == '\'' || c == '{' || c == '[') {
+            i = evalLiteralEnd("--format",a,i)
+            continue
+        }
+        if (!digit(c)) {
+            i = i+1
+            continue
+        }
+        val start = i
+        while (i < a.size && digit(a[i])) { i = i+1 }
+        if (i == a.size || a[i] != '.') continue
+        i = i+1
+        val point = i
+        while (i < a.size && digit(a[i])) { i = i+1 }
+        if (i == point) continue
+        // In $-1 the sign belongs to the quantity. A binary + or -
+        // before a suffix amount must not consume the previous operand.
+        val quantity = if (start >= 2 && a[start-1] == '-' && a[start-2] == '$') start-1 else start
+        var left = quantity
+        while (left > 0 && a[left-1] == ' ') { left = left-1 }
+        var prefix = left
+        while (prefix > 0 && evalBare(a[prefix-1])) { prefix = prefix-1 }
+        var right = i
+        while (right < a.size && a[right] == ' ') { right = right+1 }
+        var suffix = right
+        while (suffix < a.size && evalBare(a[suffix])) { suffix = suffix+1 }
+        val leading = left > prefix
+        val symbol = if (leading) segment(a,prefix,left) else segment(a,right,suffix)
+        if (symbol == "" || evalOperator(symbol) != "") continue
+        val spaced = if (leading) left != quantity else right != i
+        val old = units[symbol] ?: Style(0,true,false,false,false)
+        val digits = if (i-point > old.precision) i-point else old.precision
+        if (digits > 4096) unsupported("price display precision")
+        units[symbol] = Style(digits,old.prefix && leading,old.spaced || spaced,false,false)
+    }
+}
+
+fun formatUnits(fmt: String): MutableMap<String,Style> {
+    var units: MutableMap<String,Style> = mutableMapOf()
+    if (!fmt.contains("lot_price") || !fmt.contains(".")) return units
+    val a = fmt.toCharArray()
+    var i = 0
+    while (i+1 < a.size) {
+        if (a[i] == '%') {
+            val field = spec(a,i+1)
+            if (field.key.contains(".")) priceDigits(field.key,&units)
+            i = field.end
+        } else if (a[i] == '\\') i = i+2
+        else i = i+1
+    }
+    return units
+}
+
+fun styledPrice(value: Value, env: MutableMap<String,Value>): Value {
+    val key = "\0price-unit"+before(value.text,"\0")
+    if (!env.contains(key)) return dup(value)
+    val literal = resolve(env,key).style
+    val prior = value.style
+    val digits = if (prior.precision > literal.precision) prior.precision else literal.precision
+    val style = Style(digits,prior.prefix && literal.prefix,prior.spaced || literal.spaced,prior.grouped,prior.comma)
+    return Value(value.kind,value.text.clone(),value.n,style)
+}

@@ -5,13 +5,42 @@ import dates.days
 
 // Assertions can see only prior postings, then exclude those dated later.
 // Keep the ordering of the source journal, not the final report sort.
-class Prior(val account: String, val day: String, val actual: String, val symbol: String, val amount: Long, val virtual: Boolean)
+class Prior(val account: String, val day: String, val actual: String, val symbol: String, val amount: Long,
+            val virtual: Boolean, val lot: String, val formula: String, val tagged: String)
 
 fun record(t: Transaction, p: Posting, o: Options, inout history: MutableList<Prior>): Unit {
     if (p.units.n == 0L) return
     val primary = noteDay(p.note,false)
     val actual = if (primary != "") date(primary,before(t.date,"/")) else t.date.clone()
-    history.add(Prior(p.account.clone(),postDate(t,p,o),actual,p.units.symbol.clone(),p.units.n,p.virtual))
+    val annotated = o.has("balance-lots") && (hasTrade(p.raw) || hasDetails(p.raw) || inferredLot(p,o))
+    val lot = if (annotated) lotAnnotation(basicLot(t,p,o)) else ""
+    val formula = if (annotated) writtenValue(p.raw) else ""
+    val tagged = if (annotated && formula == "" && p.note.contains(":")) noteValuation(t,p,o) else ""
+    history.add(Prior(p.account.clone(),postDate(t,p,o),actual,p.units.symbol.clone(),p.units.n,p.virtual,lot,formula,tagged))
+}
+
+// An unannotated target can cancel the plain component of an account.
+// Keep a lot only if the entire remaining difference is that one amount.
+fun remainingLot(parts: MutableMap<String,Long>): String {
+    var suffix = ""
+    var found = false
+    for ((key,n) in parts) {
+        if (n == 0L) continue
+        if (found) return ""
+        suffix = after(key,"\0")
+        found = true
+    }
+    return suffix
+}
+
+fun assignmentSuffix(lot: String, formula: String): String {
+    if (formula == "") return lot.clone()
+    return lot+" (("+formula+"))"
+}
+
+fun assertionLines(own: String, requested: String, first: Boolean): String {
+    if (requested == "") return own.clone()
+    return if (first) own+"\n"+requested else requested+"\n"+own
 }
 
 fun assertionError(o: Options, line: Int, source: String, message: String): Nothing {
@@ -32,7 +61,29 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     val raw = if (p.implied) clause.clone() else after(clause," =").trim()
     val text = if (raw.startsWith("=")) rest(raw,1).trim() else raw.clone()
     if (text == "" || text == "()") assertionError(o,row,source,"Expected balance amount")
-    val target = canonicalAmount(amount(text,defaultUnit,comma),names)
+    val expression = text.startsWith("(") && text.endsWith(")")
+    val value = if (expression) text.clone() else before(before(before(text," {")," [")," (").trim()
+    val target = canonicalAmount(amount(value,defaultUnit,comma),names)
+    val named = !expression && hasDetails(text)
+    val wanted = Posting(p.account.clone(),copyAmount(target),copyAmount(target),"",text.clone(),"",p.virtual,false,
+                         p.original.clone(),p.line,false,false)
+    val lot = if (named) lotAnnotation(basicLot(t,wanted,o)) else ""
+    val formula = writtenValue(text)
+    // A directive gives the plain spelling and its valued spelling the same identity.
+    var inherited = ""
+    if (named) {
+        // Valuations attached to the shared lot also apply to holders in
+        // other accounts. Explicitly valued lots do not create an alias.
+        for (item in history) {
+            if (item.symbol != target.symbol || item.lot != lot || item.formula != "") continue
+            inherited = if (item.tagged != "") item.tagged.clone() else defaultValuation(item.account,item.symbol,o,names)
+            if (inherited != "") break
+        }
+        if (inherited == "") inherited = defaultValuation(p.account,target.symbol,o,names)
+    }
+    val match = if (formula != "") formula.clone() else inherited.clone()
+    var parts: MutableMap<String,Long> = mutableMapOf()
+    if (p.implied && !named) add(&parts,code(target.symbol,""),target.n)
     val date = postDate(t,p,o)
     var prior: MutableMap<String,Long> = mutableMapOf()
     val effective = o.has("--effective") && (before(t.header," ").contains("=") || p.note.contains("=") || t.note.contains("[="))
@@ -43,7 +94,15 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     for (item in history) {
         if (p.account != item.account || (!p.virtual && item.virtual && real)) continue
         val day = if (effective) item.day.clone() else item.actual.clone()
-        if (day <= date || o.has("--check-in-file-order")) add(&prior,item.symbol,item.amount)
+        if (day > date && !o.has("--check-in-file-order")) continue
+        if (named) {
+            if (item.symbol != target.symbol || item.lot != lot) continue
+            val held = if (item.formula == "") inherited.clone() else item.formula.clone()
+            if (held != match) continue
+        } else if (p.implied) {
+            add(&parts,code(item.symbol,assignmentSuffix(item.lot,item.formula)),-item.amount)
+        }
+        add(&prior,item.symbol,item.amount)
     }
     var symbol = target.symbol.clone()
     if (symbol == "") {
@@ -60,17 +119,38 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     val current = prior[symbol] ?: 0L
     val delta = checkedAdd(target.n,-current)
     if (!p.implied) {
-        val actual = if (p.units.symbol == symbol) checkedAdd(current,p.units.n) else current
+        // The right hand side must not add its annotation to the posting itself.
+        val post = replaceLot(p,before(p.raw," =").trim(),p.weight)
+        val written = writtenValue(post.raw)
+        val ownFormula = if (written == "") inherited.clone() else written.clone()
+        val otherLot = named && p.units.n != 0L &&
+            (lotAnnotation(basicLot(t,post,o)) != lot || ownFormula != match)
+        val actual = if (p.units.symbol == symbol && !otherLot) checkedAdd(current,p.units.n) else current
         val missing = checkedAdd(target.n,-actual)
-        if (missing != 0L && !o.has("--ignore-assertions")) {
-            val diff = display(styles,symbol,missing)
-            val expected = display(styles,symbol,actual)
+        if ((missing != 0L || otherLot) && !o.has("--ignore-assertions")) {
+            val suffix = if (match == "") lot.clone() else assignmentSuffix(lot,showValuation(match))
+            var diff = if (missing == 0L) "" else display(styles,symbol,missing)+suffix
+            var expected = if (actual == 0L) "" else display(styles,symbol,actual)+suffix
+            if (otherLot) {
+                val own = basicLot(t,post,o)
+                val ownLot = lotAnnotation(own)
+                val first = annotated(p.units.symbol,own,o,true) < annotated(symbol,basicLot(t,wanted,o),o,true)
+                diff = assertionLines(display(styles,p.units.symbol,-p.units.n)+ownLot,diff,first)
+                expected = assertionLines(display(styles,p.units.symbol,p.units.n)+ownLot,expected,first)
+            }
+            if (expected == "") expected = "0"
             assertionError(o,row,source,"Balance assertion off by "+diff+" (expected to see "+expected+")")
         }
+        if (named) return post
         return copyPost(p)
     }
-    return Posting(p.account.clone(),Amount(symbol.clone(),delta,style),Amount(symbol.clone(),delta,style),
-        p.note.clone(),"= "+text,p.marker.clone(),p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+    val suffix = if (named) assignmentSuffix(lot,formula) else if (delta != 0L) remainingLot(parts) else ""
+    val units = Amount(symbol.clone(),delta,style)
+    val written = if (suffix == "") "= "+text else stringOf(valOf(units))+suffix
+    val assigned = Posting(p.account.clone(),copyAmount(units),units,p.note.clone(),written,p.marker.clone(),
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+    if (suffix.contains(" {")) return withWeight(assigned,costBasis(assigned,o))
+    return assigned
 }
 
 // A missing amount takes precedence over --permissive. For a simple
@@ -137,14 +217,20 @@ fun virtualLotDay(raw: String, o: Options): String {
 
 // Keep the commodity and its value separate until both legs of a
 // swap have been collected. Only lots with the same unit price cancel.
-fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, inout totals: MutableMap<String,Long>,
+fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, virtual: Boolean, inout totals: MutableMap<String,Long>,
                   inout costs: MutableMap<String,Long>): Unit {
     if (units.n == 0L) return
     val rate = right(divide(value.n,units.n).toString(),20)
     val day = if (raw.contains(" [")) virtualLotDay(before(after(raw," ["),"]").trim(),o) else ""
     val tag = if (raw.contains(" (")) before(after(raw," ("),")") else ""
     val fixed = if (raw.contains(" {=") || raw.contains(" {{=")) "1" else "0"
-    val key = code(units.symbol,code(value.symbol,code(rate,code(day,code(tag,fixed)))))
+    val identity = code(units.symbol,code(value.symbol,code(rate,code(day,code(tag,fixed)))))
+    // The balance diagnostic displays the uncancelled lot, including
+    // its own price rather than the historical value of all units.
+    val key = if (virtual) identity.clone() else {
+        val price = Value(1,value.symbol.clone(),divide(value.n,units.n),priceStyle(o.lotStyles,value.symbol))
+        identity+"\n"+lotAnnotation(Lot(price,fixed == "1",day,tag,"",""))
+    }
     add(&totals,key,units.n)
     add(&costs,key,value.n)
 }
@@ -152,7 +238,7 @@ fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, inout t
 fun virtualTerms(p: Posting, o: Options, inout totals: MutableMap<String,Long>,
                  inout costs: MutableMap<String,Long>): Unit {
     if (!hasTrade(p.raw)) {
-        if (p.raw.contains(" {")) addVirtualLot(p.units,p.weight,p.raw,o,&totals,&costs)
+        if (p.raw.contains(" {")) addVirtualLot(p.units,p.weight,p.raw,o,p.virtual,&totals,&costs)
         else add(&totals,p.weight.symbol,p.weight.n)
         return
     }
@@ -161,7 +247,7 @@ fun virtualTerms(p: Posting, o: Options, inout totals: MutableMap<String,Long>,
     val trade = after(raw," @")
     if (trade.contains(" {")) {
         val received = tradeLotValue(p,trade,o)
-        addVirtualLot(p.weight,received,trade,o,&totals,&costs)
+        addVirtualLot(p.weight,received,trade,o,p.virtual,&totals,&costs)
         if (before(raw," @").contains(" {") && received.symbol == costBasis(p,o).symbol) {
             add(&totals,paid.symbol,checkedAdd(paid.n,-received.n))
         }
@@ -199,7 +285,7 @@ fun pairedVirtual(posts: MutableList<Posting>, styles: MutableMap<String,Style>,
         else {
             // The source position equals the copied prefix. Use the same lot
             // identity and cancellation rules as for a real blank posting.
-            val offsets = multiTransfers(t,posts,result.size,o)
+            val offsets = multiTransfers(t,posts,result.size,o,false)
             if (offsets.size > 0) {
                 for (extra in offsets) {
                     record(t,extra,o,&history)

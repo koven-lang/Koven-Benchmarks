@@ -17,7 +17,7 @@ fun lotOffset(p: Posting, source: Posting, quantity: Long, weight: Long, generat
 
 // Without a trade the balancing components are the original commodities,
 // including the complete lot identity before report options strip details.
-fun multiTransfers(t: Transaction, posts: MutableList<Posting>, missing: Int, o: Options): MutableList<Posting> {
+fun multiTransfers(t: Transaction, posts: MutableList<Posting>, missing: Int, o: Options, payments: Boolean): MutableList<Posting> {
     var result: MutableList<Posting> = mutableListOf()
     var index: MutableMap<String,Int> = mutableMapOf()
     var totals: MutableMap<String,Long> = mutableMapOf()
@@ -27,11 +27,11 @@ fun multiTransfers(t: Transaction, posts: MutableList<Posting>, missing: Int, o:
     var i = 0
     for (p in posts) {
         if (i != missing && p.virtual == virtual && (!virtual || p.original.startsWith("["))) {
-            if (p.implied || p.units.n == 0L || p.units.symbol == "" || hasTrade(p.raw) ||
-                p.raw.contains(" {{") || p.raw.contains(" ((")) return result
+            if (p.implied || hasTrade(p.raw) || (!payments && (p.units.n == 0L || p.units.symbol == "" ||
+                p.raw.contains(" {{") || p.raw.contains(" ((")))) return result
             // A date or tag alone also distinguishes lots of the same unit.
             val lot = hasDetails(p.raw)
-            if (!lot && !virtual && !simpleAmount(p)) return result
+            if (!payments && !lot && !virtual && !simpleAmount(p)) return result
             val key = if (lot) before(annotated(p.units.symbol,details(t,p,o),o,true),"\n") else p.units.symbol.clone()
             if (!index.contains(key)) {
                 // A zero scalar drops out when it becomes a balance. After
@@ -52,6 +52,7 @@ fun multiTransfers(t: Transaction, posts: MutableList<Posting>, missing: Int, o:
     for ((key,n) in totals) { keys.add(key.clone()) }
     keys.sort()
     for (key in keys) {
+        if (payments && amountFor(totals,key) == 0L && keys.size > 1) continue
         val at = index[key] ?: 0
         result.add(lotOffset(posts[missing],posts[at],amountFor(totals,key),amountFor(costs,key),result.size > 0))
     }
@@ -77,6 +78,17 @@ fun fixedLot(raw: String): Boolean {
     if (!raw.contains(" {")) return false
     val units = before(tradeText(raw)," @")
     return units.contains(" {=") || units.contains(" {{=")
+}
+
+// An explicit purchase price names the lot even if the trade is
+// fixed. Otherwise @= and @@= lock only the newly acquired holding.
+// Keep fixedLot distinct: a real fixed trade still publishes a quote.
+fun fixedHolding(raw: String): Boolean {
+    if (!hasTrade(raw)) return fixedLot(raw)
+    val trade = tradeText(raw)
+    if (before(trade," @").contains(" {")) return fixedLot(raw)
+    val price = after(trade," @").trim()
+    return if (price.startsWith("@")) rest(price,1).trim().startsWith("=") else price.startsWith("=")
 }
 
 fun transferRequired(p: Posting): Boolean = hasDetails(p.raw) && !hasTrade(p.raw) && !p.virtual && !p.implied
@@ -149,6 +161,9 @@ fun tradeLotValue(p: Posting, trade: String, o: Options): Amount {
 // historical cost from the trade proceeds. Preserve the original annotation
 // separately for lot_price and for the duplicate transaction check.
 fun settlementCost(p: Posting, o: Options): Amount {
+    // A C reduction changes the quantity but not its total historical cost.
+    // The price written in braces still refers to the original unit.
+    if (o.largerUnits.contains(p.units.symbol) && !hasTrade(p.raw)) return copyAmount(p.weight)
     // The price after @ belongs to the settlement commodity. Two
     // annotations can offset one another only in the same currency.
     if (p.original.startsWith("[") && hasTrade(p.raw)) {
@@ -161,7 +176,15 @@ fun settlementCost(p: Posting, o: Options): Amount {
             return if (received.symbol == held.symbol) held else received
         }
     }
+    if (paymentLot(p)) return copyAmount(p.weight)
     val basis = costBasis(p,o)
+    // Compare historical cost with proceeds only after reducing both to the
+    // smallest denomination. Preserve the quoted amounts on the posting.
+    if (o.smallerUnits.contains(basis.symbol) || o.smallerUnits.contains(p.weight.symbol)) {
+        val held = reduceAmount(basis,o.smallerUnits,true)
+        val paid = reduceAmount(p.weight,o.smallerUnits,true)
+        return if (!hasTrade(p.raw) || held.symbol == paid.symbol) held else paid
+    }
     if (!hasTrade(p.raw) || basis.symbol == p.weight.symbol) return basis
     // In a swap, both lots can still be denominated in a common base.
     val trade = after(tradeText(p.raw)," @")
@@ -171,6 +194,41 @@ fun settlementCost(p: Posting, o: Options): Amount {
         if (raw != "" && amount(raw,"",o.has("--decimal-comma")).symbol == basis.symbol) return basis
     }
     return copyAmount(p.weight)
+}
+
+// The trade's lot is independent of the holding when the latter
+// has no explicit price. Bracketed postings balance via virtualTerms.
+fun paymentLot(p: Posting): Boolean =
+    !p.virtual && hasTrade(p.raw) && p.raw.contains(" {") && !before(tradeText(p.raw)," @").contains(" {")
+
+// Match the payment against other lots before filling a blank. A fee
+// in the same currency remains a separate, unannotated component.
+fun paymentTerms(posts: MutableList<Posting>, o: Options): MutableList<Posting> {
+    var terms: MutableList<Posting> = mutableListOf()
+    for (p in posts) {
+        if (p.virtual || !hasTrade(p.raw)) terms.add(copyPost(p))
+        else {
+            val units = settlementCost(p,o)
+            val term = Posting(p.account.clone(),copyAmount(units),units,"","","",false,false,"",p.line,false,false)
+            if (paymentLot(p)) terms.add(paymentTerm(term,p,o)) else terms.add(term)
+        }
+    }
+    return terms
+}
+
+fun paymentTerm(p: Posting, source: Posting, o: Options): Posting {
+    val raw = tradeText(source.raw)
+    val trade = before(after(raw," @")," =")
+    val cost = tradeLotValue(source,trade,o)
+    var lot = " {"+after(trade," {")
+    // With @ the written total applies to each traded unit. Convert it
+    // to the whole payment's total before attaching it to that payment.
+    if (!trade.startsWith("@") && trade.contains(" {{")) {
+        val total = decimal(abs(cost.n),9,false,o.has("--decimal-comma"))
+        val marker = if (lot.startsWith(" {{=")) " {{=" else " {{"
+        lot = marker+total+" "+commodityName(cost.symbol,true)+"}}"+after(lot,"}}")
+    }
+    return replaceLot(p,lot,cost)
 }
 
 fun settlementStyle(posts: MutableList<Posting>, missing: Int, unit: String, n: Long, fallback: Style): Style {
@@ -188,16 +246,56 @@ fun registerStyle(p: Posting, o: Options): Style = lotStyleOr(o.lotStyles,p.unit
 
 fun lotStyleOr(styles: MutableMap<String,Style>, unit: String, fallback: Style): Style = styles[unit] ?: fallback
 
-class Lot(val price: Value, val fixed: Boolean, val day: String, val tag: String, val extra: String)
+class Lot(val price: Value, val fixed: Boolean, val day: String, val tag: String, val extra: String, val formula: String)
 
-fun details(t: Transaction, p: Posting, o: Options): Lot {
+// Round at the journal precision only once. A quotient just below half a
+// unit must not reach the midpoint when first converted to billionths.
+fun unitLotRate(cost: Long, units: Long, places: Int): Long {
+    if (places >= 9) return divide(cost,abs(units))
+    val quantum = if (places == 6) 1000L else if (places == 7) 100L else 10L
+    val n = ratioProduct(if (cost < 0L) -1000000000L else 1000000000L,abs(cost),abs(units),quantum)
+    return rounded(n,places)
+}
+
+// Typed prices are exact. Never use a truncated amount as a lookup key.
+fun preciseAnnotation(raw: String, o: Options): DecimalPrice? {
+    if (!wideLotReport(o) || !raw.contains(" {") || raw.contains(" {{")) return null
+    val units = before(tradeText(raw)," @")
+    var text = before(after(units," {"),"}").trim()
+    if (text.startsWith("=")) text = rest(text,1).trim()
+    if (text.byteLength() < 11 || text.startsWith("(")) return null
+    val price = decimalLiteral(text,"",o.has("--decimal-comma"))
+    if (price.basis == 1000000000L || price.n < 0L || price.symbol == "") return null
+    return price
+}
+
+// The pair quotient may have more than eighteen decimal places. Keep
+// its extra digits as text, without widening the numeric balance.
+fun pairLot(t: Transaction, p: Posting, o: Options, rate: String): Lot {
+    val fraction = after(rate,".")
+    val tail = if (fraction.byteLength() > 9) rest(fraction,9) else ""
+    val price = amount(drop(rate,tail.byteLength()),"",false)
+    val value = Value(1,p.weight.symbol.clone(),price.n,priceStyle(o.lotStyles,p.weight.symbol))
+    return Lot(value,false,postDate(t,p,o),"",tail,"")
+}
+
+fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
     if (inferredLot(p,o)) {
         val cost = quoteAmount(p.weight,o)
+        if (o.pairRates.contains(p.line)) return pairLot(t,p,o,rateText(o.pairRates,p.line,false))
         val precision = if (cost.style.precision < 3) cost.style.precision+6 else 9
-        val price = rounded(divide(cost.n,p.units.n),precision)
-        return Lot(Value(1,cost.symbol.clone(),price,cost.style),false,postDate(t,p,o),"","")
+        // Display the price in the same time unit as the quantity.
+        // Scaling a previously rounded per-second price loses precision.
+        val time = p.units.symbol == "s" && !o.has("--base")
+        val units = abs(p.units.n)
+        val scale = if (time && units >= 3600000000000L) 3600000000000L
+                    else if (time && units >= 60000000000L) 60000000000L else 1000000000L
+        val price = rounded(applyRatio(scale,abs(cost.n),units),precision)
+        return Lot(Value(1,cost.symbol.clone(),price,cost.style),false,postDate(t,p,o),"","","")
     }
-    val raw = before(tradeText(p.raw)," =")
+    val written = before(tradeText(p.raw)," =")
+    val raw = if (written.contains(" @") && after(written," @").contains(" {"))
+        before(written," @")+" @"+before(after(written," @")," {") else written.clone()
     var day = ""
     var tag = ""
     var price = nothing()
@@ -212,13 +310,20 @@ fun details(t: Transaction, p: Posting, o: Options): Lot {
         val unit = if (total) rest(body,1).trim() else body.clone()
         fixed = unit.startsWith("=")
         if (unit != "") {
-            val wide = exactLot(p.raw,o)
+            val wide = if (explicit) preciseAnnotation(p.raw,o) else exactLot(p.raw,o)
             var cost = Amount("",0L,unitStyle())
-            if (wide == null) cost = quoteAmount(amount(unit,"",o.has("--decimal-comma")),o)
+            // Dividing a commodity-free lot total by its quantity retains
+            // the quantity's denomination. A bare unit price stays unitless.
+            val unitDefault = if (explicit && total) p.units.symbol.clone() else ""
+            if (wide == null) cost = quoteAmount(amount(unit,unitDefault,o.has("--decimal-comma")),o)
             else {
                 val style = priceStyle(o.lotStyles,wide.symbol)
-                if (wideLotReport(o)) {
-                    val rate = displayRate(wide,pricePrecision(p,style,o))
+                if (explicit) {
+                    val scale = wide.basis/1000000000L
+                    cost = Amount(wide.symbol.clone(),wide.n/scale,style)
+                    extra = lotTail(wide.n,scale)
+                } else if (wideLotReport(o)) {
+                    val rate = displayRate(wide,pricePrecision(p,style,o)+p.units.style.precision)
                     val scale = rate.basis/1000000000L
                     cost = Amount(rate.symbol.clone(),rate.n/scale,style)
                     extra = lotTail(rate.n,scale)
@@ -227,16 +332,40 @@ fun details(t: Transaction, p: Posting, o: Options): Lot {
             val digits = if (wideLotReport(o) && !explicit) pricePrecision(p,cost.style,o) else cost.style.precision
             var n = cost.n
             if (total && p.units.n != 0L) {
-                val precision = if (digits < 3) digits+6 else 9
-                n = rounded(divide(n,abs(p.units.n)),precision)
+                val places = digits+6+p.units.style.precision
+                if (places > 9 && wideLotReport(o)) {
+                    val rate = totalLotRate(n,p.units.n,places)
+                    n = rate.n
+                    extra = rate.extra.clone()
+                } else n = unitLotRate(n,p.units.n,places)
             }
-            if (!total && !explicit && wide == null && wideLotReport(o) && digits < 3)
-                n = rounded(n,digits+6)
+            if (!total && !explicit && wide == null && wideLotReport(o) && digits+p.units.style.precision < 3)
+                n = rounded(n,digits+p.units.style.precision+6)
+            if (!explicit && !p.implied && !p.generated) {
+                val named = o.namedRates[p.line]
+                if (named != null) {
+                    n = named.n
+                    extra = lotTail(named.tail,1000000000L)
+                }
+            }
+            if (!total && o.largerUnits.contains(p.units.symbol) && p.units.n != 0L) {
+                val written = amount(before(before(before(before(raw," @")," {")," [")," ("),"",o.has("--decimal-comma"))
+                if (written.n != 0L && abs(written.n) != abs(p.units.n)) {
+                    if (extra != "") unsupported("wide converted price")
+                    n = exactUnitPrice(n,abs(written.n),abs(p.units.n))
+                }
+            }
             price = Value(1,cost.symbol.clone(),n,cost.style)
+            // Keep equivalent prices under one key and sort by reduced cost.
+            if (o.smallerUnits.contains(cost.symbol)) {
+                if (extra != "") unsupported("wide converted price")
+                val base = reduceAmount(Amount(cost.symbol.clone(),n,cost.style),o.smallerUnits,true)
+                price = valOf(quoteAmount(base,o))
+            }
         }
         if (!explicit && day == "") day = postDate(t,p,o)
     }
-    return Lot(price,fixed,day,tag,extra)
+    return Lot(price,fixed,day,tag,extra,"")
 }
 
 fun annotated(symbol: String, lot: Lot, o: Options, full: Boolean): String {
@@ -245,47 +374,101 @@ fun annotated(symbol: String, lot: Lot, o: Options, full: Boolean): String {
     var order = ""
     if ((all || o.has("--lot-prices")) && lot.price.kind == 1) {
         order = code(lot.price.text,right(lot.price.n.toString(),20))
-        var shown = stringOf(lot.price)
+        val price = Value(1,commodityName(lot.price.text,true),lot.price.n,lot.price.style)
+        var shown = stringOf(price)
         if (lot.extra != "") {
             order = order+lot.extra
-            shown = wideLotText(lot.price,lot.extra)
+            shown = wideLotText(price,lot.extra)
+        }
+        if (o.lotQuotes.size > 0) {
+            val key = sharedValueKey(symbol,lot.price,lot.extra,lot.fixed,lot.day,lot.tag)
+            val quote = get(o.lotQuotes,key)
+            if (quote != "") shown = quote.clone()
+        }
+        if (!o.has("--base") && o.largerUnits.contains(lot.price.text)) {
+            if (lot.extra != "") unsupported("wide converted price")
+            val larger = promotedAmount(lot.price.text,lot.price.n,o.lotStyles,o)
+            if (larger != null) shown = stringOf(Value(1,commodityName(larger.symbol,true),larger.n,larger.style))
         }
         suffix = (if (lot.fixed) " {=" else " {")+shown+"}"
     }
+    return completeAnnotation(symbol,lot,o,full,order,suffix)
+}
+
+fun completeAnnotation(symbol: String, lot: Lot, o: Options, full: Boolean, order: String, priceSuffix: String): String {
+    val all = full || o.has("--lots") || o.has("--lots-actual")
+    var suffix = priceSuffix.clone()
     val day = if (all || o.has("--lot-dates")) lot.day.clone() else ""
-    val tag = if (all || o.has("--lot-tags") || o.has("--lot-notes")) lot.tag.clone() else ""
+    val tag = if ((full || !o.has("--anon")) && (all || o.has("--lot-tags") || o.has("--lot-notes"))) lot.tag.clone() else ""
     if (day != "") {
         val printed = if (o.has("--date-format")) shortDate(day,o.opt("--date-format")) else day.clone()
         suffix = suffix+" ["+printed+"]"
     }
     if (tag != "") suffix = suffix+" ("+tag+")"
+    // Stripping explicit values may reveal a shared valuation on the
+    // projected price/date/tag, even if it came from another posting.
+    var expr = ""
+    if (full || o.has("--lots")) expr = lot.formula.clone()
+    else if (suffix != "" && o.lotValues.size > 0) {
+        val price = if (order == "") nothing() else dup(lot.price)
+        val extra = if (order == "") "" else lot.extra.clone()
+        expr = get(o.lotValues,sharedValueKey(symbol,price,extra,order != "" && lot.fixed,day,tag))
+    }
+    if (expr != "") suffix = suffix+" (("+showValuation(expr)+"))"
     if (suffix == "") return symbol.clone()
     // A fixed-width numeric key orders positive prices within their currency.
     // The separation keeps presentation precision out of the sort order.
     val flag = if (order != "" && lot.fixed) "1" else "0"
-    val key = code(order,code(day,code(tag,flag)))
+    val key = code(order,code(day,code(tag,code(expr,flag))))
     val sorted = if (!full && o.has("lot-order")) code(lotOrder(day,o),key) else key.clone()
     return code(symbol,sorted)+"\n"+suffix
 }
 
 fun symbolFor(t: Transaction, p: Posting, a: Amount, o: Options): String {
     if (!showLots(o) || o.has("--basis") || o.has("--exchange") || a.symbol != p.units.symbol) return a.symbol.clone()
+    return postingSymbol(t,p,o,false)
+}
+
+// An implicit price can exceed the range of both account balances.
+// Keep that annotation textual, with a sortable whole and fractional key.
+fun postingSymbol(t: Transaction, p: Posting, o: Options, full: Boolean): String {
+    if (o.pairRates.contains(p.line) && inferredLot(p,o)) {
+        val raw = rateText(o.pairRates,p.line,full)
+        val whole = before(raw,".")
+        if (oversizedRate(raw)) {
+            val unit = p.weight.symbol.clone()
+            val include = full || o.has("--lots") || o.has("--lot-prices")
+            val key = if (include) code(unit,"~"+right(whole,20)+"."+after(raw,".")) else ""
+            val label = if (include) " {"+priceLabel(raw,commodityName(unit,true),priceStyle(o.lotStyles,unit))+"}" else ""
+            val lot = Lot(nothing(),false,postDate(t,p,o),"","","")
+            return completeAnnotation(p.units.symbol,lot,o,full,key,label)
+        }
+        if (full && p.units.symbol == "s") return annotated(p.units.symbol,pairLot(t,p,o,raw),o,true)
+    }
     val lot = details(t,p,o)
+    if (pricedTime(p,o) && lot.price.kind == 1 && (full || o.has("--lots") || o.has("--lot-prices")))
+        return timeSymbol(boundAnnotation(lot,p,o),lot,o,full)
+    if (full) return annotated(p.units.symbol,lot,o,true)
+    return projectedLot(p.units.symbol,lot,o)
+}
+
+fun projectedLot(symbol: String, lot: Lot, o: Options): String {
     if (o.has("--lots-actual")) {
-        val key = annotated(a.symbol,lot,o,true)
+        val key = annotated(symbol,lot,o,true)
         if (o.actualLots.contains(key)) return get(o.actualLots,key)
     }
-    return annotated(a.symbol,lot,o,false)
+    return annotated(symbol,lot,o,false)
 }
 
 // pairBasis keeps the countervalue exact. Derive the per-unit price
 // only for the raw running balance, leaving the ordinary columns intact.
 fun displayLot(t: Transaction, p: Posting, o: Options): String {
+    if (o.pairRates.contains(p.line) && inferredLot(p,o)) return postingSymbol(t,p,o,true)
     val lot = if (!hasTrade(p.raw) && !hasDetails(p.raw) && p.units.n != 0L && p.units.symbol != p.weight.symbol) {
         val cost = quoteAmount(p.weight,o)
         val precision = if (cost.style.precision < 3) cost.style.precision+6 else 9
         val price = rounded(divide(cost.n,p.units.n),precision)
-        Lot(Value(1,cost.symbol.clone(),price,cost.style),false,postDate(t,p,o),"","")
+        Lot(Value(1,cost.symbol.clone(),price,cost.style),false,postDate(t,p,o),"","","")
     } else details(t,p,o)
     return annotated(p.units.symbol,lot,o,true)
 }
@@ -293,19 +476,32 @@ fun displayLot(t: Transaction, p: Posting, o: Options): String {
 fun lotField(k: String): Boolean = k == "lot_price" || k == "lot_date" || k == "lot_tag"
 
 fun bindLot(t: Transaction, p: Posting, o: Options, inout env: MutableMap<String,Value>): Unit {
-    val lot = details(t,p,o)
-    env["lot_price"] = dup(lot.price)
+    // A predicate sees the price in the posting's base unit, even when
+    // the displayed column promotes seconds to minutes or hours.
+    val pair = o.pairRates.contains(p.line) && inferredLot(p,o)
+    val rate = if (pair) rateText(o.pairRates,p.line,true) else ""
+    val wide = pair && oversizedRate(rate)
+    val lot = if (wide) Lot(nothing(),false,postDate(t,p,o),"","","")
+              else if (pair) pairLot(t,p,o,rate) else details(t,p,o)
+    env["lot_price"] = if (pair && (wide || lot.extra != "" || p.units.symbol == "s"))
+        boundPair(o.pairRates,p.line,p.weight.symbol,priceStyle(o.lotStyles,p.weight.symbol))
+        else if (!pair && lot.price.kind == 1 && (lot.extra != "" || p.raw.contains(" {") || (hasTrade(p.raw) && wideLotReport(o) && lot.price.text != "")))
+            boundAnnotation(lot,p,o)
+        else dup(lot.price)
     env["lot_date"] = if (lot.day == "") nothing() else calendar(lot.day)
     env["lot_tag"] = if (lot.tag == "") nothing() else text(lot.tag)
-    val symbol = annotated(p.units.symbol,lot,o,true)
+    val timed = pricedTime(p,o) && lot.price.kind == 1
+    val symbol = if (wide || timed) postingSymbol(t,p,o,true) else annotated(p.units.symbol,lot,o,true)
+    val input = if (timed) timeUnits(p,o) else copyAmount(p.units)
     // The period collector has already inverted the displayed amounts.
     // Predicate fields amount and a still refer to the pre-inversion sum.
-    val original = if (t.header == "group" && o.has("--invert")) -p.units.n else p.units.n
-    val units = Value(1,symbol,original,registerStyle(p,o))
+    val quantity = if (timed) rounded(input.n,input.style.precision) else input.n
+    val original = if (t.header == "group" && o.has("--invert")) -quantity else quantity
+    val units = Value(1,symbol,original,if (timed) input.style else registerStyle(p,o))
     env["amount"] = dup(units)
-    env["display_amount"] = Value(1,units.text.clone(),p.units.n,units.style)
-    env["a"] = Value(1,p.units.symbol.clone(),original,p.units.style)
-    val hasCost = lot.price.kind == 1
+    env["display_amount"] = Value(1,units.text.clone(),input.n,units.style)
+    env["a"] = Value(1,input.symbol.clone(),original,input.style)
+    val hasCost = wide || lot.price.kind == 1
     env["has_cost"] = flagValue(hasCost)
     // A sale may have a historical cost distinct from the execution price.
     env["cost"] = if (hasCost) valOf(quoteAmount(settlementCost(p,o),o)) else dup(units)

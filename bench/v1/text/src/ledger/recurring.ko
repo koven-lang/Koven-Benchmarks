@@ -29,7 +29,8 @@ fun scheduleRule(header: String, no: Int, body: MutableList<String>, defaultUnit
     var history: MutableList<Prior> = mutableListOf()
     var issue = ""
     var conversions: MutableMap<String,Conversion> = mutableMapOf()
-    val posts = transaction(t,body,defaultUnit,o.has("--decimal-comma"),no,names,o,conversions,&history,&styles,&issue,inventory())
+    var pool = lotPool()
+    val posts = transaction(t,body,defaultUnit,o.has("--decimal-comma"),no,names,o,conversions,&history,&styles,&issue,inventory(),&pool)
     if (issue != "") die(issue)
     return Schedule(kind,step,get(range,"--begin"),get(range,"--end"),posts)
 }

@@ -51,13 +51,14 @@ fun testAuto(t: Transaction, p: Posting, o: Options, expr: String, depth: Int): 
     return accepts(reportMask(unquote(expr),false,fold),p.account)
 }
 
-fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options): Amount {
+fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options, inout coefficient: Boolean): Amount {
     var env = bindings(t,p,o)
     val fixed = expr.startsWith("=")
     val raw = if (fixed) rest(expr,1).trim() else expr.clone()
     val value = if (raw.startsWith("(")) evalExpression(raw,&env,0) else valOf(amount(raw,"",o.has("--decimal-comma")))
     if (value.kind != 1) unsupported("automated transaction amount")
-    if (value.text == "" && !fixed) return Amount(p.units.symbol.clone(),multiply(value.n,p.units.n),p.units.style)
+    coefficient = value.text == "" && !fixed
+    if (coefficient) return Amount(p.units.symbol.clone(),multiply(value.n,p.units.n),p.units.style)
     return Amount(value.text.clone(),value.n,value.style)
 }
 
@@ -109,7 +110,8 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
         val expr = rest(data,sep).trim()
         val hasCost = expr.contains(" @") || expr.contains(" {")
         val body = if (hasCost) before(before(expr," @")," {").trim() else expr.clone()
-        val value = generatedAmount(t,p,body,o)
+        var coefficient = false
+        val value = generatedAmount(t,p,body,o,&coefficient)
         val custom = after(raw,";").trim()
         val note = if (custom == "") header.clone() else custom.clone()
         val symbol = value.symbol.clone()
@@ -124,7 +126,9 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
             continue
         }
         val weight = generatedCost(p,value,o)
-        added.add(Posting(account,value,weight,note,text,marker,virtual,false,key.clone(),at,true,false))
+        val annotated = coefficient && hasDetails(p.raw) && !hasTrade(p.raw)
+        val stored = if (annotated) p.raw.clone() else text.clone()
+        added.add(Posting(account,value,weight,note,stored,marker,virtual,false,key.clone(),at,true,false))
     }
     return header
 }

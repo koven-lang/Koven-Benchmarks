@@ -38,7 +38,7 @@ fun totalField(name: String, sums: MutableMap<String,Long>, units: MutableList<S
         first = symbol.clone()
         n = value
     }
-    val style = if (first == "") unitStyle() else styles[first] ?: unitStyle()
+    val style = if (first == "") unitStyle() else styles[before(first,"\0")] ?: unitStyle()
     return Value(1,first,n,style)
 }
 
@@ -96,6 +96,18 @@ fun sortTotal(name: String, sums: MutableMap<String,Long>, units: MutableList<St
     return 0L
 }
 
+// A balance with several nonzero components has no scalar sort key.
+// Skip that field and let the next key (or account order) break the tie.
+fun multiAmount(name: String, data: Accounts): Boolean {
+    var seen = false
+    for (s in data.units) {
+        if (amountFor(data.sums,code(name,s)) == 0L) continue
+        if (seen) return true
+        seen = true
+    }
+    return false
+}
+
 fun unpricedKey(name: String, data: Accounts, target: String): Boolean {
     if (data.sums.contains(rawKey(name))) return true
     if (amountFor(data.sums,code(name,target)) != 0L) return false
@@ -143,7 +155,7 @@ fun totalSymbol(name: String, data: Accounts): String {
 
 // A tree sort compares the siblings where the two paths first diverge.
 // Keep a parent before its own children even when descending.
-fun accountOrder(a: String, b: String, order: MutableList<String>, data: Accounts, o: Options): Int {
+fun accountOrder(a: String, b: String, order: MutableList<String>, data: Accounts, o: Options, mixed: MutableMap<String,Int>): Int {
     if (a == b) return 0
     var x = a.clone()
     var y = b.clone()
@@ -172,17 +184,46 @@ fun accountOrder(a: String, b: String, order: MutableList<String>, data: Account
         // quantity strips the commodity before -X converts sort keys.
         // Both unitless keys are unpriced, so proceed to the next key.
         if (o.has("--exchange") && (key.startsWith("quantity(") || key.startsWith("abs(quantity("))) continue
+        if (mixed.size > 0 && (key == "amount" || key == "total")) {
+            val group = if (o.has("--flat")) "" else parent(x)
+            val set = if (local && key == "amount") ownKey(group) else group.clone()
+            if (mixed.contains(set)) {
+                if (order.size > 1) continue
+                val left = mixed[code(set,x)] ?: 0
+                val right = mixed[code(set,y)] ?: 0
+                if (left != right) return left-right
+            }
+        }
         val cmp = compareParts(x,y,key,data,local,o.opt("--exchange"))
         if (cmp != 0) return if (neg) -cmp else cmp
     }
     return if (x < y) -1 else 1
 }
 
+fun priceRun(group: String, name: String, boundary: Boolean, inout runs: MutableMap<String,Int>): Unit {
+    val prior = runs[group] ?: 0
+    if (boundary) {
+        runs[code(group,name)] = prior+1
+        runs[group.clone()] = prior+2
+    } else if (prior != 0) runs[code(group,name)] = prior
+}
+
 fun orderedNames(names: MutableList<String>, data: Accounts, o: Options): MutableList<String> {
     val order = split(o.opt("--sort"),",")
     var result: MutableList<String> = mutableListOf()
     for (name in names) { result.add(name.clone()) }
-    if (o.has("--sort")) result.sortWith { a,b -> accountOrder(a,b,order,data,o) }
+    if (!o.has("--sort")) return result
+    // A mixed balance separates runs of comparable scalar siblings.
+    // Keep that order stable instead of comparing a mixed key as zero.
+    var mixed: MutableMap<String,Int> = mutableMapOf()
+    if (showLots(o) && !o.has("--anon") && !o.has("--exchange")) {
+        for (name in names) {
+            val group = if (o.has("--flat")) "" else parent(name)
+            if (o.has("--total")) priceRun(ownKey(group),name,multiAmount(ownKey(name),data),&mixed)
+            priceRun(group,name,multiAmount(name,data),&mixed)
+        }
+    }
+    result.sortWith { a,b -> accountOrder(a,b,order,data,o,mixed) }
     return result
 }
 

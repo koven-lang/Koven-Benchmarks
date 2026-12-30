@@ -36,8 +36,9 @@ fun printedLot(t: Transaction, p: Posting, units: String, o: Options, origins: M
     val key = annotated(p.units.symbol,lot,o,true)
     if (!o.has("--generated")) {
         if (!typed && p.units.n < 0L && origins.contains(key)) return after(get(origins,key),"\n")
-        if (hasTrade(p.raw) && !units.contains(" {") && lot.tag == "") {
-            if (!units.contains(" [")) return ""
+        if (hasTrade(p.raw) && !units.contains(" {") && lot.tag == "" && !o.namedRates.contains(p.line)) {
+            val value = if (lot.formula == "") "" else " (("+showValuation(lot.formula)+"))"
+            if (!units.contains(" [")) return value
             return " ["+after(key," [")
         }
     }
@@ -52,11 +53,38 @@ fun printedPosition(t: Transaction, p: Posting, styles: MutableMap<String,Style>
         return original.clone()
     }
     if (p.generated || o.has("--inject") || p.units.symbol == "" || p.raw.startsWith("(") ||
-        p.raw.contains(" ((") || p.raw.contains(" {{") || p.raw.contains(" =")) return original.clone()
+        p.raw.contains(" =")) return original.clone()
     val raw = tradeText(p.raw)
     val trade = after(raw," @")
-    if (trade.contains(" {") || trade.contains(" [") || trade.contains(" (")) return original.clone()
+    // The cost has its own lot. A total on that side is per written
+    // trade quantity, not per posting quantity or the settled balance.
+    if ((trade.contains(" {") || trade.contains(" [")) && !raw.contains(" ((")) {
+        val bare = before(before(before(trade," {")," [")," (")
+        val value = if (bare.startsWith("@")) rest(bare,1) else bare.clone()
+        val cost = amount(value,p.weight.symbol,o.has("--decimal-comma"))
+        val paid = Posting("",copyAmount(cost),copyAmount(cost),"",trade.clone(),"",false,false,"",p.line,false,false)
+        val lot = annotated(cost.symbol,basicLot(t,paid,o),o,true)
+        val source = replaceLot(p,drop(p.raw,trade.byteLength()-bare.byteLength()),p.weight)
+        return printedPosition(t,source,styles,o,original,origins,typed)+after(lot,"\n")
+    }
+    if (hasDetails(trade)) return original.clone()
     val units = before(raw," @")
+    // The written total belongs to this posting, not the pooled unit lot.
+    // Use the currency's minimum scale without rounding away extra digits.
+    if (units.contains(" {{") && units.contains("}}")) {
+        val price = settlementPrice(units,o)
+        val shown = quoteAmount(price,o)
+        val fixed = before(after(units," {{"),"}}").trim().startsWith("=")
+        if (units.contains(" ((")) return original.clone()
+        val lot = details(t,p,o)
+        val date = if (lot.day == "") "" else if (o.has("--date-format"))
+            " ["+shortDate(lot.day,o.opt("--date-format"))+"]" else " ["+lot.day+"]"
+        val tag = if (lot.tag == "") "" else " ("+lot.tag+")"
+        val suffix = (if (fixed) " {{=" else " {{")+stringOf(valOf(shown))+"}}"+date+tag
+        val cost = if (trade == "") "" else printedTrade(p,raw,o)
+        return printedQuantity(p.units,styles)+suffix+cost
+    }
+    if (raw.contains(" {{")) return original.clone()
     val suffix = printedLot(t,p,units,o,origins,typed)
     val cost = if (trade == "") "" else printedTrade(p,raw,o)
     return printedQuantity(p.units,styles)+suffix+cost
@@ -77,7 +105,7 @@ fun printedExchangePair(t: Transaction, p: Posting, other: Posting, o: Options,
         p.virtual || other.virtual || hasDetails(other.raw) || hasTrade(other.raw) ||
         p.weight.symbol != other.units.symbol || p.weight.n != -other.units.n) return
     val lot = details(t,p,o)
-    val dated = Lot(dup(lot.price),false,postDate(t,p,o),"","")
+    val dated = Lot(dup(lot.price),false,postDate(t,p,o),"","","")
     val key = annotated(p.units.symbol,dated,o,true)
     if (!origins.contains(key)) origins[key] = p.units.symbol.clone()
 }

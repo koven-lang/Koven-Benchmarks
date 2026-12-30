@@ -55,7 +55,7 @@ fun draftScript(inout book: Book, outer: Options): Result<Unit,IoError> {
         else o.flags["--lot-matching"] = policy.clone()
         if (!o.has("--now")) o.flags["--now"] = outer.opt("--now")
         o.flags["script-line"] = "true"
-        o.prepare(book.names,book.entries,book.styles)
+        o.prepare(book.names,book.entries,&book.styles)
         draft(&book,o,&stock)
     }
     return stdout.flush()

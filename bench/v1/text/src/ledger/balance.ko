@@ -36,6 +36,8 @@ fun displayKey(symbol: String): String = code("\0display",symbol)
 // This key marks the affected components without changing their raw totals.
 fun settlementKey(account: String, symbol: String): String = code("\0\0subcent"+account,symbol)
 
+fun offsetDigits(account: String, key: String): String = code("\0offset-digits"+account,key)
+
 fun reportAmount(account: String, symbol: String, sums: MutableMap<String,Long>, o: Options): Long {
     val n = sums[code(account,symbol)] ?: 0L
     if (o.has("--deviation") && terminalBalance(o)) {
@@ -84,21 +86,32 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
             if (shown == 0L && o.settlements.contains(symbol) && (!isolated || adjusted != "")) continue
             if (shown == 0L && (gain || (o.command == "bal" && o.has("--dc")) || multiExchange(o))) continue
             if (result != "") result = result+"\n"
-            // A single cost retains the commodity's own scale under -B.
-            // The inferred counterposting separately keeps the quote scale.
+            // Costs alone do not declare a commodity's display precision,
+            // even when several of them contribute to the same balance.
             val basis = o.has("--basis") && sums.contains(code("\0\0basis"+account,symbol)) &&
-                (o.command == "reg" || amountFor(sums,countKey(account,false)) == 1L)
+                (o.command == "reg" || !sums.contains(code("\0\0native"+account,symbol)))
             // An isolated lot can supply the only occurrence of its
             // currency. Use the default price style until one is declared.
             val inferred = basis || sums.contains(settlementKey(account,symbol)) ||
                 (o.command == "bal" && !styles.contains(symbol) && sums.contains(rawKey(account)))
-            val line = if (isolated) {
+            val line = if (account == "\0\0lots" && symbol.startsWith("s\0")) {
+                val seconds = styles["s"] ?: unitStyle()
+                stringOf(Value(1,symbol.clone(),rounded(n,seconds.precision),seconds))
+            } else if (sums.contains(offsetDigits(account,symbol))) {
+                val places = amountFor(sums,offsetDigits(account,symbol)).toInt()
+                val base = priceStyle(o.lotStyles,symbol)
+                if (places < 0) stringOf(Value(1,symbol.clone(),if (o.has("--unround")) n else rounded(n,base.precision),base))
+                else counterText(symbol,n,base,places)
+            } else if (isolated) {
                 settlementText(o.settlements,o,symbol,adjusted != "")
+            } else if (single && o.largerUnits.contains(symbol) && sums.contains(code("\0digits",symbol))) {
+                counterText(symbol,shown,style,amountFor(sums,code("\0digits",symbol)).toInt())
             } else if (inferred) {
                 val scale = priceStyle(o.lotStyles,symbol)
                 val cost = if (basis && !o.has("--unround") && scale.precision > 0) rounded(n,scale.precision) else n
-                stringOf(Value(1,symbol.clone(),cost,scale))
-            } else display(styles,symbol,shown)
+                val name = if (basis) commodityName(symbol,true) else symbol.clone()
+                stringOf(Value(1,name,cost,scale))
+            } else lotDisplay(styles,symbol,shown,o)
             if (width > 0 && line.toCharArray().size > longest) longest = line.toCharArray().size
             if (color && shown < 0L) result = result+alignStyled(namedStyle(line,"red",o),width,false)
             else result = result+right(line,width)
@@ -171,7 +184,10 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
         val style = styles[key] ?: a.style
         // Keep the fractional revaluation in the displayed overall average.
         val average = t.header == "unrealized" && o.has("--average") && terminalBalance(o)
-        var n = if ((o.has("--exchange") && !average && !unitConversion(p.units,a,styles)) || o.has("--round")) rounded(a.n,style.precision) else a.n
+        val swap = styles.contains("\0swap") && !o.has("--dc") && !o.has("--amount")
+        val digits = if (swap) swapScale(p,key,styles) else 0
+        val reduce = (o.has("--exchange") && !average && !unitConversion(p.units,a,styles)) || o.has("--round")
+        var n = if (digits == 0 && reduce) rounded(a.n,style.precision) else a.n
         val dc = o.command == "bal" && o.has("--dc")
         val adjustment = dc && (t.header == "unrealized" || t.header == "unrealized-credit")
         var symbol = symbolFor(t,p,a,o)
@@ -197,8 +213,11 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             budgetAmount(&sums,account,symbol,n,t.header == "budget")
             budgetAmount(&sums,"",symbol,n,t.header == "budget")
         }
-        if (o.has("--basis") && !o.has("--exchange") && (hasTrade(p.raw) || p.raw.contains(" {"))) {
-            sums[code("\0\0basis"+account,symbol)] = 1L
+        val origin = if (hasTrade(p.raw) || p.raw.contains(" {")) "\0\0basis" else "\0\0native"
+        val basis = o.has("--basis") && !o.has("--exchange")
+        if (basis) {
+            sums[code(origin+account,symbol)] = 1L
+            sums[code(origin,symbol)] = 1L
         }
         val residual = hiddenSettlement(posts,p,o)
         if (residual) {
@@ -209,6 +228,10 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
         // posting's side, independently of --invert and revaluation signs.
         val credit = dc && !o.has("--basis") && !o.has("--amount") &&
             (t.header == "unrealized-credit" || (!adjustment && p.units.n < 0L))
+        if (swap) {
+            trackOffset(account,symbol,digits,&sums)
+            trackOffset("",symbol,digits,&sums)
+        }
         addFamily(&sums,account,symbol,n,credit,o)
         addFamily(&sums,"",symbol,n,credit,o)
         val day = postDate(t,p,o)
@@ -234,6 +257,8 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
                 if (parents && !seen.contains(name)) seen[name.clone()] = 0
                 if (o.command == "budget") budgetAmount(&sums,name,symbol,n,t.header == "budget")
                 if (residual) sums[settlementKey(name,symbol)] = 1L
+                if (basis) sums[code(origin+name,symbol)] = 1L
+                if (swap) trackOffset(name,symbol,digits,&sums)
                 addFamily(&sums,name,symbol,n,credit,o)
                 if (pair || p.marker == "*") add(&sums,code("!"+name,symbol),cleared)
                 name = parent(name)
@@ -285,7 +310,7 @@ fun exchangeSingles(entries: MutableList<Entry>, depth: Int, names: MutableMap<S
                     inout sums: MutableMap<String,Long>, inout currencies: MutableMap<String,Int>): Unit {
     for (e in entries) {
         for (p in e.posts) {
-            if (p.units.symbol != p.weight.symbol || fixedLot(p.raw) || !selected(e.transaction,p,o)) continue
+            if (p.units.symbol != p.weight.symbol || fixedHolding(p.raw) || !selected(e.transaction,p,o)) continue
             if (!hasTrade(p.raw) && !p.raw.contains(" {")) continue
             val raw = tradeText(p.raw)
             val lot = if (before(raw," @").contains(" {")) costBasis(p,o)
@@ -320,6 +345,15 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
     var names: MutableList<String> = mutableListOf()
     var symbols: MutableList<String> = mutableListOf()
     for ((key,value) in seen) { names.add(key.clone()) }
+    // Equity writes a journal for re-import and retains the reduced unit.
+    if (o.command == "bal" && o.largerUnits.size > 0 && !o.has("--base")) {
+        var reduced: MutableList<String> = mutableListOf()
+        for ((unit,n) in currencies) {
+            if (o.largerUnits.contains(unit)) reduced.add(unit.clone())
+        }
+        restoreUnits("",reduced,styles,o,&sums,&currencies)
+        for (name in names) { restoreUnits(name,reduced,styles,o,&sums,&currencies) }
+    }
     for ((key,value) in currencies) { symbols.add(key.clone()) }
     names.sort()
     symbols.sort()
@@ -327,7 +361,12 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
         equity(names,symbols,sums,styles,get(latest,""))
         return true
     }
-    val data = Accounts(sums,symbols)
+    return finishBalance(names,seen,latest,Accounts(sums,symbols),styles,metadata,o,carried,title)
+}
+
+fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, latest: MutableMap<String,String>,
+                  data: Accounts, styles: MutableMap<String,Style>, metadata: MutableMap<String,String>,
+                  o: Options, carried: Boolean, title: String): Boolean {
     var children: MutableMap<String,Int> = mutableMapOf()
     var show: MutableMap<String,Int> = mutableMapOf()
     var i = names.size

@@ -6,6 +6,8 @@ import pattern.*
 // A balance (9) keeps its rendered text and the index of its components
 // in this expression's environment. Never treat the index as an amount.
 // Standalone eval adds reduced scalar (10), sequence (11), instant (12), function (13), scope (14), explicit integer (15) and deferred alias (16).
+// Lot prices (17) retain a signed quotient and currency. The n field
+// determines printed precision, independent of the exact comparison.
 class Value(val kind: Int, val text: String, val n: Long, val style: Style)
 fun num(n: Long): Value = Value(1,"",n,unitStyle())
 fun text(s: String): Value = Value(2,s.clone(),0L,unitStyle())
@@ -14,9 +16,10 @@ fun flagValue(b: Boolean): Value = Value(4,"",if (b) 1L else 0L,unitStyle())
 fun nothing(): Value = Value(0,"",0L,unitStyle())
 fun dup(x: Value): Value = Value(x.kind,x.text.clone(),x.n,x.style)
 fun valOf(a: Amount): Value = Value(1,a.symbol.clone(),a.n,a.style)
-fun truth(x: Value): Boolean = if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
+fun truth(x: Value): Boolean = if (x.kind == 17) priceTop(x) != "0" else if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
 
 fun stringOf(x: Value): String {
+    if (x.kind == 17) return priceLabel(rateNumber(x),before(x.text,"\0"),x.style)
     if (x.kind == 13) return lambdaText(x.text)
     if (x.kind == 15) return x.n.toString()
     if (x.kind == 14) return "<#SCOPE>"
@@ -143,6 +146,8 @@ fun scanExpression(a: Array<Char>, target: String, standalone: Boolean): Split {
             val rank = if (op == ";") 1 else if (op == "=") 2 else if (op == "->") 3 else if (separator) 4
                 else if (op == " div ") 10 else if (op == " if ") 5
                 else if (standalone && c == '.' && i > 0 && !prefix && memberDot(a,i,start)) 11
+                else if (!standalone && op == "-" && i > start && a[i-1] == '$' &&
+                         quantityStart(a,i+1) && segment(a,start,i).trim() == "$") 0
                 else if (standalone && op == "-" && !prefix && quantityStart(a,i+1) && !completedOperand(a,i,start)) 0
                 else if (precedence(op) > 0) precedence(op)+2 else 0
             if (rank > 0 && !prefix) {
@@ -177,6 +182,8 @@ fun symbolString(s: String): String {
 }
 
 fun compareValues(a: Value, b: Value): Int {
+    if (a.kind == 17 && (b.kind == 1 || b.kind == 17)) return comparePairPrice(a,b)
+    if (b.kind == 17 && a.kind == 1) return -comparePairPrice(b,a)
     if ((a.kind == 10 || b.kind == 10 || a.kind == 15 || b.kind == 15) && scalar(a) && scalar(b)) return scalarCompare(evalFraction(a),evalFraction(b))
     if ((a.kind == 1 || a.kind == 4) && (b.kind == 1 || b.kind == 4)) return if (a.n < b.n) -1 else if (a.n == b.n) 0 else 1
     val x = if (b.kind == 6 && a.kind == 2) symbolString(a.text) else stringOf(a)
@@ -192,6 +199,8 @@ fun apply(op: String, a: Value, b: Value, fold: Boolean): Value {
         return flagValue(accepts(re,stringOf(a)) == (op == "=~"))
     }
     if (precedence(op) == 6) {
+        if ((op == "==" || op == "!=") && (a.kind == 17 || b.kind == 17) &&
+            before(a.text,"\0") != before(b.text,"\0")) return flagValue(op == "!=")
         val cmp = compareValues(a,b)
         if (op == "==") return flagValue(cmp == 0)
         if (op == "!=") return flagValue(cmp != 0)
@@ -199,6 +208,11 @@ fun apply(op: String, a: Value, b: Value, fold: Boolean): Value {
         if (op == "<") return flagValue(cmp < 0)
         if (op == ">=") return flagValue(cmp >= 0)
         return flagValue(cmp <= 0)
+    }
+    if (a.kind == 17 || b.kind == 17) {
+        if ((a.kind == 1 || a.kind == 17) && (b.kind == 1 || b.kind == 17))
+            return priceOperation(a,op,b)
+        return apply(op,accountPrice(a),accountPrice(b),fold)
     }
     if (b.kind == 10 && ((a.kind == 3 && (op == "+" || op == "-")) || (a.kind == 2 && op == "*"))) {
         val q = evalFraction(b)
@@ -275,7 +289,8 @@ fun collectBalance(parts: MutableList<Value>, simplify: Boolean, inout env: Muta
     var lines = ""
     var count = 0
     for (part in parts) {
-        if (part.n == 0L) continue
+        if (part.kind == 17 && !truth(part)) continue
+        if (part.kind != 17 && part.n == 0L) continue
         val line = if (env.contains("\0eval")) evalAmountText(part,env,true) else stringOf(part)
         if (line != "") {
             if (lines != "") lines = lines+"\n"
@@ -319,8 +334,10 @@ fun balanceOperation(op: String, x: Value, y: Value, inout env: MutableMap<Strin
     while (env.contains(componentKey(id,i))) {
         val part = resolve(env,componentKey(id,i))
         if (comparison) {
-            if (if (left) part.n >= other.n else part.n <= other.n) less = false
-            if (if (left) part.n <= other.n else part.n >= other.n) more = false
+            val order = if (part.kind == 17 || other.kind == 17) comparePairPrice(part,other)
+                        else if (part.n < other.n) -1 else if (part.n == other.n) 0 else 1
+            if (if (left) order >= 0 else order <= 0) less = false
+            if (if (left) order <= 0 else order >= 0) more = false
         } else if (op == "abs" || op == "floor" || op == "ceiling" || op == "round" || op == "roundto" || op == "truncated") {
             parts.add(builtin(op,part,other,env))
         } else if (other.kind == 9) {
@@ -467,6 +484,21 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         // zero of a nonzero first quote also matches monetary zero.
         if ((op == "==" || op == "!=") && x.kind == 1 && y.kind == 1 && x.n == 0L && y.n == 0L &&
             x.text != y.text && env.contains("\0price") && resolve(env,"\0price").n == 0L) return flagValue(op == "!=")
+        if (!standalone && (op == "*" || op == "/") && (x.kind == 9 || y.kind == 9) &&
+            (includesPrice(x,env) || includesPrice(y,env))) checkPriceScale(s,op,x,y,env)
+        if (!standalone && op == "/" && (x.kind == 17 || y.kind == 17) &&
+            (y.kind == 1 || y.kind == 17) && !truth(y)) {
+            val line = renderBody(s,0,false)
+            evalErrorHeader(line,line.byteLength(),0)
+            if (env.contains("filename") && resolve(env,"filename").text == "/dev/stdin")
+                reportEvalError("While handling posting from streamed input:\n")
+            die("Divide by zero")
+        }
+        if (!standalone && (op == "+" || op == "-") &&
+            (x.kind == 17 || x.kind == 1 || x.kind == 9) && (y.kind == 17 || y.kind == 1 || y.kind == 9) &&
+            (includesPrice(x,env) || includesPrice(y,env)) &&
+            (x.kind == 9 || y.kind == 9 || before(x.text,"\0") != before(y.text,"\0")))
+            return priceBalance(x,op,y,&env)
         if ((x.kind == 9 || y.kind == 9) && (precedence(op) == 6 || op == "+" || op == "-" || op == "*" || op == "/")) {
             return balanceOperation(op,x,y,&env)
         }
@@ -488,6 +520,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (standalone && v.kind == 4) return flagValue(!truth(v))
         if (standalone && v.kind == 0) return v
         if (standalone && (v.kind == 3 || v.kind == 12)) negateDate(s,v,env)
+        if (v.kind == 17) return negatePrice(v)
         if (v.kind == 15) return evalInteger(-v.n)
         if (v.kind == 14) unsupported("scope negation")
         if (v.kind == 10) return Value(10,v.text.clone(),-v.n,v.style)
@@ -588,7 +621,9 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
             if (number != null) return number
             return evalLiteral(s,false,&env)
         }
-        return valOf(amount(s,"",false))
+        val value = valOf(amount(s,"",false))
+        if (value.text != "" && env.contains("\0price-unit"+value.text)) return styledPrice(value,env)
+        return value
     }
     if (standalone && parameterName(s) && !knownEvalName(s)) evalUnknown(s,env)
     if (standalone) return evalReportOption(s,env)
@@ -620,6 +655,21 @@ fun function(name: String, args: MutableList<Value>, env: MutableMap<String,Valu
 }
 
 fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Value {
+    if (x.kind == 17 || y.kind == 17) {
+        if (name == "percent" && (x.kind == 1 || x.kind == 17) && (y.kind == 1 || y.kind == 17)) return pricePercent(x,y)
+        if (name == "min" || name == "max") return if ((compareValues(x,y) < 0) == (name == "min")) dup(x) else dup(y)
+        if (x.kind == 17) {
+            if (name == "truncated" || name == "round" || name == "unround" || name == "roundto" || name == "int" || name == "to_int")
+                return priceRounding(x,y,name)
+            if (name == "abs") return if (priceTop(x).startsWith("-")) negatePrice(x) else dup(x)
+            if (name == "quantity" || name == "clear_commodity") return Value(17,code("",after(x.text,"\0")),pricePlaces(x),unitStyle())
+            if (name == "commodity") return Value(6,before(x.text,"\0"),0L,unitStyle())
+            if (name == "floor" || name == "ceiling") return integralPrice(x,name == "ceiling")
+            if (name == "str" || name == "to_string") return text(stringOf(x))
+            if (name == "to_boolean" || name == "bool") return flagValue(truth(x))
+        }
+        return builtin(name,accountPrice(x),accountPrice(y),env)
+    }
     if (env.contains("\0eval")) {
         if (x.kind == 2 && (name == "int" || name == "to_int")) return stringInteger(name,x.text,env)
         if (x.kind == 2 && name == "to_balance") evalCallError(env,name,x.text,true,"Cannot convert a string to a balance")

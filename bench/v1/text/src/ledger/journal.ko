@@ -138,9 +138,15 @@ fun posting(key: String, original: String, at: Int, input: String, marker: Strin
         var rawCost = if (fixed) rest(text,1) else text.clone()
         if (rawCost.startsWith("=")) rawCost = rest(rawCost,1).trim()
         if (rawCost == "") unsupported("lot without price")
-        val b = amount(rawCost,defaultUnit,comma)
-        val paid = if (fixed) (if (a.n < 0L) -b.n else b.n) else multiply(a.n,b.n)
-        cost = Amount(b.symbol.clone(),paid,b.style)
+        val rate = preciseAnnotation(base,o)
+        if (rate != null) {
+            val style = priceStyle(styles,rate.symbol)
+            cost = Amount(rate.symbol.clone(),applyRatio(a.n,rate.n,rate.basis),style)
+        } else {
+            val b = amount(rawCost,defaultUnit,comma)
+            val paid = if (fixed) (if (a.n < 0L) -b.n else b.n) else multiply(a.n,b.n)
+            cost = Amount(b.symbol.clone(),paid,b.style)
+        }
     }
     if (raw.contains(" @")) {
         val rate = wideTrade(input,o)
@@ -200,7 +206,7 @@ fun splitMemo(raw: String): Int {
 
 fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String, comma: Boolean,
                 no: Int, names: MutableMap<String,String>, o: Options, conversions: MutableMap<String,Conversion>, inout history: MutableList<Prior>,
-                inout styles: MutableMap<String,Style>, inout issue: String, stock: Inventory): MutableList<Posting> {
+                inout styles: MutableMap<String,Style>, inout issue: String, stock: Inventory, inout pool: LotPool): MutableList<Posting> {
     var posts: MutableList<Posting> = mutableListOf()
     var balances: MutableMap<String,Long> = mutableMapOf()
     var missing = -1
@@ -251,7 +257,8 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
                 p = posting(expanded,key,at,lot,marker,note,comment < 0,defaultUnit,comma,names,&styles,o)
             }
         }
-        if (conversions.size > 0 && conversions.contains(p.units.symbol)) p = reducePosting(p,conversions)
+        if (p.raw.contains(" {") && p.raw.contains(" [")) p = namedPrice(t,p,o,&pool)
+        if (conversions.size > 0 && conversions.contains(p.units.symbol)) p = reducePosting(p,conversions,o)
         if (value.startsWith("=") || value.contains(" =")) {
             p = checkBalance(p,t,o,at,raw,history,names,defaultUnit,comma,&styles)
         }
@@ -282,13 +289,15 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
     if (matching(o) && t.header != "periodic" && hasExchange(posts)) {
         posts = matchSales(t,posts,stock,o)
     }
+    var payments = false
     // A split may shift the balancing posting. Use the historical basis
     // for matched legs and the sale proceeds for any unmatched remainder.
     var index = 0
     for (p in posts) {
         if (!p.virtual) {
             if (p.implied) missing = index
-            else if (p.raw.contains(" {") && hasTrade(p.raw)) {
+            else if (o.smallerUnits.contains(p.weight.symbol) || (p.raw.contains(" {") && hasTrade(p.raw))) {
+                if (paymentLot(p)) payments = true
                 val paid = settlementCost(p,o)
                 add(&balances,paid.symbol,paid.n)
             } else add(&balances,p.weight.symbol,p.weight.n)
@@ -311,6 +320,13 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
         posts.add(Posting(bucket.clone(),Amount("",0L,unitStyle()),Amount("",0L,unitStyle()),"","",t.marker.clone(),false,true,"",0,false,false))
     }
     if (missing == -1) return posts
+    var swapUnits: MutableMap<String,Boolean> = mutableMapOf()
+    if (o.command == "bal" || o.command == "reg") {
+        for (p in posts) {
+            val currency = swapCurrency(p,o)
+            if (currency != "") swapUnits[currency] = true
+        }
+    }
     for (p in posts) {
         if (p.implied) continue
         // An implied transfer mirrors the lot itself. Its annotation cannot
@@ -322,6 +338,8 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
         }
         val w = copyAmount(p.weight)
         val name = w.symbol.clone()
+        // A lot does not declare the currency style of a later payment.
+        if (swapUnits.contains(name) && transferRequired(p)) continue
         val old = styles[name] ?: unitStyle()
         if (!styles.contains(name) || (old.precision == 0 && w.style.precision > 0 && get(names,code("format",name)) == "")) {
             val exchange = virtualTrade(p.raw) || (p.raw.contains(" @") && before(p.raw," @").contains(" {") && costBasis(p,o).symbol != name)
@@ -356,8 +374,9 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
             return posts
         }
     }
-    if (posts.size > 2) {
-        val offsets = multiTransfers(t,posts,missing,o)
+    if (payments || posts.size > 2) {
+        val offsets = if (payments) multiTransfers(t,paymentTerms(posts,o),missing,o,true)
+            else multiTransfers(t,posts,missing,o,false)
         if (offsets.size > 0) {
             // The first offset fills the blank. Ledger appends the other
             // offsets as generated postings, excluded from --actual.
@@ -407,15 +426,18 @@ fun allAmountsMissing(posts: MutableList<Posting>): Boolean {
 
 fun journalClock(o: Options): String = if (o.has("--now")) o.opt("--now") else "2030/06/15"
 
-fun journal(text: String, o: Options): Book {
+fun journal(text: String, inout o: Options): Book {
     var styles: MutableMap<String,Style> = mutableMapOf()
     var entries: MutableList<Entry> = mutableListOf()
     var active: MutableList<Stamp> = mutableListOf()
     if (o.has("--base") || o.opt("--exchange") == "s") styles["\0base"] = unitStyle()
     if (o.has("--time-colon")) styles["\0colon"] = unitStyle()
     var prices: MutableList<Quote> = mutableListOf()
+    var scales: MutableMap<String,Int> = mutableMapOf()
     var conversions: MutableMap<String,Conversion> = mutableMapOf()
     var stock = inventory()
+    var pool = lotPool()
+    val references = text.contains(" {") && text.contains(" [")
     var basisTargets: MutableMap<String,Boolean> = mutableMapOf()
     var history: MutableList<Prior> = mutableListOf()
     var cycles: MutableList<Schedule> = mutableListOf()
@@ -430,6 +452,12 @@ fun journal(text: String, o: Options): Book {
     var seen: MutableMap<String,Int> = mutableMapOf()
     var originalSpans: MutableMap<String,Location> = mutableMapOf()
     val lines = expandFiles(text,o.path,0).lines()
+    for (line in lines) {
+        if (line.contains(" =") || line.contains("\t=")) {
+            o.flags["balance-lots"] = "1"
+            break
+        }
+    }
     var year = journalClock(o)
     var defaultUnit = ""
     var names: MutableMap<String,String> = mutableMapOf()
@@ -559,12 +587,19 @@ fun journal(text: String, o: Options): Book {
         val no = i
         val chars = line.toCharArray()
         if (!digit(chars[0])) {
-            if ((line.startsWith("C ") || line.startsWith("C\t")) && o.has("--exchange")) {
-                conversionLine(rest(line,2),o,&prices,&styles,&conversions)
+            if (o.command == "reg" && o.has("--gain") && !o.has("--exchange") &&
+                (line.startsWith("C ") || line.startsWith("C\t"))) {
+                cashConversion(rest(line,2),&o)
+                continue
+            }
+            if ((line.startsWith("C ") || line.startsWith("C\t")) && (o.has("--exchange") || unitLotReport(o))) {
+                conversionLine(rest(line,2),&o,&prices,&styles,&conversions,&scales)
                 continue
             }
             if (line.startsWith("P ")) {
+                val start = prices.size
                 priceLine(rest(line,2),o,&prices,&styles)
+                if (prices.size > start) rememberPriceScale(prices[start],names,&scales)
                 continue
             }
             if (!line.startsWith("account ") && !line.startsWith("commodity ") &&
@@ -589,7 +624,7 @@ fun journal(text: String, o: Options): Book {
         val span = Location(no,i)
         val begin = history.size
         var issue = ""
-        var posts = transaction(t,content,defaultUnit,comma,no,names,o,conversions,&history,&styles,&issue,stock)
+        var posts = transaction(t,content,defaultUnit,comma,no,names,o,conversions,&history,&styles,&issue,stock,&pool)
         if (o.has("--permissive")) {
             var amount = 0L
             val real = assignmentIndex(posts,false,styles,&amount)
@@ -646,16 +681,43 @@ fun journal(text: String, o: Options): Book {
             names[code("seen",uuid)] = "1"
         }
         if (wantPrices(o)) inferredPrices(t,posts,o,&prices)
-        if (matching(o) || (!wantPrices(o) && ((o.has("--basis") && o.command == "bal") || (o.has("lot-total") && !o.has("--basis") && !o.has("--price"))))) {
-            var cost = Amount("",0L,unitStyle())
-            for (virtual in arrayOf(false,true)) {
-                val at = pairBasis(posts,virtual,prices,basisTargets,&cost)
-                if (at >= 0) {
-                    val changed = withWeight(posts[at],copyAmount(cost))
-                    posts[at] = changed
+        val market = o.has("--market") && o.command == "bal" && !o.has("--basis") && !o.has("--price")
+        val infer = matching(o) || o.has("lot-amount") || market || (wideLotReport(o) && !o.has("--price")) || (!wantPrices(o) &&
+            ((o.has("--basis") && o.command == "bal") || (o.has("lot-total") && !o.has("--basis") && !o.has("--price"))))
+        if (infer || o.has("balance-lots")) {
+            // The parser records quantities as it reads each line. Once the
+            // exchange is known, later assertions need its complete lot even
+            // for a report that does not show or price any lots.
+            val real = pairBasis(posts,false,prices,basisTargets)
+            val virtual = pairBasis(posts,true,prices,basisTargets)
+            // Two-posting quotes already come from inferredPrices. A split
+            // purchase needs a single quote for the aggregate exchange.
+            if (market && posts.size > 2 && real != null) {
+                val rate = rounded(divide(real.cost.n,real.units),8)
+                val seq = prices.size
+                if (rate > 0L) prices.add(Quote(t.date.clone(),"00:00:00",real.source.clone(),
+                    real.cost.symbol.clone(),rate,1000000000L,real.cost.style.precision,seq,false,false))
+            }
+            if (real != null || virtual != null) {
+                val track = o.has("balance-lots")
+                if (track) revertHistory(&history,begin)
+                var at = 0
+                while (at < posts.size) {
+                    val changed = exchangePosting(posts[at],real,virtual)
+                    if (changed != null) {
+                        val rates = o.has("lot-amount") || (scalarRegister(o) && (wideLotReport(o) || o.has("lot-total")))
+                        if (rates && !o.has("--lots-actual") && !matching(o) && !wantPrices(o) && !o.has("--price")) {
+                            val digits = priceStyle(styles,changed.weight.symbol).precision
+                            val rate = if (changed.virtual) pairRate(virtual,changed,digits,o) else pairRate(real,changed,digits,o)
+                            o.pairRates[changed.line] = rate
+                        }
+                        if (track) record(t,changed,o,&history)
+                        basisTargets[changed.weight.symbol.clone()] = true
+                        if (infer) posts[at] = changed
+                    } else if (track) record(t,posts[at],o,&history)
+                    at = at+1
                 }
             }
-            // Both groups must see the same opening set of quote currencies.
             for (p in posts) {
                 if (p.units.symbol != p.weight.symbol && !p.implied && !virtualTrade(p.raw) &&
                     !fixedLot(p.raw) && (hasTrade(p.raw) || !hasDetails(p.raw))) {
@@ -663,9 +725,19 @@ fun journal(text: String, o: Options): Book {
                 }
             }
         }
+        if (references) {
+            recordLotStyles(posts,&pool.currencies)
+            for (p in posts) {
+                if (hasTrade(p.raw) && !p.generated && !p.implied) {
+                    val named = tradedPrice(t,p,o,styles,&pool)
+                    if (named != null) o.namedRates[p.line] = named
+                }
+            }
+        }
         if (matching(o)) stock.commit(t,posts,o)
         entries.add(Entry(t,posts))
     }
+    for ((line,flag) in pool.inherited) { o.inheritedLots[line] = flag }
     if (errors != 0) exitProcess(if (errors < 64) errors else 63)
     for (start in active) {
         val now = o.opt("--now")
@@ -681,11 +753,12 @@ fun journal(text: String, o: Options): Book {
             for (p in e.posts) { names[code("posted",p.account)] = "1" }
         }
     }
-    if ((showLots(o) || (o.command == "bal" && o.has("--dc"))) && !wantPrices(o) && !o.has("--basis")) {
+    if ((showLots(o) || (o.command == "reg" && o.has("--equity")) || (o.command == "bal" && o.has("--dc"))) && !wantPrices(o) && !o.has("--basis")) {
         val known = collectLotStyles(entries,styles,false)
         for (e in entries) { applyLotStyles(e.posts,known,&styles) }
     }
-    if ((o.command == "reg" || o.has("--plopen")) && prices.size > 0) registerPriceScale(prices,names,&styles)
+    if ((o.command == "reg" || o.command == "bal" || o.has("--plopen")) && scales.size > 0)
+        registerPriceScale(scales,names,entries,&styles)
     // A forced time unit keeps its default scale even when all postings
     // were entered in seconds. Preserve any finer declared precision.
     val requested = o.opt("--exchange")

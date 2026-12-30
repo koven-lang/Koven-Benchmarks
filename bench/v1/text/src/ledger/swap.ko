@@ -1,0 +1,85 @@
+package ledger
+import koven.text.*
+
+// For an exchange through a common currency, Ledger subtracts the
+// quantity's scale from the rewritten cost's scale. A total lot price
+// first goes through a division, which contributes six guard digits.
+fun swapPrecision(p: Posting, left: String, right: String, o: Options): Int {
+    val source = p.units.style.precision
+    val payment = p.weight.style.precision
+    val base = settlementPrice(left,o).style.precision
+    val received = settlementPrice(right,o).style.precision
+    val held = base+source+(if (left.contains(" {{")) source+6 else 0)
+    val paid = received+payment+(if (right.startsWith("@")) 0 else source)+
+        (if (right.contains(" {{")) payment+6 else 0)
+    val digits = if (held > paid) held else paid
+    return if (digits > source) digits-source else digits
+}
+
+// Trade and lot prices never declare a commodity's layout. Keep the
+// settlement digits, but use the style of real amounts or a declaration.
+fun counterLayout(p: Posting, names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Unit {
+    if (p.implied || p.virtual || p.units.symbol == p.weight.symbol) return
+    val key = p.weight.symbol.clone()
+    if (!styles.contains(key) || names.contains(code("format",key))) return
+    val prior = priceStyle(styles,key)
+    val style = priceStyle(o.lotStyles,key)
+    styles[key] = Style(prior.precision,style.prefix,style.spaced,style.grouped,style.comma)
+}
+
+// The amount and the residual can have different display scales.
+// A lot price does not declare its currency's prefix, spacing or scale.
+fun swapStyles(entries: MutableList<Entry>, names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Unit {
+    for (entry in entries) {
+        for (p in entry.posts) {
+            if (entry.posts.size == 2 && p.implied && !p.virtual) {
+                val other = if (entry.posts[0].implied) 1 else 0
+                counterLayout(entry.posts[other],names,o,&styles)
+            }
+            val unit = swapCurrency(p,o)
+            if (unit == "") continue
+            val trade = tradeText(p.raw)
+            val left = before(trade," @")
+            val right = after(trade," @")
+            val style = priceStyle(o.lotStyles,unit)
+            // When -X cannot exchange a basis, its currency may have
+            // no native posting at all. Never replace a known style.
+            if (o.has("--basis") && o.has("--exchange") && !styles.contains(unit))
+                styles[unit.clone()] = style
+            for (row in entry.posts) {
+                if (!row.implied || row.virtual || row.units.symbol != unit || row.units.n%1000000000L == 0L) continue
+                val key = code("\0swap"+row.line.toString(),unit)
+                if (styles.contains(key)) continue
+                var digits = swapPrecision(p,left,right,o)
+                if (style.precision > 0 || (digits < 9 && rounded(row.units.n,digits) != row.units.n)) digits = -1
+                styles[key] = Style(digits,style.prefix,style.spaced,style.grouped,style.comma)
+                styles["\0swap"] = unitStyle()
+            }
+        }
+    }
+}
+
+fun swapScale(p: Posting, symbol: String, styles: MutableMap<String,Style>): Int {
+    if (!p.implied || p.units.symbol != symbol) return 0
+    val marker = styles[code("\0swap"+p.line.toString(),symbol)] ?: unitStyle()
+    return marker.precision
+}
+
+// Only a single inferred counterposting keeps these extra places.
+// Account, ancestor and report totals can reach that threshold separately.
+fun trackOffset(name: String, symbol: String, digits: Int, inout sums: MutableMap<String,Long>): Unit {
+    val key = offsetDigits(name,symbol)
+    if (sums.contains(key) || (digits != 0 && sums.contains(code(name,symbol)))) sums[key] = -1L
+    else if (digits != 0) sums[key] = digits.toLong()
+}
+
+fun swapCurrency(p: Posting, o: Options): String {
+    if (p.virtual || !p.raw.contains(" {") || !hasTrade(p.raw)) return ""
+    val raw = tradeText(p.raw)
+    val left = before(raw," @")
+    val right = after(raw," @")
+    if (!left.contains(" {") || !right.contains(" {")) return ""
+    val unit = settlementPrice(left,o).symbol.clone()
+    if (unit == "" || unit == p.weight.symbol || settlementPrice(right,o).symbol != unit) return ""
+    return unit
+}

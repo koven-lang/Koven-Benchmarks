@@ -1,0 +1,109 @@
+package numbers
+import koven.text.*
+import koven.math.abs
+
+// The products in a weighted average can exceed Long even when all
+// amounts fit. Use the same base-10^8 limbs as the decimal reader.
+fun productDigits(a: Long, b: Long): MutableList<Int> {
+    var result: MutableList<Int> = mutableListOf(0)
+    var x = a
+    var offset = 0
+    while (x != 0L) {
+        val digit = abs(x%100000000L)
+        x = x/100000000L
+        var y = b
+        var carry = 0L
+        var i = offset
+        while (y != 0L || carry != 0L) {
+            if (i == result.size) result.add(0)
+            val part = digit*abs(y%100000000L)+carry+result[i].toLong()
+            result[i] = (part%100000000L).toInt()
+            carry = part/100000000L
+            y = y/100000000L
+            i = i+1
+        }
+        offset = offset+1
+    }
+    return result
+}
+
+fun addDigits(inout a: MutableList<Int>, b: MutableList<Int>): Unit {
+    var i = 0
+    var carry = 0
+    while (i < b.size || carry != 0) {
+        if (i == a.size) a.add(0)
+        val v = a[i]+carry+(if (i < b.size) b[i] else 0)
+        a[i] = v%100000000
+        carry = v/100000000
+        i = i+1
+    }
+}
+
+// Emit one digit per step, then round just once, half away from zero.
+fun ratioDigits(num: MutableList<Int>, den: MutableList<Int>, negative: Boolean, places: Int): String =
+    quotientDigits(num,den,negative,places,"/")
+
+// Ledger int rounds ties to even, truncated discards the remainder.
+// Both share the same exact quotient as ordinary half-up price display.
+fun quotientDigits(num: MutableList<Int>, den: MutableList<Int>, negative: Boolean, places: Int, mode: String): String {
+    var rem: MutableList<Int> = mutableListOf(0)
+    var output: MutableList<Int> = mutableListOf()
+    val width = num.size*8
+    var i = 0
+    var scale = 10000000
+    while (i < width+places) {
+        val digit = if (i < width) num[num.size-1-i/8]/scale%10 else 0
+        scale = if (scale == 1) 10000000 else scale/10
+        multiply(&rem,10,digit)
+        var q = 0
+        while (compareDigits(rem,den) >= 0) {
+            subtractDigits(&rem,den)
+            q = q+1
+        }
+        output.add(q)
+        i = i+1
+    }
+    multiply(&rem,2,0)
+    val half = compareDigits(rem,den)
+    val up = half > 0 || (half == 0 && (mode != "int" || output[output.size-1]%2 == 1))
+    if (mode != "truncated" && up) {
+        i = output.size-1
+        while (i > 0 && output[i] == 9) {
+            output[i] = 0
+            i = i-1
+        }
+        output[i] = output[i]+1
+    }
+    var start = 0
+    while (start+1 < width && output[start] == 0) { start = start+1 }
+    var end = output.size
+    while (end > width && output[end-1] == 0) { end = end-1 }
+    return buildString { b ->
+        if (negative && (end > width || output[start] != 0)) b.append('-')
+        var at = start
+        while (at < end) {
+            if (at == width) b.append('.')
+            b.append(Char(48+output[at]))
+            at = at+1
+        }
+    }
+}
+
+// (a*b - c*d) / (d*e). Keeping the two products exact also covers
+// repricing the previous balance after the current row has been rounded.
+public fun weightedRatio(a: Long, b: Long, c: Long, d: Long, e: Long, places: Int): String? {
+    if (d == 0L || e == 0L || places < 0 || places > 4096) return null
+    var x = productDigits(a,b)
+    var y = productDigits(c,d)
+    val den = productDigits(d,e)
+    val negX = (a < 0L) != (b < 0L)
+    val negY = (c < 0L) != (d < 0L)
+    val negative = negX != ((d < 0L) != (e < 0L))
+    if (negX != negY) addDigits(&x,y)
+    else if (compareDigits(x,y) >= 0) subtractDigits(&x,y)
+    else {
+        subtractDigits(&y,x)
+        return ratioDigits(y,den,!negative,places)
+    }
+    return ratioDigits(x,den,negative,places)
+}

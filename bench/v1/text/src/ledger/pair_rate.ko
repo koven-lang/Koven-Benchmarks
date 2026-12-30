@@ -1,0 +1,296 @@
+package ledger
+import koven.text.*
+import numbers.scaledDecimal
+import numbers.weightedRatio
+import numbers.priceComponent
+
+class PairRate(val raw: String, val shown: String, val unit: String, val scale: Int, val places: Int)
+
+fun rateText(rates: MutableMap<Int,PairRate>, line: Int, full: Boolean): String {
+    borrow val rate = rates.requireValue(line)
+    return if (full || rate.shown == "") rate.raw.clone() else rate.shown.clone()
+}
+
+// Ledger rounds the price of the written unit before reducing a time
+// posting to seconds. Promotion uses that same rounded price.
+fun pairRate(basis: PairBasis?, p: Posting, precision: Int, o: Options): PairRate {
+    if (basis == null) unsupported("missing exchange ratio")
+    val time = p.units.symbol == "s"
+    val source = if (time) amount(before(tradeText(p.raw)," =").trim(),"",o.has("--decimal-comma")) else copyAmount(p.units)
+    val scale = if (source.symbol == "h") 3600 else if (source.symbol == "m") 60 else 1
+    val places = precision+source.style.precision+6
+    val unit = weightedRatio(basis.cost.n,scale.toLong(),0L,1L,basis.units,places)
+    if (unit == null) unsupported("exchange price precision")
+    if (!time) return PairRate(unit.clone(),"",unit,1,places+source.style.precision+6)
+    // Each division adds six guard digits. The m->s conversion carries
+    // six positions, h->m a further eight. Reduction through m caps
+    // the intermediate seconds precision at six for the hour path.
+    val carried = if (scale == 3600) 14 else 6
+    val reduced = if (scale == 3600) 6 else 6+source.style.precision
+    val digits = if (scale == 1) places+source.style.precision+6 else places+12+carried+reduced
+    val raw = if (scale == 1) unit.clone() else scaledDecimal(unit,1,scale,digits) ?: unsupported("seconds rate")
+    val n = abs(p.units.n)
+    val shown = if (o.has("--base") || n < 60000000000L) 1 else if (n < 3600000000000L) 60 else 3600
+    if (shown == 1) return PairRate(raw,"",unit,scale,digits)
+    if (shown == scale) return PairRate(raw,unit.clone(),unit,scale,digits)
+    val promoted = scaledDecimal(unit,shown,scale,digits+7)
+    if (promoted == null) unsupported("promoted rate")
+    return PairRate(raw,promoted,unit,scale,digits)
+}
+
+// decimalLiteral checks the accumulator before appending each digit.
+// Keep the normal key for every representable quote, including ten-digit
+// prices that can also have been written explicitly in the same lot.
+fun oversizedRate(raw: String): Boolean {
+    val whole = before(raw,".")
+    if (whole.byteLength() != 10) return whole.byteLength() > 10
+    val fraction = after(raw,".")+"000000000"
+    return whole+cut(fraction,0,9) > "9000000000000000009"
+}
+
+// A price carries signed numerator / positive denominator. A literal
+// on the left uses commodity precision, a price retains guard digits.
+fun component(a: String, op: String, b: String): String =
+    priceComponent(a,op,b,0) ?: unsupported("price component range")
+
+fun ratioPrice(symbol: String, top: String, bottom: String, places: Long, style: Style): Value {
+    if (bottom == "0") die("Divide by zero")
+    if (top.byteLength() > 4096 || bottom.byteLength() > 4096 || places > 4096L || places < -4097L)
+        unsupported("price arithmetic range")
+    return Value(17,code(symbol,top+"/"+bottom),places,style)
+}
+
+fun writtenPrice(symbol: String, raw: String, scale: Int, places: Int, style: Style): Value {
+    val digits = after(raw,".")
+    val den = buildString { b ->
+        b.append(scale.toString())
+        for (c in digits.toCharArray()) { b.append('0') }
+    }
+    val whole = before(raw,".")
+    val magnitude = unsignedRate(whole)+digits
+    var offset = 0
+    while (offset+1 < magnitude.byteLength() && cut(magnitude,offset,offset+1) == "0") { offset = offset+1 }
+    val normalized = rest(magnitude,offset)
+    val top = if (whole.startsWith("-") && normalized != "0") "-"+normalized else normalized.clone()
+    return ratioPrice(symbol,top,den,places.toLong(),style)
+}
+
+fun boundPair(rates: MutableMap<Int,PairRate>, line: Int, symbol: String, style: Style): Value {
+    borrow val r = rates.requireValue(line)
+    return writtenPrice(symbol,r.unit,r.scale,r.places,style)
+}
+
+// A total is rounded once when the lot is created. The retained
+// precision for later arithmetic still includes the original divisor.
+// A trade written per unit first multiplies by quantity, then divides.
+fun boundAnnotation(lot: Lot, p: Posting, o: Options): Value {
+    borrow val price = lot.price
+    val raw = if (lot.extra == "") decimal(price.n,0,false,false)
+              else decimal(price.n,9,false,false)+lot.extra
+    val input = tradeText(p.raw)
+    val units = before(input," @")
+    val explicit = units.contains(" {")
+    val body = if (explicit) before(after(units," {"),"}").trim()
+               else before(before(before(after(input," @")," =")," {")," [").trim()
+    val total = if (explicit) body.startsWith("{") else body.startsWith("@")
+    var unit = if (total) rest(body,1).trim() else body.clone()
+    if (unit.startsWith("=")) unit = rest(unit,1).trim()
+    var places = after(raw,".").byteLength()
+    if (unit != "" && !unit.startsWith("(")) {
+        val written = decimalLiteral(unit,"",o.has("--decimal-comma"))
+        if (written.symbol == price.text) {
+            places = written.style.precision
+            if (!explicit || total) {
+                val digits = p.units.style.precision
+                places = places+digits+6+(if (total) 0 else digits)
+            }
+        }
+    }
+    val scale = if (!pricedTime(p,o)) 1 else if (p.units.symbol == "h") 3600 else if (p.units.symbol == "m") 60 else 1
+    if (scale != 1) places = places+(if (scale == 3600) 19 else 12)
+    val rate = writtenPrice(price.text,raw,scale,places,price.style)
+    // A later spelling of an existing time lot reuses the first
+    // annotation's display precision, including in derived expressions.
+    if (pricedTime(p,o) && o.lotQuotes.size > 0) {
+        val common = code("\0time-key",timeAnnotation(rate,lot,o,false,3600))
+        val digits = get(o.lotQuotes,code("\0time-precision",common))
+        if (digits != "") return Value(17,rate.text.clone(),integer(digits).toLong(),rate.style)
+    }
+    return rate
+}
+
+fun priceTop(x: Value): String =
+    if (x.kind == 17) before(after(x.text,"\0"),"/") else x.n.toString()
+
+fun priceBottom(x: Value): String =
+    if (x.kind == 17) after(after(x.text,"\0"),"/") else "1000000000"
+
+// n >= 0 retains all significant places for printing. A negative n
+// encodes -(places+1) so display rounding can be undone by unround.
+fun pricePlaces(x: Value): Long =
+    if (x.kind != 17) x.style.precision.toLong() else if (x.n >= 0L) x.n else -1L-x.n
+
+fun rateNumber(v: Value): String {
+    val places = if (v.n < 0L) v.style.precision else pricePlaces(v).toInt()
+    val raw = priceComponent(priceTop(v),"/",priceBottom(v),places) ?: unsupported("price precision")
+    return if (raw == "0" && priceTop(v).startsWith("-")) "-0" else raw
+}
+
+// round changes display, roundto changes the value used by later operations.
+fun priceRounding(x: Value, y: Value, name: String): Value {
+    val places = pricePlaces(x)
+    if (name == "round") return Value(17,x.text.clone(),-1L-places,x.style)
+    if (name == "unround") return Value(17,x.text.clone(),places,x.style)
+    if (name == "int" || name == "to_int") {
+        val n = component(priceTop(x),"int",priceBottom(x))
+        return ratioPrice("",n,"1",0L,unitStyle())
+    }
+    if (name == "truncated") {
+        val raw = priceComponent(priceTop(x),"truncated",priceBottom(x),places.toInt()) ?: unsupported("price truncation")
+        return writtenPrice(before(x.text,"\0"),raw,1,places.toInt(),x.style)
+    }
+    if (y.kind != 1 || y.n < 0L || y.n%1000000000L != 0L || y.n/1000000000L > 4096L) unsupported("price rounding")
+    val raw = priceComponent(priceTop(x),"/",priceBottom(x),(y.n/1000000000L).toInt()) ?: unsupported("price rounding")
+    return writtenPrice(before(x.text,"\0"),raw,1,places.toInt(),x.style)
+}
+
+fun unsignedRate(raw: String): String = if (raw.startsWith("-")) rest(raw,1) else raw.clone()
+
+fun negatePrice(v: Value): Value =
+    ratioPrice(before(v.text,"\0"),component("0","-",priceTop(v)),priceBottom(v),v.n,v.style)
+
+fun priceDifference(a: Value, op: String, b: Value): String {
+    val left = component(priceTop(a),"*",priceBottom(b))
+    val right = component(priceTop(b),"*",priceBottom(a))
+    return component(left,op,right)
+}
+
+fun comparePairPrice(a: Value, b: Value): Int {
+    val diff = priceDifference(a,"-",b)
+    return if (diff == "0") 0 else if (diff.startsWith("-")) -1 else 1
+}
+
+fun integralPrice(v: Value, ceiling: Boolean): Value {
+    val top = priceTop(v)
+    val den = priceBottom(v)
+    val near = component(top,"/",den)
+    val diff = component(top,"-",component(near,"*",den))
+    val adjust = diff != "0" && diff.startsWith("-") != ceiling
+    val whole = if (adjust) component(near,if (ceiling) "+" else "-","1") else near.clone()
+    return ratioPrice(before(v.text,"\0"),whole,"1",v.n,v.style)
+}
+
+fun priceOperation(a: Value, op: String, b: Value): Value {
+    val left = before(a.text,"\0")
+    val right = before(b.text,"\0")
+    val symbol = if (left == "") right.clone() else left.clone()
+    val base = if (left == "" || (right != "" && b.kind == 17)) b.style else a.style
+    val digits = if (left == right && left != "" && a.style.precision > b.style.precision) a.style.precision
+                 else if (left == right && left != "") b.style.precision else base.precision
+    val style = Style(digits,base.prefix,base.spaced,base.grouped,base.comma)
+    val natural = a.kind == 17 && a.n >= 0L
+    val x = pricePlaces(a)
+    val y = pricePlaces(b)
+    if (op == "+" || op == "-") {
+        if (left != right) unsupported("mixed price expression")
+        val top = priceDifference(a,op,b)
+        if (op == "-" && top == "0") return num(0L)
+        val precision = if (x > y) x else y
+        val places = if (!natural && symbol != "") -1L-precision else precision
+        return ratioPrice(symbol,top,component(priceBottom(a),"*",priceBottom(b)),places,style)
+    }
+    if (op != "*" && op != "/") unsupported("price operator "+op)
+    val factor = if (op == "*") priceTop(b) else priceBottom(b)
+    val divisor = if (op == "*") priceBottom(b) else priceTop(b)
+    val top = component(priceTop(a),"*",factor)
+    val signed = if (divisor.startsWith("-")) component("0","-",top) else top.clone()
+    val precision = x+y+(if (op == "/") 6L else 0L)
+    val limited = if (precision > digits.toLong()+6L) digits.toLong()+6L else precision
+    val places = if (!natural && symbol != "") -1L-limited else precision
+    return ratioPrice(symbol,signed,component(priceBottom(a),"*",unsignedRate(divisor)),places,style)
+}
+
+fun accountPrice(x: Value): Value {
+    if (x.kind != 17) return dup(x)
+    val raw = rateNumber(x)
+    if (oversizedRate(unsignedRate(raw)) || after(raw,".").byteLength() > 9) unsupported("price arithmetic range")
+    val result = Value(1,before(x.text,"\0"),amount(raw,"",false).n,x.style)
+    if (comparePairPrice(x,result) != 0) unsupported("inexact account price")
+    return result
+}
+
+fun pricePercent(a: Value, b: Value): Value {
+    val fraction = priceOperation(a,"/",b)
+    val n = component(priceTop(fraction),"*","100")
+    val raw = priceComponent(n,"/",priceBottom(fraction),2) ?: unsupported("price percentage")
+    val signed = if (raw == "0" && n.startsWith("-")) "-0" else raw.clone()
+    return text(priceLabel(signed,"%",Style(2,false,false,false,false)))
+}
+
+// Do not fold a unitless amount or a different currency into the
+// numerator. Keep components in the same environment as other balances.
+fun priceParts(v: Value, env: MutableMap<String,Value>, inout parts: MutableList<Value>): Unit {
+    if (v.kind != 9) {
+        // The unitless component must survive a later divide and multiply.
+        if (v.kind == 1 && v.text == "") {
+            parts.add(writtenPrice("",decimal(v.n,0,false,false),1,v.style.precision,unitStyle()))
+            return
+        }
+        parts.add(dup(v))
+        return
+    }
+    var i = 0
+    while (env.contains(componentKey(v.n,i))) {
+        parts.add(resolve(env,componentKey(v.n,i)))
+        i = i+1
+    }
+}
+
+fun priceBalance(a: Value, op: String, b: Value, inout env: MutableMap<String,Value>): Value {
+    var parts: MutableList<Value> = mutableListOf()
+    priceParts(a,env,&parts)
+    var add: MutableList<Value> = mutableListOf()
+    priceParts(b,env,&add)
+    for (part in add) {
+        val key = before(part.text,"\0")
+        var i = 0
+        while (i < parts.size && before(parts[i].text,"\0") < key) { i = i+1 }
+        if (i < parts.size && before(parts[i].text,"\0") == key) {
+            val value = apply(op,parts[i],part,false)
+            parts[i] = value
+        } else {
+            val value = if (op == "+") dup(part) else if (part.kind == 17) negatePrice(part)
+                        else Value(1,part.text.clone(),-part.n,part.style)
+            if (i == parts.size) parts.add(value) else parts.insertAt(i,value)
+        }
+    }
+    return balanceValue(parts,&env)
+}
+
+fun includesPrice(v: Value, env: MutableMap<String,Value>): Boolean {
+    if (v.kind != 9) return v.kind == 17
+    var i = 0
+    while (env.contains(componentKey(v.n,i))) {
+        if (resolve(env,componentKey(v.n,i)).kind == 17) return true
+        i = i+1
+    }
+    return false
+}
+
+// A scalar may scale each balance component. A currency amount may not
+// relabel those components or collapse them into a common currency.
+fun checkPriceScale(s: String, op: String, x: Value, y: Value, env: MutableMap<String,Value>): Unit {
+    val left = x.kind == 9
+    val factor = if (left) dup(y) else dup(x)
+    if ((factor.kind != 17 && factor.kind != 1) || before(factor.text,"\0") == "") return
+    val line = renderBody(s,0,false)
+    evalErrorHeader(line,line.byteLength(),0)
+    if (op == "*") reportEvalError("While multiplying "+stringOf(y)+" with "+stringOf(x)+":\n")
+    else reportEvalError("While dividing "+stringOf(x)+" by "+stringOf(y)+":\n")
+    if (env.contains("filename") && resolve(env,"filename").text == "/dev/stdin")
+        reportEvalError("While handling posting from streamed input:\n")
+    val a = if (left) "a balance" else "an amount"
+    val b = if (left) "an amount" else "a balance"
+    if (op == "*") die("Cannot multiply "+a+" with "+b)
+    die("Cannot divide "+a+" by "+b)
+}

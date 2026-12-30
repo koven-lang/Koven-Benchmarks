@@ -154,5 +154,5 @@ fun hasExchange(posts: MutableList<Posting>): Boolean {
 }
 
 fun inferredLot(p: Posting, o: Options): Boolean =
-    matching(o) && !p.implied && !hasDetails(p.raw) && !hasTrade(p.raw) && p.units.n != 0L &&
+    (matching(o) || wideLotReport(o) || o.pairRates.contains(p.line) || o.has("balance-lots") || o.has("lot-amount") || o.has("--market")) && !p.implied && !hasDetails(p.raw) && !hasTrade(p.raw) && p.units.n != 0L &&
         p.units.symbol != p.weight.symbol && p.weight.symbol != ""

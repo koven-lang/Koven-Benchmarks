@@ -1,0 +1,136 @@
+package ledger
+import koven.text.*
+
+// Use reduced quantities as lot identities. Exchange reports have their
+// own quote routing and can defer a reduction until valuation.
+fun unitLotReport(o: Options): Boolean =
+    wideLotReport(o) && (!o.has("--format") || o.command == "reg") && !o.has("--amount") && !o.has("--price") &&
+        !o.has("--dc") && !o.has("--lots-actual") && !matching(o)
+
+fun exactUnitPrice(n: Long, num: Long, den: Long): Long {
+    if (n%(den/commonFactor(num,den)) != 0L) unsupported("inexact converted unit price")
+    return applyRatio(n,num,den)
+}
+
+// A lot expressed in a larger unit keeps its date, tag and fixed marker.
+// Scale its unit cost inversely, so the total cost is unchanged.
+fun largerLots(entries: MutableList<Entry>, inout o: Options): Unit {
+    for (e in entries) {
+        for (p in e.posts) {
+            if (!o.largerUnits.contains(p.units.symbol)) continue
+            val lot = details(e.transaction,p,o)
+            // A rounded per-small-unit price could become a visibly wrong
+            // large-unit quote, or merge lots with distinct original costs.
+            if (lot.price.kind == 1 && p.units.n != 0L && (inferredLot(p,o) ||
+                p.raw.contains(" @@") || p.raw.contains(" {{"))) {
+                val exact = exactUnitPrice(abs(p.weight.n),1000000000L,abs(p.units.n))
+                if (exact != lot.price.n || lot.extra != "") unsupported("rounded converted unit price")
+            }
+            if (o.has("--base") || o.command == "equity") continue
+            var symbol = p.units.symbol.clone()
+            var key = annotated(symbol,lot,o,false)
+            if (key == symbol || o.largerUnits.contains(key)) continue
+            var price = lot.price.n
+            while (o.largerUnits.contains(symbol)) {
+                val rate = pendingConversion(symbol,o.largerUnits)
+                if (lot.extra != "") unsupported("wide converted price")
+                price = exactUnitPrice(price,rate.units,rate.price.n)
+                val value = Value(lot.price.kind,lot.price.text.clone(),price,lot.price.style)
+                val scaled = Lot(value,lot.fixed,lot.day.clone(),lot.tag.clone(),"",lot.formula.clone())
+                symbol = rate.price.symbol.clone()
+                val next = annotated(symbol,scaled,o,false)
+                o.largerUnits[key.clone()] = Conversion(rate.units,Amount(next.clone(),rate.price.n,rate.price.style))
+                key = next
+            }
+        }
+    }
+}
+
+// Choose a display denomination only after summing reduced positions.
+fun largerAmount(unit: String, quantity: Long, styles: MutableMap<String,Style>, o: Options): Amount? {
+    val larger = promotedAmount(unit,quantity,styles,o)
+    if (larger == null) return null
+    return Amount(larger.symbol.clone(),rounded(larger.n,larger.style.precision),larger.style)
+}
+
+// A converted lot price retains digits beyond the commodity display scale.
+fun promotedAmount(unit: String, quantity: Long, styles: MutableMap<String,Style>, o: Options): Amount? {
+    if (quantity == 0L || !o.largerUnits.contains(unit)) return null
+    var symbol = unit.clone()
+    var n = quantity
+    while (o.largerUnits.contains(symbol)) {
+        val step = pendingConversion(symbol,o.largerUnits)
+        val value = applyRatio(n,step.price.n,step.units)
+        if (abs(value) < 1000000000L) break
+        n = value
+        symbol = step.price.symbol.clone()
+    }
+    if (symbol == unit) return null
+    val style = priceStyle(styles,before(symbol,"\0"))
+    return Amount(symbol,n,style)
+}
+
+// Each account and its parent may cross the display threshold separately.
+fun restoreUnits(name: String, units: MutableList<String>, styles: MutableMap<String,Style>, o: Options, inout sums: MutableMap<String,Long>, inout currencies: MutableMap<String,Int>): Unit {
+    for (unit in units) {
+        val key = code(name,unit)
+        val larger = largerAmount(unit,amountFor(sums,key),styles,o)
+        if (larger != null) {
+            sums[key] = 0L
+            add(&sums,code(name,larger.symbol),larger.n)
+            currencies[larger.symbol.clone()] = 1
+        }
+    }
+}
+
+// Each C reduction multiplies by a normalized factor. Its precision
+// contributes to a fractional inferred offset, never to the currency.
+fun counterDigits(posts: MutableList<Posting>, i: Int, o: Options): Int {
+    if (posts[i].units.n%1000000000L == 0L) return 0
+    if (posts.size != 2 || !hasTrade(posts[1-i].raw)) return posts[i].units.style.precision
+    val cost = copyAmount(posts[1-i].weight)
+    var symbol = cost.symbol.clone()
+    var digits = cost.style.precision
+    while (o.smallerUnits.contains(symbol)) {
+        val rate = pendingConversion(symbol,o.smallerUnits)
+        symbol = rate.price.symbol.clone()
+        digits = digits+priceStyle(o.lotStyles,symbol).precision+6
+    }
+    // An integral price without decimal places inherits the quantity scale.
+    if (digits == 0) return posts[1-i].units.style.precision
+    if (o.has("--unround") && digits < 9 && rounded(posts[i].units.n,digits) != posts[i].units.n) return 0
+    return digits
+}
+
+// A single inferred cost carries the written precision of its price,
+// independently of the orientation and spacing of the declared unit.
+fun counterText(symbol: String, n: Long, style: Style, digits: Int): String {
+    // A fractional quote preserves its own precision only if it can
+    // express the complete product. Otherwise use the commodity scale.
+    if (digits > 0 && digits < 9 && rounded(n,digits) != n)
+        return stringOf(Value(1,symbol.clone(),rounded(n,style.precision),style))
+    val fmt = Style(digits,style.prefix,style.spaced,style.grouped,style.comma)
+    val value = Value(1,symbol.clone(),n,fmt)
+    if (digits <= 9) return stringOf(value)
+    return wideLotText(value,replaceText(spaces(digits-9)," ","0"))
+}
+
+// Retain the exact running register in base units, including across reversals.
+fun unitRegisterTotal(sums: MutableMap<String,Long>, symbols: MutableList<String>, styles: MutableMap<String,Style>, o: Options): String {
+    var shown: MutableMap<String,Long> = mutableMapOf()
+    var keys: MutableList<String> = mutableListOf()
+    for (symbol in symbols) {
+        val n = amountFor(sums,code("",symbol))
+        val larger = largerAmount(symbol,n,styles,o)
+        if (larger == null) {
+            advance(&shown,&keys,symbol,n)
+            if (styles.contains("\0settle"+symbol)) {
+                val count = settledCount("",symbol)
+                val digits = code("\0digits",symbol)
+                shown[count.clone()] = amountFor(sums,count)
+                shown[digits.clone()] = amountFor(sums,digits)
+            }
+        } else advance(&shown,&keys,larger.symbol,larger.n)
+    }
+    return totals(shown,keys,styles,"",0,o)
+}

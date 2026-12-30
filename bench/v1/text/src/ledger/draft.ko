@@ -351,7 +351,8 @@ fun draftLine(account: String, raw: String, note: String): String {
     var line = "    "+account
     if (raw != "") {
         val size = before(before(before(raw," @")," (@")," =").toCharArray().size
-        val pad = 52-(if (size > 12) 12 else size)-line.toCharArray().size
+        val limit = if (raw.startsWith("= ")) 11 else 12
+        val pad = 52-(if (size > limit) limit else size)-line.toCharArray().size
         line = line+spaces(if (pad < 2) 2 else pad)+raw
     }
     if (note != "") line = line+"  ; "+note
@@ -451,9 +452,10 @@ fun bookDraft(inout book: Book, o: Options, defaultUnit: String, title: String,
     var issue = ""
     borrow val names = book.names
     borrow val conversions = book.conversions
+    var pool = lotPool()
     var posts = if (copied >= 0) copiedDraft(book.entries[copied],book.styles,o)
                 else transaction(t,lines,defaultUnit,o.has("--decimal-comma"),0,names,o,conversions,
-                                 &history,&book.styles,&issue,stock)
+                                 &history,&book.styles,&issue,stock,&pool)
     if (matching(o) && !hasExchange(posts)) posts = matchSales(t,posts,stock,o)
     if (issue != "") die(issue)
     val printed = copyLines(t,posts,book.styles,o)

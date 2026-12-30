@@ -148,7 +148,8 @@ fun tags(inout names: MutableMap<String,Long>, text: String, values: Boolean): U
     }
 }
 
-fun listEntry(t: Transaction, posts: MutableList<Posting>, o: Options, inout names: MutableMap<String,Long>): Unit {
+fun listEntry(t: Transaction, posts: MutableList<Posting>, o: Options, inout names: MutableMap<String,Long>,
+              inout labels: MutableMap<String,String>): Unit {
     for (p in posts) {
         if (!selected(t,p,o)) continue
         if (o.command == "csv") csv(t,p,o)
@@ -156,15 +157,34 @@ fun listEntry(t: Transaction, posts: MutableList<Posting>, o: Options, inout nam
         else if (o.command == "accounts") add(&names,p.account,1L)
         else if (o.command == "payees") add(&names,t.payee,1L)
         else if (o.command == "commodities") {
-            if (p.units.symbol != "") add(&names,commodityName(p.units.symbol,true),1L)
+            // The commodity map compares base symbols. Only its first
+            // occurrence supplies the printed annotation, even across lots.
+            val key = commodityName(p.units.symbol,true)
+            if (showLots(o)) {
+                val lot = details(t,p,o)
+                val suffix = after(projectedLot(p.units.symbol,lot,o),"\n")
+                if (!names.contains(key)) labels[key.clone()] = suffix.clone()
+                add(&names,key,1L)
+                if (suffix.startsWith(" {")) add(&names,commodityName(lot.price.text,true),1L)
+            } else add(&names,key,1L)
+            // A transfer to an omitted counterposting mirrors the lot and
+            // has no cost. An explicit settlement also counts its currency.
+            var settled = false
+            if (!p.virtual && !p.implied && p.units.symbol != p.weight.symbol) {
+                for (other in posts) {
+                    if (!other.implied && !other.virtual && other.units.symbol == p.weight.symbol) settled = true
+                }
+            }
+            if (hasTrade(p.raw) || settled) add(&names,commodityName(p.weight.symbol,true),1L)
         }
     }
 }
 
 fun listing(entries: MutableList<Entry>, o: Options): Unit {
     var names: MutableMap<String,Long> = mutableMapOf()
+    var labels: MutableMap<String,String> = mutableMapOf()
     for (e in entries) {
-        listEntry(e.transaction,e.posts,o,&names)
+        listEntry(e.transaction,e.posts,o,&names,&labels)
     }
     var keys: MutableList<String> = mutableListOf()
     for ((k,v) in names) { keys.add(k.clone()) }
@@ -178,6 +198,6 @@ fun listing(entries: MutableList<Entry>, o: Options): Unit {
         val prefix = right(template(o.opt("--prepend-format"),&env),optionWidth(o.flags,"--prepend-width",0))
         val body = if (o.has("--count")) "${n} "+k else k.clone()
         if (o.command == "accounts") println(prefix+body+template(o.opt("--append-format"),&env))
-        else println(body)
+        else println(body+get(labels,k))
     }
 }
