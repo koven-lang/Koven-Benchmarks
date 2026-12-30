@@ -86,12 +86,19 @@ def stop_writer(exe, folder, op, stop):
                         reached = message(child)
                         if reached != point:
                             raise ValueError((op, stop, point, reached))
+                        if stop == "resume" and reached == "segment write":
+                            # Preserve the exact pre-publication bytes from the
+                            # same process that will subsequently acknowledge.
+                            shutil.copytree(folder, folder.parent/"pending")
                         if reached == stop:
                             break
                         child.stdin.write(b"go\n")
                         child.stdin.flush()
                     else:
-                        raise ValueError(("unreachable checkpoint", op, stop))
+                        if stop != "resume":
+                            raise ValueError(("unreachable checkpoint", op, stop))
+                        if stream.readline() != ack+b"\r\n":
+                            raise ValueError(("missing acknowledgement", op, stop))
                 child.kill()
                 if child.wait(timeout=5) != -signal.SIGKILL or child.stderr.read():
                     raise ValueError(("unexpected writer exit", op, stop, child.returncode))
@@ -166,6 +173,38 @@ def verify(reader, exe, directory, hashes, op, stage):
     return "new" if visible else "prior"
 
 
+def marker_collisions(root, reference, clean, paused):
+    # A damaged but acknowledged record must not be silently discarded
+    # even at the end of the last nonempty segment.
+    def contents(folder):
+        return {p.name: p.read_bytes() for p in folder.glob("binlog.*")}
+
+    rows = {}
+    for op in ACTIONS:
+        directory = root/(op+"-resume")
+        directory.mkdir()
+        healthy = stop_writer(paused, directory/"writer", op, "resume")
+        damaged = directory/"damaged"
+        damaged.mkdir()
+        copy = damaged/"writer"
+        shutil.copytree(directory/"writer", copy)
+        name, offset = ("binlog.2", 4) if op == "put" else ("binlog.1", 4012)
+        with (copy/name).open("r+b") as segment:
+            segment.seek(offset)
+            segment.write(b"\xff")
+        pending = directory/"pending"
+        if contents(pending) != contents(copy):
+            raise ValueError(("damaged acknowledgement differs from pending record", op))
+        broken = {p.name: sha(p) for p in copy.glob("binlog.*")}
+        rows[op] = dict(segment=name, offset=offset, acknowledged=healthy, corrupted=broken,
+                        pending={p.name: sha(p) for p in pending.glob("binlog.*")})
+        for side, exe in (("koven", clean), ("reference", reference)):
+            rows[op][side] = dict(healthy=verify(side, exe, directory, healthy, op, "ack"),
+                                  corrupted=verify(side, exe, damaged, broken, op, "segment write"))
+        print(op, "acknowledged record with one damaged byte equals pending image", flush=True)
+    return rows
+
+
 def compare(root, reference, clean, paused):
     rows = {}
     for op in ACTIONS:
@@ -217,14 +256,16 @@ def main():
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         root = Path(tmp)
         results = compare(root, reference, clean, paused)
+        collisions = marker_collisions(root, reference, clean, paused)
         restart = root/"restart"
         restart.mkdir()
         cross = recovery(restart, work, clean, True)
     if identity() != before or binaries != {p.name: sha(p) for p in (clean, paused)}:
         raise ValueError("replay inputs changed")
-    report = dict(inputs=before, binaries=binaries, revision=REVISION, crashes=results, cross=cross)
+    report = dict(inputs=before, binaries=binaries, revision=REVISION, crashes=results, cross=cross,
+                  marker_collisions=collisions)
     write_json_atomic(out/"receipt.json", report)
-    print("28 process interruptions and 6 cross-restarts (v5/v7) verified")
+    print("28 process interruptions, 5 marker collisions and 6 cross-restarts (v5/v7) verified")
 
 
 if __name__ == "__main__":
