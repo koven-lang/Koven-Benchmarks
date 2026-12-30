@@ -1,4 +1,5 @@
 """Run beanstalkd's C server assertions against two real loopback servers."""
+import argparse
 import collections
 import os
 from hashlib import sha256
@@ -65,6 +66,20 @@ def instrument(src):
     return tests
 
 
+def quote_v5_restart(src):
+    # Only modern readers quote tube names. Keep both 1.4.6 assertions intact.
+    file = src/"testserv.c"
+    data = file.read_text()
+    start = data.index("\ncttest_binlog_v5()\n{")
+    end = data.index("\n}",start)
+    restart = data.index("\n    port = SERVER();",start,end)
+    old = r'ckrespsub(fd, "\ntube: test\n");'
+    new = r'ckrespsub(fd, "\ntube: \"test\"\n");'
+    if data[start:restart].count(old)!=2 or data[restart:end].count(old)!=2:
+        raise ValueError("unexpected binlog_v5 tube assertions")
+    file.write_text(data[:restart]+data[restart:end].replace(old,new)+data[end:])
+
+
 def legacy_bin(work, src):
     binary = work/"extended/legacy-bin/real-1.4.6"
     if not binary.is_file() or subprocess.check_output([binary,"-v"],text=True).strip()!="beanstalkd 1.4.6":
@@ -86,13 +101,23 @@ def server_env(src, name, side, exe, legacy):
 
 
 def main():
-    work = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("pattern", nargs="?")
+    parser.add_argument("--compiler", type=Path, help="test a local compiler instead of the frozen gate")
+    parser.add_argument("--out", type=Path, help="existing parent directory for fresh results")
+    parser.add_argument("--quoted-v5", action="store_true",
+        help="compatibility replay for binlog_v5 alone, expecting quoted tubes after restart")
+    args = parser.parse_args()
+    work = args.work.resolve()
     up = work/"upstream/beanstalkd"
-    compiler = frozen(work)
-    out = Path(tempfile.mkdtemp(dir=work,prefix="queue-suite-"))
+    if subprocess.check_output(["git","rev-parse","HEAD"], cwd=up, text=True).strip() != REVISION:
+        raise ValueError("unexpected beanstalkd revision")
+    compiler = args.compiler.resolve() if args.compiler else frozen(work)
+    out = Path(tempfile.mkdtemp(dir=args.out.resolve() if args.out else work,prefix="queue-suite-"))
     print(out,flush=True)
     exe = out/"service"
-    report = dict(revision=REV,compiler=sha256_file(compiler),upstream=REVISION,
+    report = dict(revision=None if args.compiler else REV,compiler=sha256_file(compiler),upstream=REVISION,
         driver=sha256_file(Path(__file__)),source=build(compiler,"service",exe),binary=sha256_file(exe),
         fixture=sha256_file(LAUNCH),original=sha256_file(up/"testserv.c"),cases={})
     with tempfile.TemporaryDirectory() as temp:
@@ -100,7 +125,13 @@ def main():
         subprocess.run(["tar","-xf","-"],cwd=src,input=subprocess.check_output(
             ["git","archive",REVISION],cwd=up),check=True)
         names = instrument(src)
-        selected = [n for n in names if len(sys.argv)==2 or re.search(sys.argv[2],n)]
+        selected = [n for n in names if args.pattern is None or re.search(args.pattern,n)]
+        if args.quoted_v5:
+            if selected!=["binlog_v5"]:
+                parser.error("--quoted-v5 requires selecting only binlog_v5")
+            quote_v5_restart(src)
+        report["assertions"] = "compat-quoted-v5-restart" if args.quoted_v5 else "upstream"
+        print("assertions",report["assertions"],flush=True)
         legacy = legacy_bin(work,src) if "binlog_v5" in selected else None
         report["legacy"] = sha256_file(legacy) if legacy else None
         report["inventory"] = sha256("\n".join(sorted(names)).encode()).hexdigest()
@@ -127,7 +158,7 @@ def main():
     report["binary_case"] = queue_extra(work/"upstream",out,exe)
     if report["source"]!=sources("service") or report["binary"]!=sha256_file(exe):
         raise ValueError("server changed")
-    report["selected"] = sys.argv[2] if len(sys.argv)>2 else None
+    report["selected"] = args.pattern
     write_json_atomic(out/"comparison.json",report)
     counts = collections.Counter((r["reference"]["passed"],r["koven"]["passed"]) for r in report["cases"].values())
     print(counts)

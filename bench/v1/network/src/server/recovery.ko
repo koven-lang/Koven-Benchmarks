@@ -49,7 +49,17 @@ fun recoveredTube(a: Array<UByte>, start: Int, size: Int): String {
 // missing full record can be a migrated or deleted job in a retired segment.
 fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>, p: Int, nameSize: Int, body: Int, file: Int, old: Boolean): Int {
     val id = fieldAt(a,p,8)
-    if (id == 0uL) return a.size
+    if (id == 0uL) {
+        // Only a completely blank tail can end replay. A damaged id
+        // must not hide subsequent deletes and revive consumed jobs.
+        if (nameSize != 0) walFailure("invalid zero padding")
+        var tail = p+8
+        while (tail < a.size) {
+            if (a[tail] != 0u) walFailure("invalid zero padding")
+            tail = tail+1
+        }
+        return a.size
+    }
     if (id > 1048576uL) walFailure("job id beyond snapshot budget")
     val i = id.toInt()-1
     if (nameSize == 0 && !q.present(i)) return body
