@@ -81,8 +81,7 @@ fun missingOutputParent(store: MutableMap<String,Value>, path: String, darwin: B
     while (end > 0 && a[end] != '/') { end = end-1 }
     if (end == 0) return false
     val probe = Directory.list(segment(a,0,end),0)
-    if (probe is Ok) return false
-    if (probe.error.kind != IoErrorKind.NotFound) return false
+    if (probe is Ok || probe.error.kind != IoErrorKind.NotFound) return false
     val pending = outputs(store)
     var trailing = a.size
     while (trailing > 0 && a[trailing-1] == '/') { trailing = trailing-1 }
@@ -153,7 +152,22 @@ fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, p
     var prefix = ""
     if (store.contains(key)) prefix = setting(vm,store,key)
     else if (op != "|" && !path.startsWith("/dev/")) {
-        if (missingOutputParent(store,path,vm.darwin)) {
+        // A rejected open must stop before a later close can overwrite another file.
+        if (path == "") problem("output redirection error: open : no such file or directory")
+        // Check existing ordinary files without creating or truncating them.
+        val writable = File.writeBytesAt(path,0L,arrayOf<UByte>())
+        if (writable is Err && writable.error.kind != IoErrorKind.NotFound) {
+            if (writable.error.kind != IoErrorKind.Other)
+                problem("output redirection error: open "+path+": "+writable.error.description)
+            // Positioned writes reject final symlinks. Keep their previous handling
+            // but reject directories and unresolvable paths before the next statement.
+            val probe = Directory.list(path,0)
+            if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded)
+                problem("output redirection error: open "+path+": is a directory")
+            if (probe is Err && probe.error.kind != IoErrorKind.NotFound)
+                problem("output redirection error: open "+path+": "+probe.error.description)
+        }
+        if (writable is Err && missingOutputParent(store,path,vm.darwin)) {
             finish(&vm,&store)
             problem("output redirection error: open "+path+": no such file or directory")
         }
