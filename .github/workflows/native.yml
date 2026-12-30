@@ -41,6 +41,15 @@ jobs:
           ref: ${{ env.COMPILER_REV }}
           path: compiler
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c
+          path: previous
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /bench/v1/mapreduce.ko
+            /bench/v1/matmul.ko
+          persist-credentials: false
       - name: Verify native host and pinned inputs
         run: |
           set -euo pipefail
@@ -48,6 +57,7 @@ jobs:
           [[ "$(id -u)" == 1001 && -w "$RUNNER_TEMP" && -w "$HOME" ]]
           [[ "$(git rev-parse HEAD)" == "$SOURCE_REV" ]]
           [[ "$(git -C compiler rev-parse HEAD)" == "$COMPILER_REV" ]]
+          [[ "$(git -C previous rev-parse HEAD)" == c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c ]]
           bash compiler/scripts/verify_ci_toolchain_image.sh
           mkdir -p "$HOME/.cargo" "$RUNNER_TEMP/results" "$RUNNER_TEMP/work"
           echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
@@ -55,6 +65,7 @@ jobs:
           echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
           echo "CLI=$RUNNER_TEMP/work/target/release/kovenc" >> "$GITHUB_ENV"
           printf '%s\n' "tested=$SOURCE_REV" "head=$HEAD_REV" "base=$BASE_REV" "compiler=$COMPILER_REV" "$(uname -sm)" > "$RUNNER_TEMP/results/revisions.txt"
+          sha256sum previous/bench/v1/{matmul,mapreduce}.ko > "$RUNNER_TEMP/results/previous.sha256"
           git ls-files -z bench scripts .github/workflows/native.yml | xargs -0 sha256sum > "$RUNNER_TEMP/results/sources.sha256"
       - name: Build compiler
         id: compiler
@@ -90,9 +101,24 @@ jobs:
       - name: Indexed CSV and partial writes
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh csv
+      - name: Byte counts and Unicode boundaries
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh wc
+      - name: PNG color metadata and decoded samples
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh png
+      - name: LevelDB offline snapshots and native compaction
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh leveldb
+      - name: Rust Book tests and environment adapter
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh minigrep
+      - name: Rust By Example thread output and timing
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh mapreduce
       - name: Verify unchanged inputs
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
-        run: sha256sum --quiet -c "$EVIDENCE/sources.sha256"
+        run: sha256sum --quiet -c "$EVIDENCE/sources.sha256" "$EVIDENCE/previous.sha256"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

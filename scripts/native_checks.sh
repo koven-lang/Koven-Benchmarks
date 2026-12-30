@@ -7,6 +7,7 @@ set -euo pipefail
 p="$PWD/bench/v1"
 d="$PWD/bench/drivers"
 up="$WORK/upstream"
+previous="$PWD/previous/bench/v1"
 mkdir -p "$up/bin" "$EVIDENCE"
 checkout() {
     local folder="$up/$1" url=$2 revision=$3
@@ -127,6 +128,107 @@ matrix)
     python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$up" "$WORK/matrix"
     mkdir "$EVIDENCE/matrix"
     cp "$WORK/matrix/"{checks,batch-a,batch-b}.json "$EVIDENCE/matrix/"
+    python3 -B "$d/matrix_calls.py" "$CLI" "$previous/matmul.ko" "$WORK/matrix-calls"
+    mkdir "$EVIDENCE/matrix-calls"
+    cp "$WORK/matrix-calls/"*.json "$EVIDENCE/matrix-calls/"
+    ;;
+leveldb)
+    export TMPDIR="$WORK"
+    cd "$WORK"
+    # Reuse the verified CMake packages extracted by the preceding Ledger step.
+    prefix="$WORK/ledger-deps/usr"
+    test -x "$prefix/bin/cmake"
+    checkout leveldb https://github.com/google/leveldb.git 29465588d3dfdc80fba5e198037582b8fdb5dd60
+    src="$up/leveldb"
+    build="$up/level-build"
+    (
+        export PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu"
+        cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF \
+            -DHAVE_SNAPPY=OFF -DHAVE_ZSTD=OFF -DHAVE_CRC32C=OFF -DHAVE_TCMALLOC=OFF
+        cmake --build "$build" --parallel 2 --target leveldbutil
+    )
+    # The reference accepts only scratch databases below its own directory.
+    mkdir -m 700 "$WORK/level"
+    ref="$WORK/level/level_ref"
+    clang++ -std=c++17 -O2 -fno-rtti -Wall -Wextra -Werror -I"$src" -I"$src/include" \
+        "$d/leveldb/level_ref.cc" "$build/libleveldb.a" -pthread -o "$ref"
+    "$CLI" build --project "$p/storage/project.toml" --entry logfile.snapshot -o "$WORK/level/snapshot"
+    sha256sum "$build/libleveldb.a" "$build/leveldbutil" "$ref" "$WORK/level/snapshot" > "$EVIDENCE/leveldb.sha256"
+    python3 -B "$d/leveldb/check_reference.py" "$ref" | tee "$EVIDENCE/level_reference.txt"
+    python3 -B "$p/level_overlap.py" "$ref" "$WORK/level/snapshot" "$build/leveldbutil" "$EVIDENCE/level_overlap.json"
+    python3 -B "$p/level_directory.py" "$WORK/level/snapshot" "$EVIDENCE/level_directory.json"
+    ;;
+mapreduce)
+    export TMPDIR="$WORK"
+    cd "$WORK"
+    rev=dcc14f912bf8790792a2df082eddc82ab2539229
+    url="https://raw.githubusercontent.com/rust-lang/rust-by-example/$rev/src/std_misc/threads/testcase_mapreduce.md"
+    curl -fsSL --retry 3 --max-time 180 "$url" -o "$up/mapreduce.md"
+    echo "e01fde1be67af1483bf16e2af512b9904b778c8058067408da111aae11a6c400  $up/mapreduce.md" | sha256sum --check -
+    printf '%s\t%s\n' "$url" "$rev" >> "$EVIDENCE/upstream.tsv"
+    sed -n '/^```rust,editable$/,/^```$/p' "$up/mapreduce.md" | sed '1d;$d' > "$up/mapreduce.rs"
+    rustc -O "$up/mapreduce.rs" -o "$up/bin/mapreduce"
+    "$CLI" build "$p/mapreduce.ko" -o "$WORK/mapreduce"
+    sha256sum "$up/mapreduce.md" "$up/mapreduce.rs" "$up/bin/mapreduce" "$WORK/mapreduce" > "$EVIDENCE/mapreduce.sha256"
+    python3 -B "$p/mapreduce_oracle.py" "$up" "$WORK/mapreduce" "$EVIDENCE/mapreduce.json" --trials 1
+    python3 -B "$p/mapreduce_oracle.py" "$up" "$WORK/mapreduce" "$EVIDENCE/mapreduce_pressure.json" --pressure --trials 2
+    "$CLI" build "$previous/mapreduce.ko" -o "$WORK/mapreduce-old"
+    sha256sum "$WORK/mapreduce-old" >> "$EVIDENCE/mapreduce.sha256"
+    python3 -B "$d/mapreduce_costs.py" "$up" "$WORK/mapreduce-old" "$WORK/mapreduce" "$WORK/mapreduce-costs"
+    mkdir "$EVIDENCE/mapreduce-costs"
+    cp "$WORK/mapreduce-costs/"*.json "$EVIDENCE/mapreduce-costs/"
+    ;;
+minigrep)
+    export TMPDIR="$WORK"
+    cd "$WORK"
+    checkout rust-book https://github.com/rust-lang/book.git 0dc9b6b273e51160f839868c1b8287a4e4221cec
+    src="$up/rust-book/listings/ch12-an-io-project/listing-12-24/src"
+    bin="$WORK/minigrep"
+    mkdir "$bin"
+    rustc --edition=2024 --test "$src/lib.rs" -o "$bin/tests"
+    "$bin/tests" | tee "$EVIDENCE/minigrep-unit.txt"
+    grep -F '2 passed; 0 failed; 0 ignored' "$EVIDENCE/minigrep-unit.txt"
+    rustc --edition=2024 --crate-name minigrep --crate-type=rlib "$src/lib.rs" -o "$bin/libminigrep.rlib"
+    rustc --edition=2024 --extern "minigrep=$bin/libminigrep.rlib" "$src/main.rs" -o "$bin/minigrep"
+    for entry in book testInsensitive run; do
+        "$CLI" build --project "$p/text/project.toml" --entry "minigrep.$entry" -o "$bin/$entry"
+    done
+    python3 -B "$p/minigrep_checks.py" "$up/rust-book" "$bin/minigrep" "$bin/book" \
+        "$bin/testInsensitive" "$bin/run" "$EVIDENCE/minigrep.json"
+    ;;
+wc)
+    "$CLI" build --project "$p/text/project.toml" --entry wc.run -o "$WORK/wc"
+    sha256sum "$WORK/wc" > "$EVIDENCE/wc.sha256"
+    python3 -B "$p/wc_checks.py" "$WORK/wc" | tee "$EVIDENCE/wc.txt"
+    python3 -B "$p/wc_host_checks.py" --fixed "$WORK/wc" | tee "$EVIDENCE/wc-hints.txt"
+    ;;
+png)
+    checkout libpng https://github.com/pnggroup/libpng.git cd08bc1a156bbea2a981977936c7405d985a06f6
+    checkout zlib https://github.com/madler/zlib.git 51b7f2abdade71cd9bb0e7a373ef2610ec6f9daf
+    src="$up/libpng"
+    build="$up/png-build"
+    (
+        cd "$up/zlib"
+        CC=clang ./configure --static
+        make -j2 libz.a
+    )
+    (
+        prefix="$WORK/ledger-deps/usr"
+        export PATH="$prefix/bin:$PATH" LD_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu"
+        cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang \
+            -DZLIB_LIBRARY="$up/zlib/libz.a" -DZLIB_INCLUDE_DIR="$up/zlib" -DPNG_SHARED=OFF
+        cmake --build "$build" --parallel 2 --target png_static
+    )
+    for name in pngtest samples; do
+        input="$src/pngtest.c"
+        if [[ $name == samples ]]; then input="$d/png_samples.c"; fi
+        clang -O2 -I"$build" -I"$src" -I"$up/zlib" "$input" "$build/libpng18.a" "$up/zlib/libz.a" -lm -o "$up/bin/$name"
+    done
+    "$CLI" build --project "$p/codec/project.toml" --entry png.run -o "$WORK/png"
+    sha256sum "$up/zlib/libz.a" "$build/libpng18.a" "$up/bin/pngtest" "$up/bin/samples" "$WORK/png" > "$EVIDENCE/png.sha256"
+    python3 -B "$p/png_suite.py" "$WORK/png" "$src" "$up/bin/pngtest" "$up/bin/samples" "$EVIDENCE/png.json" --color-order
     ;;
 *) exit 2 ;;
 esac
