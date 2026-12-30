@@ -24,25 +24,47 @@ fun validate(cmd: String, n: Int): Unit {
     }
 }
 
-fun inputKey(s: String, hex: Boolean): String {
+fun hexValue(x: Int): Int {
+    if (x >= 48 && x <= 57) return x-48
+    if (x >= 65 && x <= 70) return x-55
+    if (x >= 97 && x <= 102) return x-87
+    fail("invalid hex")
+}
+
+fun inputKey(s: String, hex: Boolean): Array<UByte> {
     val bytes = s.toBytes()
-    if (!hex) return hexText(bytes,0,bytes.size)
+    if (!hex) return bytes
     if (bytes.size%2 != 0) fail("invalid hex")
-    return buildString { b ->
-        for (c in bytes) {
-            val x = c.toInt()
-            if (x >= 65 && x <= 70) b.append(Char(x+32))
-            else if ((x >= 97 && x <= 102) || (x >= 48 && x <= 57)) b.append(Char(x))
-            else fail("invalid hex")
-        }
+    return Array<UByte>(bytes.size/2) { i ->
+        (hexValue(bytes[i*2].toInt())*16+hexValue(bytes[i*2+1].toInt())).toUByte()
     }
 }
 
-fun find(a: Array<UByte>, rows: MutableList<Item>, key: String): Item {
-    for (e in rows) {
-        if (hexText(a,e.k,e.kn) == key) return e
+// Match the pinned bbolt CLI's stderr for a missing bucket or key.
+fun missing(cmd: String, key: Array<UByte>, get: Boolean): Nothing {
+    val message = if (get) "Error key not found for key: "+quote(key,0,key.size,false)+
+        " hex: \""+hexText(key,0,key.size)+"\"" else "bucket not found"
+    val usage = if (cmd == "get") {
+        "get PATH [BUCKET..] KEY [flags]\n\nFlags:\n"+
+        "      --format string         Output format one of: auto|ascii-encoded|hex|bytes|redacted (default: auto) (default \"auto\")\n"+
+        "  -h, --help[=true|false]     help for get\n"+
+        "      --parse-format string   Input format one of: ascii-encoded|hex (default \"ascii-encoded\")\n"
+    } else {
+        "keys <bbolt-file> <buckets> [flags]\n\nFlags:\n"+
+        "  -f, --format string       Output format one of: auto|ascii-encoded|hex|bytes|redacted (default \"auto\")\n"+
+        "  -h, --help[=true|false]   help for keys\n"
     }
-    fail("key not found")
+    fail("Error: "+message+"\nUsage:\n  bbolt "+usage)
+}
+
+fun find(a: Array<UByte>, rows: MutableList<Item>, key: Array<UByte>, cmd: String, get: Boolean): Item {
+    for (e in rows) {
+        if (e.kn != key.size || e.bucket == get) continue
+        var i = 0
+        while (i < key.size && a[e.k+i] == key[i]) { i = i+1 }
+        if (i == key.size) return e
+    }
+    missing(cmd,key,get)
 }
 
 fun emit(a: Array<UByte>, pos: Int, n: Int, mode: String, inout raw: MutableList<UByte>): Unit {
@@ -70,9 +92,8 @@ fun lookup(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String>,
         val tree = walk(a,db,p,&used)
         val get = depth == args.size-1 && cmd == "get"
         val key = inputKey(args[depth],get && form == "hex")
-        val e = find(a,tree.rows,key)
+        val e = find(a,tree.rows,key,cmd,get)
         if (get) {
-            if (e.bucket) fail("key not found")
             emit(a,e.v,e.vn,mode,&raw)
             return
         }

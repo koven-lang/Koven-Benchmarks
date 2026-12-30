@@ -56,12 +56,18 @@ class Cursor(var pos: Int, val end: Int, var ok: Boolean) {
         return n.toInt()
     }
 
-    inout fun takePart(a: Array<UByte>): Int {
-        // Length-prefixed slices use GetVarint32, including its five-byte
-        // limit and unsigned truncation. Other record numbers remain 64-bit.
+    // Slice lengths, VersionEdit tags and levels use GetVarint32. The fifth
+    // byte is truncated to 32 bits, but a sixth byte is never accepted.
+    inout fun varint32(a: Array<UByte>): ULong {
         val start = this.pos
         val n = this.varint(a) and 0xffffffffuL
-        if (!this.ok || this.pos-start > 5 || n > (this.end-this.pos).toULong()) {
+        if (this.pos-start > 5) this.ok = false
+        return n
+    }
+
+    inout fun takePart(a: Array<UByte>): Int {
+        val n = this.varint32(a)
+        if (!this.ok || n > (this.end-this.pos).toULong()) {
             this.ok = false
             return 0
         }
@@ -179,50 +185,50 @@ fun edit(a: Array<UByte>, offset: Int, strict: Boolean, inout meta: Descriptor):
     var removed: MutableList<Removed> = mutableListOf()
     var message = ""
     while (cursor.pos < a.size && cursor.ok) {
-        val tag = cursor.size(a)
+        val tag = cursor.varint32(a)
         if (!cursor.ok) {
             message = "invalid tag"
             break
         }
-        if (tag == 1) {
+        if (tag == 1uL) {
             message = "comparator name"
             length = cursor.takePart(a)
             comparator = cursor.pos-length
-        } else if (tag == 2 || tag == 3 || tag == 4 || tag == 9) {
+        } else if (tag == 2uL || tag == 3uL || tag == 4uL || tag == 9uL) {
             val value = cursor.varint(a)
             if (strict) {
-                if (tag == 2) {
+                if (tag == 2uL) {
                     meta.log = value
                     meta.hasLog = true
-                } else if (tag == 3) meta.hasNext = true
-                else if (tag == 4) {
+                } else if (tag == 3uL) meta.hasNext = true
+                else if (tag == 4uL) {
                     if (value > 0xffffffffffffffuL) cursor.ok = false
                     meta.last = value
                     meta.hasLast = true
                 } else meta.previous = value
-            } else if (tag == 2) {
+            } else if (tag == 2uL) {
                 message = "log number"
                 fields[2] = "\n  LogNumber: ${value}"
-            } else if (tag == 3) {
+            } else if (tag == 3uL) {
                 message = "next file number"
                 fields[3] = "\n  NextFile: ${value}"
-            } else if (tag == 4) {
+            } else if (tag == 4uL) {
                 message = "last sequence number"
                 fields[4] = "\n  LastSeq: ${value}"
             } else {
                 message = "previous log number"
                 fields[9] = "\n  PrevLogNumber: ${value}"
             }
-        } else if (tag == 5 || tag == 6 || tag == 7) {
-            val level = cursor.varint(a)
+        } else if (tag == 5uL || tag == 6uL || tag == 7uL) {
+            val level = cursor.varint32(a)
             if (level >= 7uL) cursor.ok = false
-            if (tag == 5) {
+            if (tag == 5uL) {
                 message = "compaction pointer"
                 val pointer = cursor.internalPart(a,strict)
                 if (!strict) fields[5] = fields[5]+"\n  CompactPointer: ${level} "+pointer
             } else {
                 val id = cursor.varint(a)
-                if (tag == 6) {
+                if (tag == 6uL) {
                     message = "deleted file"
                     removed.add(Removed(level,id))
                 } else {
