@@ -51,12 +51,41 @@ def build(cli, replay, upstream, root):
     return paths | {k: root/k for k in (*SIDES, "probe-c", "probe-ko", "probe.c", "probe.ko")}
 
 
-def check(root, n, installed):
+def product(n):
+    # PLB2 generates (i²-j²)/n². Sum over k symbolically using integers
+    # so the oracle is independent of both loop order and compiler flags.
+    squares = n*(n-1)*(2*n-1)//6
+    fourths = squares*(3*n*n-3*n-1)//5
+    denominator = n**4
+    for i in range(n):
+        a = i*i
+        for j in range(n):
+            b = j*j
+            yield ((a+b)*squares - n*a*b - fourths) / denominator
+
+
+def distances(wanted, actual):
+    residuals = []
+    for index, (ref, x) in enumerate(zip(wanted, actual, strict=True)):
+        if not math.isfinite(x) or not math.isclose(ref, x, abs_tol=1e-12, rel_tol=1e-12):
+            raise ValueError(("full product", index, ref, x))
+        residuals.append(abs(ref-x))
+    n = len(residuals)
+    worst = max(residuals)
+    index = residuals.index(worst)
+    rms = math.sqrt(math.fsum(x*x for x in residuals)/n)
+    residuals.sort()
+    return dict(exact=n-sum(x > 0 for x in residuals), elements=n, max_abs=worst,
+                worst_index=index, rms=rms, p99_abs=residuals[(99*n-1)//100])
+
+
+def check(root, n, installed, scalar=False):
     size = str(n)
     center = run(root/"upstream", size)
     if not center or center != run(installed, size):
         raise ValueError(("upstream center", n))
-    for side in ("tile-c", "tile-ko", "probe-ko"):
+    scalar_sides = ("scalar-ko",) if scalar and n <= 256 else ()
+    for side in ("tile-c", "tile-ko", "probe-ko", *scalar_sides):
         if run(root/side, size) != center:
             raise ValueError(("center", side, n))
     raw = run(root/"probe-c", size)
@@ -64,7 +93,9 @@ def check(root, n, installed):
     if len(reference) != n*n or not all(map(math.isfinite, reference)):
         raise ValueError(("invalid reference", n))
     checked = dict(center=center.decode(), elements=n*n, reference=digest(raw))
-    for side in ("tile-c", "tile-ko" if n <= 256 else "probe-ko"):
+    ideal = list(product(n))
+    checked["oracle"] = {"upstream": distances(ideal, reference)}
+    for side in ("tile-c", "tile-ko" if n <= 256 else "probe-ko", *scalar_sides):
         data = run(root/side, size, "--dump")
         lines = data.splitlines()
         if len(lines) != n*n:
@@ -75,20 +106,21 @@ def check(root, n, installed):
             if not math.isclose(want, got, rel_tol=1e-12, abs_tol=1e-12):
                 raise ValueError(("matrix mismatch", n, side, divmod(k, n), want, got))
             error = max(error, abs(want-got))
+        checked["oracle"][side] = distances(ideal, map(float, lines))
         checked[side] = dict(output=digest(data), max_abs_error=error)
     return checked
 
 
-def batch(root, checks, launcher):
+def batch(root, checks, launcher, sizes, sides):
     samples, summary = [], {}
-    for turn, n, side in three_way(SIZES, SIDES):
+    for turn, n, side in three_way(sizes, sides):
         row = invoke([str(root/side), str(n)], root, 60, checks[n]["center"].encode(),
                      launcher=launcher)
         if not row["ok"]:
             raise ValueError((turn, n, side, row))
         samples.append(dict(turn=turn, size=n, side=side, **row))
-    for n in SIZES:
-        for side in SIDES:
+    for n in sizes:
+        for side in sides:
             rows = [r for r in samples if r["size"] == n and r["side"] == side]
             stats = summary[f"{n}/{side}"] = run_metrics(rows)
             # End-to-end useful throughput. One multiplication and one addition
@@ -99,21 +131,35 @@ def batch(root, checks, launcher):
     return dict(samples=samples, summary=summary)
 
 
-def main(cli, replay, upstream, root):
+def main(cli, replay, upstream, root, scalar=None):
     root.mkdir(mode=0o700)
     os.environ.update(LC_ALL="C", TZ="UTC", TMPDIR=str(root))
     paths = build(cli, replay, upstream, root)
+    sizes, sides = SIZES, SIDES
+    if scalar:
+        # The frozen V1 implementation follows PLB2 i-k-j directly.
+        expected = "5868e759a62b04f4f728ca15ad8a415fa2d00028064e4caf17903658b1535e31"
+        if sha256_file(scalar) != expected:
+            raise ValueError("expected frozen V1 scalar source")
+        paths["scalar"] = scalar
+        paths["scalar-ko"] = root/"scalar-ko"
+        subprocess.run([cli, "build", scalar, "-o", paths["scalar-ko"]], check=True)
+        if sha256_file(scalar) != expected:
+            raise ValueError("scalar input changed")
+        # Use the actual CLI's --dump range. Do not time a modified probe.
+        sizes = (1, 31, 128, 256)
+        sides = ("upstream", "scalar-ko", "tile-ko")
     launcher = linux_launcher(root) if sys.platform == "linux" else None
     if launcher:
         paths["launcher"] = launcher
     hashes = {k: sha256_file(path) for k, path in paths.items()}
-    checks = {n: check(root, n, paths["installed"]) for n in CHECK_SIZES}
-    save(root/"checks.json", dict(hashes=hashes, plb2=PLB2, flags=FLAGS, checks=checks,
+    checks = {n: check(root, n, paths["installed"], bool(scalar)) for n in CHECK_SIZES}
+    save(root/"checks.json", dict(hashes=hashes, plb2=PLB2, flags=FLAGS, checks=checks, sizes=sizes, sides=sides,
                                   os=platform.system(), release=platform.release(),
                                   arch=platform.machine(), clang=subprocess.check_output(["clang", "--version"], text=True)))
     print("full products checked", list(checks), flush=True)
     for label in ("a", "b"):
-        report = batch(root, checks, launcher)
+        report = batch(root, checks, launcher, sizes, sides)
         if any(sha256_file(paths[k]) != v for k, v in hashes.items()):
             raise ValueError("input changed")
         save(root/f"batch-{label}.json", report)
@@ -127,5 +173,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("cli", "replay", "upstream", "root"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--scalar", type=Path, help="time frozen V1 scalar Koven instead of tiled C")
     args = parser.parse_args()
-    main(*(p.resolve() for p in (args.cli, args.replay, args.upstream, args.root)))
+    main(*(p.resolve() for p in (args.cli, args.replay, args.upstream, args.root)), scalar=args.scalar.resolve() if args.scalar else None)
