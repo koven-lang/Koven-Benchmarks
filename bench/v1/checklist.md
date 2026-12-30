@@ -15,14 +15,14 @@
 - [ ] **双宿主复验**。用相同的编译器和程序提交、上游版本及输入，定向复跑 macOS ARM64 和原生 Linux x86_64；独立记录仿真结果。
 - [ ] **性能基线**。先保证同输入下行为一致，再按后文三组对照记录时间、内存与绕路成本。不得将未跑或超时视为通过。
 
-[PR #2 原生 Linux 回放](coverage.md#独立仓第三批原生-linux-验证)已覆盖 WAL、cat、Kilo、Ledger、xsv、GoAWK、cronexpr、FFT、矩阵、wc、PNG、LevelDB、minigrep 和 mapreduce。仅限 `5390f32dd` 的定向样本，后续 sort 与 xsv 改动仍需复验。
+[PR #2 原生 Linux 回放](coverage.md#独立仓第四批原生-linux-验证)已覆盖 WAL、cat、sort、Kilo、Ledger、xsv、GoAWK、cronexpr、FFT、矩阵、wc、PNG、LevelDB、minigrep 和 mapreduce。仅限 `c7746f342` 的定向样本，之后的本机改动单列。
 
 ## 先处理的事项
 
 以下顺序按错误影响和既有证据建议。程序清单按领域排列，不代表执行顺序。
 
-1. **计算和数据完整性**。优先处理 Ledger 的超范围价格运算、GoAWK 打开失败后的文件副作用、WAL 故障恢复以及存储互操作。
-2. **编译器阻断**。[主仓复核](coverage.md#主仓编译器缺口复核)确认 03、04 检查内部错误，10、15、22、20、23 仍有构建拒绝，01 为能力边界。独立仓另跟踪 Ledger 扩展 13、25、26、27，待单独复测。
+1. **计算和数据完整性**。优先处理 Ledger 的现金精度和超范围数量、GoAWK 打开失败后的文件副作用、WAL 故障恢复以及存储互操作。
+2. **编译器阻断**。[主仓复核](coverage.md#主仓编译器缺口复核)确认 03、04 检查内部错误，10、15、22、20、23 仍有构建拒绝，01 为能力边界。独立仓另跟踪 Ledger 扩展 13、25、26、27，已复测，6 个直写形态两入口均构建失败。
 3. **减少转接**。优先复用已恢复的表达式、借用和控制流能力，区分缺失的标准库接口与复写实现不足。
 4. **扩大兼容和计时**。复用上游增量测试，按主机和工作负载补齐性能数据。
 
@@ -30,13 +30,13 @@
 
 ### 01 算法
 
-- [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、历史 Linux 52/52。[键定义及混合键](coverage.md#sort-键定义及混合键)分别为 84/84、16/110，待用相同输入核对 Linux。
+- [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、同版 Linux 52/52。[键定义及混合键](coverage.md#sort-键定义及混合键)分别为 84/84、16/110，同版 Linux 为 84/84 和 110/110。
 - [ ] [tsort](tsort_graph_checks.py)　路径两入口各 51/51。合并流管道直写 8/24、转接 24/24。已复现[描述符差异](coverage.md#tsort-描述符与合并流)，待标准库可识别终端与块大小后移除转接。
 
 ### 02 数据结构
 
 - [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)仍有六处差异。待支持字节分块后复测描述符、拒绝时机和超过 64 MiB 的输入。
-- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。继续检查旧段回收、孤立短记录和物理断电。
+- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。同进程对照证实已确认记录的单字节损坏可得到完全相同的镜像。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。继续检查旧段回收、孤立短记录和物理断电。
 
 ### 03 POSIX
 
@@ -46,7 +46,7 @@
 ### 04 线程
 
 - [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。下一步分离写线程与分词、复制的成本。
-- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。补原生 Linux 并行压缩、解压和管线对照，复核损坏流与大小写不敏感路径。
+- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。待复验大小写敏感卷、硬链接身份及 Linux 并行压缩、解压和管线。
 
 ### 05 文本
 
@@ -65,13 +65,13 @@
 
 ### 08 二进制与压缩
 
-- [ ] [minigzip](inflate_checks.py)　与 pigz 共验 22 条命令和四条管线。拆出独立流与错误用例，标记仍依赖 zlib C 示例的路径。
+- [ ] [minigzip](inflate_checks.py)　与 pigz 共验 22 条命令和四条管线。另验不可列举的输出目录。继续拆分独立的流与错误用例。
 - [ ] [pngtest](png_filter_checks.py)　历史样本 232/232，含 Adam7。[颜色块顺序](coverage.md#png-颜色块顺序) 30/30，像素与上游一致，整文件字节相同 0/30。继续核对非连续颜色信息与压缩差异。
 
 ### 09 解释器
 
 - [ ] [lox](../drivers/clox/run.sh)　固定清单 279/285，原生实时 85/103，录制和[实时字节转接](coverage.md#lox-交互与对象保留)各 103/103。继续复测覆盖绑定和函数参数的长期内存占用，待原生字节读取可用后撤掉转接。
-- [ ] [GoAWK](awk_abort_checks.py)　89 条退出码及双流一致。文件状态 42 条一致，47 条保护原文件。[打开与别名读取](awk_output_guards.py) 15/15。[同文件多写流](coverage.md#goawk-同文件多写流)定向输出与上游一致 118/129。[文件描述符对照](coverage.md#goawk-真实文件描述符对照)原生 264/375，转接 375/375。原生仍需处理 16 项延迟报错和 24 项链接双写差异，优先复测可持续写入的文件句柄。
+- [ ] [GoAWK](awk_abort_checks.py)　89 条退出码及双流一致。文件状态 42 条一致，47 条保护原文件。[打开与别名读取](awk_output_guards.py) 15/15。[同文件多写流](coverage.md#goawk-同文件多写流)定向输出与上游一致 118/129。[文件描述符对照](coverage.md#goawk-真实文件描述符对照)原生 264/375，转接 375/375。原生仍需处理 16 项延迟报错和 24 项链接双写差异，另有[单读者检查](coverage.md#goawk-单读者和及时刷新)，优先复测可持续写入的文件句柄。
 
 ### 10 存储
 
@@ -95,7 +95,7 @@
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。补同版 Linux，继续检查自定义单位、极端精度与 Python 绑定。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。继续检查现金对手分录的显示精度、数量小数位和 Python 绑定。
 - [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前
