@@ -15,7 +15,7 @@
 - [ ] **双宿主复验**。用相同的编译器和程序提交、上游版本及输入，定向复跑 macOS ARM64 和原生 Linux x86_64；独立记录仿真结果。
 - [ ] **性能基线**。先保证同输入下行为一致，再按后文三组对照记录时间、内存与绕路成本。不得将未跑或超时视为通过。
 
-[PR #2 原生 Linux 回放](coverage.md#独立仓第四批原生-linux-验证)已覆盖 WAL、cat、sort、Kilo、Ledger、xsv、GoAWK、cronexpr、FFT、矩阵、wc、PNG、LevelDB、minigrep 和 mapreduce。[后续 Linux 回放](coverage.md#独立仓第五批原生-linux-验证)在 `be1c5f2ba` 上补充 gzip 和金额边界，之后的本机改动单列。
+[PR #2 原生 Linux 回放](coverage.md#独立仓第四批原生-linux-验证)已覆盖 WAL、cat、sort、Kilo、Ledger、xsv、GoAWK、cronexpr、FFT、矩阵、wc、PNG、LevelDB、minigrep 和 mapreduce。[后续 Linux 回放](coverage.md#独立仓第五批原生-linux-验证)在 `be1c5f2ba` 上补充 gzip 和金额边界，[第六批](coverage.md#独立仓第六批原生-linux-验证)复核付款与 jq 输入边界。之后的本机变更单列。
 
 ## 先处理的事项
 
@@ -56,7 +56,7 @@
 ### 06 序列化
 
 - [ ] [xsv](../drivers/xsv/run.sh)　连接 1,014、展开 238、切片 44 和统计 250 项已核对。[文件差分](coverage.md#xsv-分区与拆分) 85/88，索引与错误 48/51、分区与拆分 16/18。[分块和分区](coverage.md#xsv-索引重读和写入顺序)另验 28/28。[打开失败与代价](coverage.md#xsv-分区失败时的写入边界)另验 20 项文件名与 14 项写入目标。两个只读目标软链接仍误写，另待 mtime 和建目录。
-- [ ] [jq](../drivers/jq_files.sh)　各宿主排序 6,267/6,267。[标准输入及程序名](coverage.md#jq-连续输入和程序名)本机 40/40，字节边界 54/54。程序名直接 60/96，转接 96/96。继续检查分块行号和其余命令行诊断。
+- [ ] [jq](../drivers/jq_files.sh)　各宿主排序 6,267/6,267。[标准输入及程序名](coverage.md#jq-连续输入和程序名)本机 40/40，字节边界 54/54。程序名直接 60/96，转接 96/96。[分块行号](coverage.md#jq-分块行号)本机 94/94。[多输入错误](coverage.md#jq-多输入错误与输出顺序)本机 348/348。继续检查参数流、显式 input 的错误恢复、命令行诊断和 Linux 差异。
 
 ### 07 密码学
 
@@ -95,7 +95,7 @@
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。继续检查跨币种排序、绘图极值、数量小数位和 Python 绑定。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，流水排序 103/116。继续检查流水排序、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。
 - [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前
