@@ -132,7 +132,7 @@ def period_workloads():
         yield "awk-" + name, "goawk", ['{ print match($1,$2), RLENGTH }', name + ".txt"], data
 
 
-def price_workloads():
+def ledger_price_workloads():
     # One terminating and one recurring per-second rate. Reject a short
     # approximation before timing, even when the promoted column matches.
     for key, cost in (("exact", "$-36"), ("repeating", "$-60")):
@@ -152,6 +152,10 @@ def price_workloads():
         args = ["--args-only", "--columns=80", "--now=2024/02/01", "reg", "Stock",
                 "--lots", "--format", "%(" + expr + ")\\n", "-f", key+".dat"]
         yield key, "ledger", args, data.encode()
+
+
+def price_workloads():
+    yield from ledger_price_workloads()
     # Start and end with the same bytes. Reading back the halfway value
     # prevents a writer that skips the whole loop from passing validation.
     script = ('BEGIN { for (i=0;i<300;i++) { print i > ARGV[1]; '
@@ -272,10 +276,12 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
     return dict(stats=stats, samples=samples)
 
 
-def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False):
+def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False):
     sys.path.insert(0, str(replay))
-    balanced = bool(gnu_wc or streams or terminal or period or prices)
-    if prices:
+    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices)
+    if ledger_prices:
+        tools, workloads = ("ledger",), ledger_price_workloads()
+    elif prices:
         tools, workloads = ("ledger", "goawk"), price_workloads()
     elif period:
         tools, workloads = ("ledger", "goawk"), period_workloads()
@@ -308,7 +314,9 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     launcher = linux_launcher(root) if sys.platform == "linux" else None
     hashes = identities(bins)
     commands, expected, checks = prepare(root, bins, workloads)
-    if (gnu_wc or streams) and not all(c["valid"] == list(bins) for c in checks.values()):
+    if ledger_prices and len(checks) != 6:
+        raise ValueError("incomplete Ledger price inventory")
+    if (gnu_wc or streams or ledger_prices) and not all(c["valid"] == list(bins) for c in checks.values()):
         raise ValueError("these workloads require all three outputs to match")
     save(root/'checks.json', dict(hashes=hashes, os=platform.system(), release=platform.release(),
                                    arch=platform.machine(), python=platform.python_version(), checks=checks))
@@ -339,7 +347,8 @@ if __name__ == '__main__':
     groups.add_argument("--streams", action="store_true", help="redirect matched files to tsort and countwords")
     groups.add_argument("--terminal", action="store_true", help="measure Ledger valuation and cutoff")
     groups.add_argument("--period", action="store_true", help="measure Ledger periods and GoAWK patterns")
+    groups.add_argument("--ledger-prices", action="store_true", help="require three matching Ledger price implementations")
     groups.add_argument("--prices", action="store_true", help="measure Ledger implicit prices and GoAWK file reopens")
     args = parser.parse_args()
     main(args.replay.resolve(), args.upstream.resolve(), args.previous.resolve(),
-         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices)
+         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices)

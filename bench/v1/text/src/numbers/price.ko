@@ -1,58 +1,25 @@
 package numbers
+import koven.math.*
 import koven.text.*
 
-// Ledger passes signed integer coefficients for intermediate products.
-private fun coefficient(s: String): MutableList<Int>? {
-    var digits: MutableList<Int> = mutableListOf(0)
-    var i = 0
-    for (c in s.toCharArray()) {
-        if (c >= '0' && c <= '9') multiply(&digits,10,c.code-48)
-        else if (c != '-' || i != 0) return null
-        i = i+1
+private fun coefficient(text: String): BigDecimal? {
+    if (text.byteLength() > 4096 || text.startsWith("+")) return null
+    val n = BigInt.parse(text)
+    return when (n) {
+        is Ok -> n.success.toBigDecimal()
+        is Err -> null
     }
-    if (i == 0 || s == "-") return null
-    return digits
 }
 
-private fun priceProduct(x: MutableList<Int>, y: MutableList<Int>): MutableList<Int> {
-    var out: MutableList<Int> = mutableListOf(0)
-    if ((x.size == 1 && x[0] == 0) || (y.size == 1 && y[0] == 0)) return out
-    var i = 0
-    while (i < x.size) {
-        var j = 0
-        var carry = 0L
-        while (j < y.size || carry != 0L) {
-            if (i+j == out.size) out.add(0)
-            val digit = if (j < y.size) y[j] else 0
-            val v = x[i].toLong()*digit.toLong()+carry+out[i+j].toLong()
-            out[i+j] = (v%100000000L).toInt()
-            carry = v/100000000L
-            j = j+1
-        }
-        i = i+1
-    }
-    return out
-}
-
-// Only division rounds. Keep account arithmetic and its Long limits separate.
 public fun priceComponent(a: String, op: String, b: String, places: Int): String? {
-    if (a.byteLength() > 4096 || b.byteLength() > 4096 || places < 0 || places > 4096) return null
-    var x = coefficient(a) ?: return null
-    var y = coefficient(b) ?: return null
-    val left = a.startsWith("-")
-    val right = b.startsWith("-")
-    if (op == "/" || op == "int" || op == "truncated") {
-        if (y.size == 1 && y[0] == 0) return null
-        return quotientDigits(x,y,left != right,places,op)
-    }
-    val one = mutableListOf(1)
-    if (op == "*") return ratioDigits(priceProduct(x,y),one,left != right,0)
-    if (op != "+" && op != "-") return null
-    if (left == (right != (op == "-"))) addDigits(&x,y)
-    else if (compareDigits(x,y) >= 0) subtractDigits(&x,y)
-    else {
-        subtractDigits(&y,x)
-        return ratioDigits(y,one,!left,0)
-    }
-    return ratioDigits(x,one,left,0)
+    if (places < 0 || places > 4096) return null
+    val x = coefficient(a) ?: return null
+    val y = coefficient(b) ?: return null
+    if (op == "+") return compactDecimal(x.add(y))
+    if (op == "-") return compactDecimal(x.subtract(y))
+    if (op == "*") return compactDecimal(x.multiply(y))
+    if (op == "/") return compactDecimal(x.divide(y,places,RoundingMode.HalfUp))
+    if (op == "int") return compactDecimal(x.divide(y,places,RoundingMode.HalfEven))
+    if (op == "truncated") return compactDecimal(x.divide(y,places,RoundingMode.Down))
+    return null
 }

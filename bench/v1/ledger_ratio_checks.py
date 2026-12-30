@@ -48,9 +48,30 @@ def components():
     for n in (-7, -5, -3, -1, 1, 3, 5, 7):
         yield str(n), "int", "2", 0, str(round(n / 2))
         yield str(n), "truncated", "2", 0, str(int(n / 2))
+    for op, want in (("/", "-1.3"), ("int", "-1.2"), ("truncated", "-1.2")):
+        yield "-00025", op, "0020", 1, want
+        yield "1", op, "-000", 0, "undefined"
+    yield "9"*4096, "+", "1", 0, "1"+"0"*4096
+    yield "-000", "*", "123", 0, "0"
+    yield "+1", "+", "2", 0, "undefined"
     for a, op, b, places in (("1", "/", "0", 9), ("-", "+", "1", 0), ("1x", "*", "2", 0),
                             ("1", "/", "3", 4097), ("1"*4097, "+", "2", 0)):
         yield a, op, b, places, "undefined"
+
+
+def scales():
+    # A time quote is rounded before conversion, then promoted from the original unit.
+    yield "0001.5000", 1, 60, 2, "0.03"
+    yield "0.012500", 3600, 60, 7, "0.75"
+    yield "9.999", 1, 1, 2, "10"
+    yield "1", 1, 3600, 4096, expected(1, 1, 0, 1, 3600, 4096)
+    yield "9"*300, 10000000, 1, 0, "9"*300+"0"*7
+    # Zero multiplication still requires valid, unsigned decimal syntax.
+    yield "1"*100001, 0, 1, 0, "0"
+    for raw in ("", "+1", "-0", "1.", ".5", "1.2.3", "1e2", "1"*100001+"x"):
+        yield raw, 0, 1, 0, "undefined"
+    for args in ((0, 0, 0), (1, -1, 0), (-1, 1, 0), (10000001, 1, 0), (1, 1, -1), (1, 1, 4097)):
+        yield ("1", *args, "undefined")
 
 
 def check(cli, root):
@@ -59,12 +80,16 @@ def check(cli, root):
     shutil.copytree(source / "src/numbers", root / "src/numbers")
     tests = list(cases())
     prices = list(components())
-    lines = ["package check", "import numbers.weightedRatio", "import numbers.priceComponent", "public fun main(): Unit {"]
+    conversions = list(scales())
+    lines = ["package check", "import numbers.weightedRatio", "import numbers.priceComponent",
+             "import numbers.scaledDecimal", "public fun main(): Unit {"]
     for *args, places in tests:
         values = ", ".join(f"{v}L" for v in args)
         lines.append(f'    println(weightedRatio({values}, {places}) ?: "undefined")')
     for a, op, b, places, _ in prices:
         lines.append(f'    println(priceComponent("{a}", "{op}", "{b}", {places}) ?: "undefined")')
+    for raw, factor, divisor, places, _ in conversions:
+        lines.append(f'    println(scaledDecimal("{raw}", {factor}, {divisor}, {places}) ?: "undefined")')
     entry = root / "src/check/main.ko"
     entry.parent.mkdir()
     entry.write_text("\n".join([*lines, "}"]) + "\n")
@@ -77,10 +102,10 @@ def check(cli, root):
     for args, actual in zip(tests, rows[:len(tests)], strict=True):
         if actual != expected(*args):
             raise ValueError((args, expected(*args), actual))
-    for (*args, want), actual in zip(prices, rows[len(tests):], strict=True):
+    for (*args, want), actual in zip(prices + conversions, rows[len(tests):], strict=True):
         if actual != want:
-            raise ValueError((args, want, actual))
-    print("weightedRatio", len(tests), "priceComponent", len(prices))
+            raise ValueError((args[0][:80], len(args[0]), *args[1:], want, actual))
+    print("weightedRatio", len(tests), "priceComponent", len(prices), "scaledDecimal", len(conversions))
 
 
 if __name__ == "__main__":
