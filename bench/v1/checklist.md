@@ -15,7 +15,7 @@
 - [ ] **双宿主复验**。用相同的编译器和程序提交、上游版本及输入，定向复跑 macOS ARM64 和原生 Linux x86_64；独立记录仿真结果。
 - [ ] **性能基线**。先保证同输入下行为一致，再按后文三组对照记录时间、内存与绕路成本。不得将未跑或超时视为通过。
 
-[PR #2 原生 Linux 回放](coverage.md#独立仓首批-linux-回放)已覆盖 WAL、cat、Kilo、Ledger 和 xsv。其他程序与后续变更仍需单独验证。
+[PR #2 原生 Linux 回放](coverage.md#独立仓第二批原生-linux-验证)已覆盖 WAL、cat、Kilo、Ledger、xsv、GoAWK、cronexpr、FFT 和矩阵。其他程序与后续变更仍需单独验证。
 
 ## 先处理的事项
 
@@ -40,17 +40,17 @@
 
 ### 03 POSIX
 
-- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。分开验证 locale、`POSIXLY_CORRECT` 与已偏移的标准输入，列出仍需的宿主提示。
+- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[宿主信息](coverage.md#wc-标准输入与环境)在 macOS 上直接 14/52，给出提示后 52/52。排查整页文件和 Linux 继承偏移差异。
 - [ ] [cat](cat_checks.py)　路径 56/56。[大文件与部分写入](coverage.md#cat-大文件与部分写入) 5/5。补软链、别名及超限流的分块读取与中途读错。
 
 ### 04 线程
 
-- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。增大输出行长和线程数，检查丢行、交错、阻塞及串行写线程成本。
+- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。下一步分离写线程与分词、复制的成本。
 - [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。补原生 Linux 并行压缩、解压和管线对照，复核损坏流与大小写不敏感路径。
 
 ### 05 文本
 
-- [ ] [minigrep](../drivers/rust_book.sh)　原样 CLI 16/20。复跑四项环境变量差异，单列显式参数转接结果。
+- [ ] [minigrep](../drivers/rust_book.sh)　原样 CLI 16/20。[环境转接](coverage.md#minigrep-环境变量) 23/23，显式参数 14/14。仍需原生读取变量和区分软链目标。
 - [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。补非 UTF-8 路径、预处理子进程和退出状态的原生检查。
 
 ### 06 序列化
@@ -66,7 +66,7 @@
 ### 08 二进制与压缩
 
 - [ ] [minigzip](inflate_checks.py)　与 pigz 共验 22 条命令和四条管线。拆出独立流与错误用例，标记仍依赖 zlib C 示例的路径。
-- [ ] [pngtest](png_filter_checks.py)　图像样本 232/232，含 Adam7。核对三张图的元数据块顺序，区分像素、元数据与编码字节一致性。
+- [ ] [pngtest](png_filter_checks.py)　历史样本 232/232，含 Adam7。[颜色块顺序](coverage.md#png-颜色块顺序) 30/30，像素与上游一致，整文件字节相同 0/30。继续核对非连续颜色信息与压缩差异。
 
 ### 09 解释器
 
@@ -76,7 +76,7 @@
 ### 10 存储
 
 - [ ] [bbolt](bolt_transactions.py)　4 KiB 与 16 KiB 各 48 条事务快照读取通过，参数检查 76/76，另验 Go 桥接原测各 17 条叶测试。后续补提交过程中的故障点与多代页复用，Koven 在线事务写入未覆盖。
-- [ ] [LevelDB](../drivers/leveldb/run.sh)　日志双向互操作 25 组、截断点 99 个、数据库快照 10/10、[两份 WAL 与清单边界](level_restart.py) 7/7。继续扩展跨表压缩和删除标记迭代，在线引擎未覆盖。
+- [ ] [LevelDB](../drivers/leveldb/run.sh)　日志双向互操作 25 组、截断点 99 个、数据库快照 10/10、[两份 WAL 与清单边界](level_restart.py) 7/7。[三表及清单诊断](level_overlap.py) 12/12。继续查多层表和自定义比较器，压缩由原版执行，在线引擎未覆盖。
 
 ### 11 Web
 
@@ -90,8 +90,8 @@
 
 ### 13 科学计算
 
-- [ ] [FFT](fft_upstream.py)　复数与实数六例最低 91.9 dB，另 132 项至少 90 dB。[精度与溢出](coverage.md#fft-半周期与溢出)另验 96 项，26 项拒绝、2 项上游中间溢出。补原生 Linux 复测。
-- [ ] [矩阵乘法](../drivers/matrix_costs.py)　39 种尺寸按 1e-12 容差比对。[分块与内存](coverage.md#矩阵乘法的分块对照)已测。Koven 全矩阵摘要与历史 Linux 39/39 一致。补同版本 Linux 的逐元素误差和计时。
+- [ ] [FFT](fft_upstream.py)　复数与实数六例最低 91.9 dB，另 132 项至少 90 dB。[精度与溢出](coverage.md#fft-半周期与溢出)另验 96 项，26 项拒绝、2 项上游中间溢出。原生 Linux 已复测，96 项 Koven 输出摘要均与 macOS 一致。继续复核非有限输入的拒绝策略。
+- [ ] [矩阵乘法](../drivers/matrix_costs.py)　39 种尺寸按 1e-12 容差比对。[分块与内存](coverage.md#矩阵乘法的分块对照)已测。原生 Linux 的完整矩阵摘要与 macOS 39/39 一致。旧版 768 阶两批耗时约为 C 的 18 倍。[标量传参与索引](coverage.md#矩阵乘法的标量传参与索引)已分组对照。待分离边界检查、临时存储和目标代码优化的影响。
 
 ### 14 业务与时间
 

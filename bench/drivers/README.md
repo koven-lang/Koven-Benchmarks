@@ -59,6 +59,19 @@ python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger
 按[原配方](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/README.md#定向复跑-ledger-与-wc)
 用 `stage.py --before-reports` 准备旧版，确保两侧源码不同，驱动、测试输入、夹具、编译器和参考程序一致。
 
+## wc 的宿主提示
+
+`WC` 指向 GNU coreutils 9.12 的 wc 或 gwc。完整对照要求 C 和可用的 UTF-8 locale。
+前两项仅使用固定期望，适合在缺少同版 GNU wc 的宿主回放。
+
+```sh
+"$CLI" build --project "$p/text/project.toml" --entry wc.run -o "$work/wc"
+python3 -B "$p/wc_checks.py" "$work/wc"
+python3 -B "$p/wc_host_checks.py" --fixed "$work/wc"
+python3 -B "$p/wc_host_checks.py" "$WC" "$work/wc"
+python3 -B "$p/wc_command_checks.py" "$WC" "$work/wc" "$work/commands.json"
+```
+
 ## sort 同值代表行
 
 令 `UP/sbase` 含 `52f075d1` 的源码和已构建的 `sort`。只复制排序入口所需的包和数值转换文件。
@@ -112,6 +125,13 @@ python3 -B "$p/bolt_upstream.py" "$UP/bbolt" "$work/info" "$work/bridge.json"
 上面的 LevelDB 驱动也会执行 [两份 WAL 的重启测试](../v1/level_restart.py)，使用真实原版生成的数据库和第二份日志，
 首份日志由 Koven 生成并与原生字节比对。只合成带正确校验和的 VersionEdit，覆盖 32 位与 64 位变长整数边界。
 
+同一入口还会执行[三表重叠与清单诊断](../v1/level_overlap.py)。
+只复跑这组时，在已构建的驱动目录外指定新的回执路径。
+
+```sh
+python3 -B "$p/level_overlap.py" "$work/level/level_ref" "$work/level/snapshot" "$UP/level-build/leveldbutil" "$work/overlap.json"
+```
+
 ## 同输入计时
 
 先核对退出码、输出、诊断和副作用，再查看每组实际参与计时的版本与样本。
@@ -153,6 +173,29 @@ python3 -B "$p/fft_precision.py" "$work/fft" "$UP/bin/fftutil" "$work/precision.
   [原始配方](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/README.md)
   中的历史导出和 [program_costs.py](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/bench/v1-repairs/program_costs.py)
   依赖冻结 Git 对象、补丁阶段或编译器所有权检查，按原提交复现。本仓无需应用历史补丁。
+
+## 矩阵标量传参与索引
+
+从本仓提取既有的 8×8 分块程序。[驱动](matrix_calls.py)校验旧源码摘要，生成两个单因素对照。
+每批包含三组轮换，输出 `checks.json` 和按组命名的六份计时。C 由同一份分块源码编译，禁用浮点收缩。
+
+```sh
+git show c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c:bench/v1/matmul.ko > "$work/previous-matrix.ko"
+python3 -B "$d/matrix_calls.py" "$CLI" "$work/previous-matrix.ko" "$work/matrix-calls"
+```
+
+## mapreduce 压力与分段对照
+
+`UP` 含原始 `mapreduce.md`、`mapreduce.rs` 和 `bin/mapreduce`。原程序与新程序用同一 CLI 构建。
+普通回放附带六个非数字拒绝用例，压力模式覆盖长行和暂停读取。计时独立执行，使用默认写线程模式。
+
+```sh
+git show c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c:bench/v1/mapreduce.ko > "$work/previous.ko"
+"$CLI" build "$work/previous.ko" -o "$work/builder"
+"$CLI" build "$p/mapreduce.ko" -o "$work/slice"
+python3 -B "$p/mapreduce_oracle.py" "$UP" "$work/slice" "$work/pressure.json" --pressure --trials 2
+python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/timing"
+```
 
 ## GoAWK 文件输出与 cron 字段
 
