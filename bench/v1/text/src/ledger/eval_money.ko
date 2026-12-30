@@ -113,6 +113,7 @@ fun evalSums(sums: MutableMap<String,Long>, symbols: MutableList<String>, simpli
 }
 
 fun expressionTruth(x: Value, env: MutableMap<String,Value>): Boolean {
+    if (x.kind == 17) return reportTruth(x)
     if (x.kind == 11) return sequenceTruth(x,env)
     if (x.kind == 1 && x.text != "" && env.contains("\0eval")) return evalAmountText(x,env,true) != ""
     return truth(x)

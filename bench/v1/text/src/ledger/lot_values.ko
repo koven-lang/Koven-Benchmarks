@@ -10,7 +10,8 @@ fun valueKey(t: Transaction, p: Posting, lot: Lot): String {
 }
 
 fun sharedValueKey(symbol: String, cost: Value, extra: String, fixedPrice: Boolean, day: String, tag: String): String {
-    val price = code(cost.text,code(cost.n.toString(),extra))
+    val price = if (cost.kind == 17) code(before(cost.text,"\0"),"~"+extra)
+                else code(cost.text,code(cost.n.toString(),extra))
     val fixed = if (fixedPrice) "fixed" else "ordinary"
     return code(symbol,code(price,code(day,code(tag,fixed))))
 }

@@ -161,6 +161,9 @@ fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p:
         env["total"] = text(sum)
         env["display_total"] = text(sum)
     }
+    // Only this field consumes the result as text. Sort keys and -t
+    // still need fixed-scale amounts for ordering and accumulation.
+    env["\0format-amount"] = flagValue(true)
     return stringOf(evalExpression(k,&env,0))
 }
 

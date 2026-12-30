@@ -97,8 +97,9 @@ fun decimalLiteral(raw: String, defaultUnit: String, decimalComma: Boolean): Dec
     var n = 0L
     while (i < end) {
         if (digit(a[i])) {
-            if (n > 900000000000000000L) unsupported("amount range")
-            n = n*10L+(a[i].code-48).toLong()
+            val v = (a[i].code-48).toLong()
+            if (n > (9223372036854775807L-v)/10L) unsupported("amount range")
+            n = n*10L+v
             if (point >= 0 && i > point) scale = scale+1
         }
         i = i+1
@@ -112,7 +113,7 @@ fun decimalLiteral(raw: String, defaultUnit: String, decimalComma: Boolean): Dec
     }
     i = scale
     while (i < 9) {
-        if (n > 900000000000000000L) unsupported("amount range")
+        if (n > 9223372036854775807L/10L) unsupported("amount range")
         n = n*10L
         i = i+1
     }

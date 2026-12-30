@@ -705,7 +705,11 @@ fun journal(text: String, inout o: Options): Book {
                 while (at < posts.size) {
                     val changed = exchangePosting(posts[at],real,virtual)
                     if (changed != null) {
-                        val rates = o.has("lot-amount") || (scalarRegister(o) && (wideLotReport(o) || o.has("lot-total")))
+                        // A large implicit balance needs the same unsplit
+                        // exchange rate as the corresponding register row.
+                        val large = o.command == "bal" && wideLotReport(o) && changed.units.symbol != "s" &&
+                            abs(changed.weight.n)/abs(changed.units.n) >= 9223372036854775807L/1000000000L
+                        val rates = large || o.has("lot-amount") || (scalarRegister(o) && (wideLotReport(o) || o.has("lot-total")))
                         if (rates && !o.has("--lots-actual") && !matching(o) && !wantPrices(o) && !o.has("--price")) {
                             val digits = priceStyle(styles,changed.weight.symbol).precision
                             val rate = if (changed.virtual) pairRate(virtual,changed,digits,o) else pairRate(real,changed,digits,o)

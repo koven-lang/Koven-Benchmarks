@@ -45,7 +45,14 @@ fun oversizedRate(raw: String): Boolean {
     val whole = before(raw,".")
     if (whole.byteLength() != 10) return whole.byteLength() > 10
     val fraction = after(raw,".")+"000000000"
-    return whole+cut(fraction,0,9) > "9000000000000000009"
+    return whole+cut(fraction,0,9) > "9223372036854775807"
+}
+
+// A valid settlement can yield a per-unit price outside the signed
+// billionths range, either by division or by a carry at display precision.
+fun largeTradeRate(cost: Long, divisor: Long, places: Int): String {
+    if (divisor == 0L || cost/divisor < 9223372036854775807L/1000000000L) return ""
+    return weightedRatio(cost,1L,0L,1L,divisor,places) ?: unsupported("trade price precision")
 }
 
 // A price carries signed numerator / positive denominator. A literal
@@ -136,6 +143,23 @@ fun rateNumber(v: Value): String {
     return if (raw == "0" && priceTop(v).startsWith("-")) "-0" else raw
 }
 
+// Ledger treats an amount within half a display unit as false, including
+// the tie. Division and comparisons still use the unrounded numerator.
+fun reportTruth(v: Value): Boolean {
+    if (v.n >= 0L) return truth(v)
+    val scale = buildString { buf ->
+        buf.append("2")
+        var i = 0
+        while (i < v.style.precision) {
+            buf.append("0")
+            i = i+1
+        }
+    }
+    val twice = component(unsignedRate(priceTop(v)),"*",scale)
+    val diff = component(twice,"-",priceBottom(v))
+    return diff != "0" && !diff.startsWith("-")
+}
+
 // round changes display, roundto changes the value used by later operations.
 fun priceRounding(x: Value, y: Value, name: String): Value {
     val places = pricePlaces(x)
@@ -146,12 +170,13 @@ fun priceRounding(x: Value, y: Value, name: String): Value {
         return ratioPrice("",n,"1",0L,unitStyle())
     }
     if (name == "truncated") {
-        val raw = priceComponent(priceTop(x),"truncated",priceBottom(x),places.toInt()) ?: unsupported("price truncation")
-        return writtenPrice(before(x.text,"\0"),raw,1,places.toInt(),x.style)
+        val digits = if (x.n < 0L) x.style.precision else places.toInt()
+        val raw = priceComponent(priceTop(x),"truncated",priceBottom(x),digits) ?: unsupported("price truncation")
+        return writtenPrice(before(x.text,"\0"),raw,1,x.n.toInt(),x.style)
     }
     if (y.kind != 1 || y.n < 0L || y.n%1000000000L != 0L || y.n/1000000000L > 4096L) unsupported("price rounding")
     val raw = priceComponent(priceTop(x),"/",priceBottom(x),(y.n/1000000000L).toInt()) ?: unsupported("price rounding")
-    return writtenPrice(before(x.text,"\0"),raw,1,places.toInt(),x.style)
+    return writtenPrice(before(x.text,"\0"),raw,1,x.n.toInt(),x.style)
 }
 
 fun unsignedRate(raw: String): String = if (raw.startsWith("-")) rest(raw,1) else raw.clone()

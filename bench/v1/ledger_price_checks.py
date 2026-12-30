@@ -1,10 +1,10 @@
-"""Compare Ledger's lot_price arithmetic, including the precision of intermediate results."""
+"""Compare Ledger's amount and lot_price arithmetic, including the precision of intermediate results."""
 from collections import Counter
 import json
 from pathlib import Path
 import sys
 
-from ledger_lot_checks import digest, evidence, run
+from ledger_lot_checks import digest, evidence, journal, run
 from ledger_matching import verify, READER
 
 
@@ -102,7 +102,139 @@ def total_cases():
         yield "mixed/"+key, data.encode(), ["reg", "--lots", "Asset", "--format", fmt+"\\n"]
 
 
-def check(candidate, upstream, repo, output, *, totals=False):
+def amount_cases():
+    for number in ("1", "1.2", "1.23", "1.234", "1.234567", "1.2345678", "1.23456789",
+                   "1.234567891", "-0.000000001", "-1.000000005", "-1.23", "10.0", "9000000000.000000009"):
+        for form, money in (("suffix", number+" XYZ"), ("prefix", "$"+number)):
+            data = f"2024/01/01 Trade\n    A1    {money}\n    A2\n".encode()
+            for label, expr in (
+                ("identity", "P / 1"), ("third", "P / 3"), ("cancel", "P / 3 * 3"),
+                ("exact", "P / 3 * 3 == P"), ("half", "P / 2"), ("inverse", "P / -1"),
+                ("times", "P * 1.5"), ("reverse", "1.5 * P"), ("negative", "P / -7 * 7 == -P"),
+                ("fraction", "quantity(P / 3)"), ("restore", "unround(P / 3)"),
+                ("sign", "P / 3 > 0"), ("opposite", "P / 3 - P / 3"),
+                ("half-boolean", "to_boolean(P / 2)"), ("condition", "P / 3 ? 1 : 2"),
+                ("roundto", "roundto(P / 3, 1)"), ("zero-compare", "P / 3 == 0"),
+                ("abs", "abs(P / 3)"), ("divide-zero", "P / 0"), ("zero", "P * 0"),
+            ):
+                fmt = "%(" + expr.replace("P", "amount") + ")\\n"
+                yield f"{form}-{number}/{label}", data, ["reg", "A1", "--format", fmt]
+    for index, money in enumerate(("$1.01", "1 XYZ", "0.000000001 XYZ", "-0.000000001 XYZ")):
+        data = f"2024/01/01 Trade\n    A1    {money}\n    A2\n".encode()
+        for label, expr in (
+            ("scrub", "scrub(P / 2) * 2"), ("strip", "strip(P / 2) * 2"), ("amount", "to_amount(P / 2) * 2"),
+            ("quantity", "quantity(scrub(P / 2))"), ("or", "P / 2 || false"), ("and", "true && P / 2"),
+            ("truncated", "truncated(P / 2)"), ("quote", "quoted(P / 3)"), ("rfc", "quoted_rfc(P / 3)"),
+            ("balance", "to_balance(P / 2)"), ("balance-scale", "to_balance(P / 2) * 2"),
+            ("cut-third", "truncated(P / 2) / 3"), ("trim", "trim(P / 3)"),
+            ("divide-half", "P / 2 / (P / 2)"),
+        ):
+            fmt = "%(" + expr.replace("P", "amount") + ")\\n"
+            yield f"wrapper-{index}/{label}", data, ["reg", "A1", "--format", fmt]
+
+    # Conversion to a balance changes its display near zero. Consumers
+    # must still see the exact component, never its index in the environment.
+    for index, money in enumerate(("$2.00", "$1.01", "1 XYZ", "0.000000001 XYZ")):
+        data = f"2024/01/01 Trade\n    A1    {money}\n    A2\n".encode()
+        for label, expr in (("equal", "B == amount / 2"), ("quantity", "quantity(B)"),
+                            ("commodity", "commodity(B)"), ("boolean", "to_boolean(B)"),
+                            ("conditional", "B ? 1 : 0"), ("convert", "to_amount(B)")):
+            fmt = "%(" + expr.replace("B", "to_balance(amount / 2)") + ")\\n"
+            yield f"component-{index}/{label}", data, ["reg", "A1", "--format", fmt]
+
+
+def range_cases():
+    for sign in ("", "-"):
+        for n in ("9000000000.000000010", "9200000000", "9223372036.854775806", "9223372036.854775807",
+                  "9223372036.854775808", "9223372037"):
+            data = f"2024/01/01 Trade\n    Stock    {sign}{n} XYZ\n    Cash\n".encode()
+            kind = "reject" if n in ("9223372036.854775808", "9223372037") else "amount"
+            yield f"{kind}/{sign}{n}", data, ["reg", "Stock", "--format", "%(amount)|%T\\n"]
+    for n in ("4611686018.427387903", "4611686018.427387904"):
+        data = f"2024/01/01 Trade\n    Stock    0.500 XYZ @@ ${n}\n    Cash\n".encode()
+        yield f"total/quotient-{n}", data, ["reg", "--lots", "Stock", "--format", "%(lot_price)|%t\\n"]
+    # A total that fits the book can yield a much larger unit price.
+    for qty, cost in (("0.50", "4611686018.427387904"), ("0.5", "4611686018.427387904"),
+                      ("0.000000003", "92.24"),
+                      ("0.000000001", "9223372036.854775807"), ("0.000000003", "9223372036.854775807"),
+                      ("-0.000000003", "9223372036.854775807")):
+        data = f"2024/01/01 Trade\n    Stock    {qty} XYZ @@ ${cost}\n    Cash\n".encode()
+        for key, args in (
+            ("price", ["reg", "--lots", "Stock", "--format", "%(lot_price)|%t\\n"]),
+            ("balance", ["bal", "--lots", "Stock"]),
+            ("ratio", ["reg", "--lots", "Stock", "--format",
+                       "%(lot_price * amount)|%(lot_price / 2)|%(lot_price > $9223372036.854775807)\\n"]),
+        ):
+            yield f"total-{qty}-{cost}/{key}", data, args
+    for n in ("90", "91.00", "92.23", "92.24"):
+        data = f"2024/01/01 Trade\n    Stock    0.00000001 BTC\n    Cash    $-{n}\n".encode()
+        yield f"pair/{n}", data, ["reg", "--lots", "--limit", "account =~ /Stock/ and lot_price * 3 > 0",
+                                  "--format", "%(lot_price)|%t\\n"]
+
+
+def lot_limit_cases():
+    # The source fits in signed nanounits. Rounding the calculated lot at
+    # quantity precision + 6 can cross that boundary even for one unit.
+    for qty in ("1", "1.0", "1.00", "1.000"):
+        for notation in ("@ ${}", "@@ ${}", "{{=${}}}"):
+            for tail in ("499", "500", "749", "750", "804", "805", "807"):
+                price = notation.format("9223372036.854775" + tail)
+                data = f"2024/01/01 Trade\n    A1    {qty} XYZ {price}\n    A2\n".encode()
+                for key, args in (("reg", ["reg", "A1"]), ("bal", ["bal", "A1"]),
+                                  ("lots", ["reg", "A1", "--lots", "--format", "%(lot_price)|%t\\n"]),
+                                  ("bal-lots", ["bal", "A1", "--lots"])):
+                    yield f"{qty} {price}/{key}", data, args
+
+    high = "1 XYZ @ $9223372036.854775807"
+    tie = "1 XYZ @@ $9223372036.854775500"
+    exact = "1.000 XYZ @@ $9223372036.854775807"
+    small = "1 XYZ @ $2"
+    reg = ["reg", "Assets", "--lots", "--format", "%(lot_price)|%t|%T\\n"]
+    # Equal rounded prices merge and cancel, but different precisions can
+    # also separate two prices even when both exceed the nanounit bound.
+    for name, rows in (("mixed", (high, small)), ("tie", (high, tie)),
+                       ("distinct", (high, "1.00 XYZ @@ $9223372036.854775807")),
+                       ("cancel", (high, "-" + tie, small))):
+        data = journal(*((1, "One", row) for row in rows))
+        yield name+"/running", data, reg
+        yield name+"/balance", data, ["bal", "Assets", "--lots"]
+    data = journal((1, "One", exact), (1, "One", high))
+    for op in (">", "=="):
+        yield f"{op}/filter", data, [*reg, "--limit", f"lot_price {op} $9223372036.854775807"]
+    for row in (high, "1.00 XYZ @@ $9223372036.854775807"):
+        data = journal((1, "One", "-" + row))
+        fmt = "%t|%(-lot_price)|%(lot_price - lot_price)|%(lot_price / 2)\\n"
+        yield row+"/negative", data, ["reg", "Assets", "--lots", "--format", fmt]
+
+    # The first spelling fixes displayed precision for every later holder,
+    # even if the second posting removes the entire position.
+    for name, qty, first, second in (
+        ("short", "0.000000003", "92", "92.00"),
+        ("long", "0.000000003", "92.00", "92"),
+        ("cancel", "0.3", "3000000001", "3000000001.00"),
+        ("reverse", "0.3", "3000000001.00", "3000000001"),
+    ):
+        later = "-" + qty if qty == "0.3" else qty
+        data = b"commodity $\n    format $1.00\n\n" + journal(
+            (1, "Stock", f"{qty} XYZ @@ ${first}"), (1, "Stock", f"{later} XYZ @@ ${second}"))
+        yield f"precision-{name}/balance", data, ["bal", "--lots", "Stock"]
+        yield f"precision-{name}/running", data, [
+            "reg", "--lots", "Stock", "--format", "%(lot_price)|%(lot_price / 7)|%t|%T\\n"]
+
+    for reverse in (False, True):
+        for sell in (False, True):
+            trade = "0.3 XYZ @@ $3000000001\n    Cash"
+            exchange = "-0.3 XYZ\n    Cash    $3000000001.00" if sell else "0.3 XYZ\n    Cash    $-3000000001.00"
+            rows = (exchange, trade) if reverse else (trade, exchange)
+            data = "commodity $\n    format $1.00\n\n" + "".join(
+                f"2024/01/01 Trade\n    Stock    {row}\n\n" for row in rows)
+            name = ("implicit" if reverse else "explicit") + ("-sell" if sell else "-buy")
+            yield name+"/balance", data.encode(), ["bal", "--lots", "Stock"]
+            yield name+"/running", data.encode(), [
+                "reg", "--lots", "Stock", "--format", "%(lot_price)|%(lot_price / 7)|%t|%T\\n"]
+
+
+def check(candidate, upstream, repo, output, *, group="price"):
     if digest(candidate.read_bytes()) == digest(upstream.read_bytes()):
         raise ValueError("expected distinct Ledger executables")
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
@@ -110,14 +242,23 @@ def check(candidate, upstream, repo, output, *, totals=False):
     from LedgerHarness import sanitized_env
     env = sanitized_env()
     rows, counts, seen = {}, Counter(), set()
-    for key, data, args in (total_cases() if totals else cases()):
+    samples, expected, label = {
+        "price": (cases, 1054, "price expressions"), "--totals": (total_cases, 277, "lot totals"),
+        "--amounts": (amount_cases, 600, "amount expressions"), "--range": (range_cases, 36, "range comparisons"),
+        "--lot-limits": (lot_limit_cases, 364, "lot price limits"),
+    }[group]
+    rejected = 0
+    for key, data, args in samples():
         argv = ["--args-only", "--columns=80", "--now=2030/06/15", "-f", "-", *args]
         identity = digest(data), tuple(argv)
         if identity in seen:
             raise ValueError(("duplicate invocation", key))
         seen.add(identity)
         ref, actual = (run(app, argv, data, env) for app in (upstream, candidate))
-        if key.startswith(("balance/times-", "balance/div-")):
+        if key in ("precision-cancel/balance", "precision-reverse/balance",
+                   "implicit-sell/balance", "explicit-sell/balance"):
+            valid = ref == (0, b"", b"")
+        elif key.startswith(("balance/times-", "balance/div-")):
             valid = ref[0] == 1 and not ref[1] and b"Error: Cannot " in ref[2] and b"balance" in ref[2]
         elif key.endswith(("/divide-zero", "/cancel-zero")):
             valid = ref[0] == 1 and not ref[1] and ref[2].endswith(b"Error: Divide by zero\n")
@@ -127,17 +268,23 @@ def check(candidate, upstream, repo, output, *, totals=False):
             raise ValueError((key, ref, actual))
         rows[key] = dict(source=digest(data), args=args, reference=evidence(ref), candidate=evidence(actual),
                          match=ref == actual)
-        if ref != actual:
-            counts[key.split("/")[0 if totals else 1]] += 1
+        if key.startswith("reject/"):
+            if actual != (64, b"", b"unsupported: amount range\n"):
+                raise ValueError(("expected range guard", key, actual))
+            rejected += 1
+        elif ref != actual:
+            counts[key.split("/")[0 if group in ("--totals", "--range") else 1]] += 1
             print(key, ref[1].strip(), actual[1].strip() or actual[2].strip())
-    if len(rows) != (277 if totals else 1054):
+    if len(rows) != expected or rejected != (4 if group == "--range" else 0):
         raise ValueError("incomplete price inventory")
     output.write_text(json.dumps(rows, indent=2)+"\n")
-    print("lot totals" if totals else "price expressions", len(rows)-sum(counts.values()), "/", len(rows), counts)
+    print(label, len(rows)-rejected-sum(counts.values()), "/", len(rows)-rejected, counts)
+    if rejected:
+        print("range rejection controls", rejected)
     return int(bool(counts))
 
 
 if __name__ == "__main__":
-    totals = sys.argv[1:2] == ["--totals"]
-    args = sys.argv[2:] if totals else sys.argv[1:]
-    sys.exit(check(*(Path(arg).resolve() for arg in args), totals=totals))
+    group = sys.argv[1] if sys.argv[1].startswith("--") else "price"
+    args = sys.argv[1:] if group == "price" else sys.argv[2:]
+    sys.exit(check(*(Path(arg).resolve() for arg in args), group=group))

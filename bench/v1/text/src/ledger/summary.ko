@@ -205,7 +205,7 @@ fun quotientDigits(a: Long, b: Long, inout rem: ULong): Long {
             j = j+1
         }
         rem = next
-        if (value > 922337203685477579L) unsupported("quotient range")
+        if (value > (9223372036854775807L-digit)/10L) unsupported("quotient range")
         value = value*10L+digit
         i = i+1
     }

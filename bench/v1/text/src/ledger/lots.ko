@@ -271,7 +271,22 @@ fun preciseAnnotation(raw: String, o: Options): DecimalPrice? {
 
 // The pair quotient may have more than eighteen decimal places. Keep
 // its extra digits as text, without widening the numeric balance.
+fun largeLot(symbol: String, value: Value, rate: String, fixed: Boolean, day: String, tag: String, o: Options): Lot {
+    // The journal rate identifies the lot. Both an implicit exchange
+    // and a written trade must respect the first holder's precision.
+    val key = sharedValueKey(symbol,value,rate,fixed,day,tag)
+    val first = get(o.lotQuotes,key)
+    val places = if (first == "") value.n else integer(first).toLong()
+    val saved = Value(17,value.text.clone(),places,value.style)
+    return Lot(saved,fixed,day.clone(),tag.clone(),rate.clone(),"")
+}
+
 fun pairLot(t: Transaction, p: Posting, o: Options, rate: String): Lot {
+    if (oversizedRate(rate) && p.units.symbol != "s") {
+        val unit = p.weight.symbol.clone()
+        val value = boundPair(o.pairRates,p.line,unit,reportPriceStyle(unit,priceStyle(o.lotStyles,unit),o))
+        return largeLot(p.units.symbol,value,rate,false,postDate(t,p,o),"",o)
+    }
     val fraction = after(rate,".")
     val tail = if (fraction.byteLength() > 9) rest(fraction,9) else ""
     val price = amount(drop(rate,tail.byteLength()),"",false)
@@ -330,13 +345,25 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
                 } else cost = Amount(wide.symbol.clone(),applyRatio(1000000000L,wide.n,wide.basis),style)
             }
             val digits = if (wideLotReport(o) && !explicit) pricePrecision(p,cost.style,o) else cost.style.precision
+            val divisor = if (total) abs(p.units.n) else 1000000000L
+            val rate = if (!explicit && wide == null && wideLotReport(o) && cost.symbol != "")
+                largeTradeRate(cost.n,divisor,digits+6+p.units.style.precision) else ""
+            if (rate != "" && oversizedRate(rate)) {
+                if (matching(o) || o.has("--average-lot-prices") || o.smallerUnits.contains(cost.symbol) ||
+                    o.largerUnits.contains(p.units.symbol) || pricedTime(p,o)) unsupported("wide converted price")
+                val value = writtenPrice(cost.symbol,rate,1,averageDigits(p,o),reportPriceStyle(cost.symbol,cost.style,o))
+                if (day == "") day = postDate(t,p,o)
+                return largeLot(p.units.symbol,value,rate,fixed,day,tag,o)
+            }
             var n = cost.n
             if (total && p.units.n != 0L) {
                 val places = digits+6+p.units.style.precision
-                if (places > 9 && wideLotReport(o)) {
-                    val rate = totalLotRate(n,p.units.n,places)
-                    n = rate.n
-                    extra = rate.extra.clone()
+                // The exact quotient can overflow before rounding back into range.
+                if (rate != "" && places <= 9) n = amount(rate,"",false).n
+                else if (places > 9 && wideLotReport(o)) {
+                    val quotient = totalLotRate(n,p.units.n,places)
+                    n = quotient.n
+                    extra = quotient.extra.clone()
                 } else n = unitLotRate(n,p.units.n,places)
             }
             if (!total && !explicit && wide == null && wideLotReport(o) && digits+p.units.style.precision < 3)
@@ -368,7 +395,18 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
     return Lot(price,fixed,day,tag,extra,"")
 }
 
+// Implicit and explicit prices share the same ordering and lot identity.
+fun largeAnnotation(symbol: String, lot: Lot, o: Options, full: Boolean, unit: String, raw: String, style: Style): String {
+    val include = full || o.has("--lots") || o.has("--lot-prices") || o.has("--lots-actual")
+    val rate = if (lot.price.kind == 17) lot.extra.clone() else raw.clone()
+    val key = if (include) code(unit,"~"+right(before(rate,"."),20)+"."+after(rate,".")) else ""
+    val label = if (include) (if (lot.fixed) " {=" else " {")+priceLabel(raw,commodityName(unit,true),style)+"}" else ""
+    return completeAnnotation(symbol,lot,o,full,key,label)
+}
+
 fun annotated(symbol: String, lot: Lot, o: Options, full: Boolean): String {
+    if (lot.price.kind == 17)
+        return largeAnnotation(symbol,lot,o,full,before(lot.price.text,"\0"),rateNumber(lot.price),lot.price.style)
     val all = full || o.has("--lots") || o.has("--lots-actual")
     var suffix = ""
     var order = ""
@@ -434,14 +472,10 @@ fun symbolFor(t: Transaction, p: Posting, a: Amount, o: Options): String {
 fun postingSymbol(t: Transaction, p: Posting, o: Options, full: Boolean): String {
     if (o.pairRates.contains(p.line) && inferredLot(p,o)) {
         val raw = rateText(o.pairRates,p.line,full)
-        val whole = before(raw,".")
-        if (oversizedRate(raw)) {
+        if (oversizedRate(raw) && p.units.symbol == "s") {
             val unit = p.weight.symbol.clone()
-            val include = full || o.has("--lots") || o.has("--lot-prices")
-            val key = if (include) code(unit,"~"+right(whole,20)+"."+after(raw,".")) else ""
-            val label = if (include) " {"+priceLabel(raw,commodityName(unit,true),priceStyle(o.lotStyles,unit))+"}" else ""
             val lot = Lot(nothing(),false,postDate(t,p,o),"","","")
-            return completeAnnotation(p.units.symbol,lot,o,full,key,label)
+            return largeAnnotation(p.units.symbol,lot,o,full,unit,raw,priceStyle(o.lotStyles,unit))
         }
         if (full && p.units.symbol == "s") return annotated(p.units.symbol,pairLot(t,p,o,raw),o,true)
     }
@@ -481,9 +515,11 @@ fun bindLot(t: Transaction, p: Posting, o: Options, inout env: MutableMap<String
     val pair = o.pairRates.contains(p.line) && inferredLot(p,o)
     val rate = if (pair) rateText(o.pairRates,p.line,true) else ""
     val wide = pair && oversizedRate(rate)
-    val lot = if (wide) Lot(nothing(),false,postDate(t,p,o),"","","")
+    val lot = if (wide && p.units.symbol == "s") Lot(nothing(),false,postDate(t,p,o),"","","")
               else if (pair) pairLot(t,p,o,rate) else details(t,p,o)
-    env["lot_price"] = if (pair && (wide || lot.extra != "" || p.units.symbol == "s"))
+    // Ten-digit rates can fit the lot key yet overflow on scaling in a predicate.
+    val large = pair && before(rate,".").byteLength() >= 10
+    env["lot_price"] = if (pair && lot.price.kind != 17 && (large || lot.extra != "" || p.units.symbol == "s"))
         boundPair(o.pairRates,p.line,p.weight.symbol,priceStyle(o.lotStyles,p.weight.symbol))
         else if (!pair && lot.price.kind == 1 && (lot.extra != "" || p.raw.contains(" {") || (hasTrade(p.raw) && wideLotReport(o) && lot.price.text != "")))
             boundAnnotation(lot,p,o)
@@ -501,7 +537,7 @@ fun bindLot(t: Transaction, p: Posting, o: Options, inout env: MutableMap<String
     env["amount"] = dup(units)
     env["display_amount"] = Value(1,units.text.clone(),input.n,units.style)
     env["a"] = Value(1,input.symbol.clone(),original,input.style)
-    val hasCost = wide || lot.price.kind == 1
+    val hasCost = wide || lot.price.kind == 1 || lot.price.kind == 17
     env["has_cost"] = flagValue(hasCost)
     // A sale may have a historical cost distinct from the execution price.
     env["cost"] = if (hasCost) valOf(quoteAmount(settlementCost(p,o),o)) else dup(units)

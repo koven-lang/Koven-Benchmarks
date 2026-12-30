@@ -17,12 +17,8 @@ fun timeUnits(p: Posting, o: Options): Amount {
     return Amount("s",n,style)
 }
 
-fun timeAnnotation(rate: Value, lot: Lot, o: Options, full: Boolean, scale: Int): String {
-    val unit = before(rate.text,"\0")
-    val places = pricePlaces(rate).toInt()+(if (scale == 1) 0 else 7)
-    val raw = priceComponent(component(priceTop(rate),"*",scale.toString()),"/",priceBottom(rate),places)
-        ?: unsupported("time lot precision")
-    var style = rate.style
+fun reportPriceStyle(unit: String, base: Style, o: Options): Style {
+    var style = base
     if (o.has("--limit") || o.has("--display")) {
         var units: MutableMap<String,Style> = mutableMapOf()
         priceDigits(o.opt("--limit"),&units)
@@ -31,6 +27,15 @@ fun timeAnnotation(rate: Value, lot: Lot, o: Options, full: Boolean, scale: Int)
         if (literal.precision > style.precision)
             style = Style(literal.precision,style.prefix,style.spaced,style.grouped,style.comma)
     }
+    return style
+}
+
+fun timeAnnotation(rate: Value, lot: Lot, o: Options, full: Boolean, scale: Int): String {
+    val unit = before(rate.text,"\0")
+    val places = pricePlaces(rate).toInt()+(if (scale == 1) 0 else 7)
+    val raw = priceComponent(component(priceTop(rate),"*",scale.toString()),"/",priceBottom(rate),places)
+        ?: unsupported("time lot precision")
+    val style = reportPriceStyle(unit,rate.style,o)
     val label = priceLabel(raw,commodityName(unit,true),style)
     val suffix = (if (lot.fixed) " {=" else " {")+label+"}"
     return completeAnnotation("s",lot,o,full,code(unit,raw),suffix)

@@ -152,10 +152,17 @@ fun collectLotQuotes(entries: MutableList<Entry>, o: Options): MutableMap<String
     var seen: MutableMap<String,Boolean> = mutableMapOf()
     for (e in entries) {
         for (p in e.posts) {
-            if (p.implied || p.units.n == 0L || (!hasTrade(p.raw) && !p.raw.contains(" {"))) continue
+            if (p.implied || p.units.n == 0L) continue
+            if (!hasTrade(p.raw) && !p.raw.contains(" {") && (p.units.symbol == "s" ||
+                !o.pairRates.contains(p.line) || !oversizedRate(rateText(o.pairRates,p.line,true)))) continue
             val lot = basicLot(e.transaction,p,o)
             timeQuotes(p,lot,o,&quotes)
             val price = dup(lot.price)
+            if (price.kind == 17) {
+                val identity = sharedValueKey(p.units.symbol,price,lot.extra,lot.fixed,lot.day,lot.tag)
+                if (!quotes.contains(identity)) quotes[identity] = price.n.toString()
+                continue
+            }
             if (price.kind != 1 || price.style.precision == 0) continue
             val key = sharedValueKey(p.units.symbol,price,lot.extra,lot.fixed,lot.day,lot.tag)
             if (seen.contains(key)) continue

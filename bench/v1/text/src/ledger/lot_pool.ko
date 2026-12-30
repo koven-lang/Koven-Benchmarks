@@ -157,6 +157,13 @@ fun tradedPrice(t: Transaction, p: Posting, o: Options, styles: MutableMap<Strin
         rate = written.n
     }
     if (rate < 0L) return null
+    if (!total && places < 9 && oversizedRate(largeTradeRate(rate,1000000000L,places))) {
+        // An omitted computed price must never turn an ambiguous match
+        // into a unique one. Keep exact matching for this journal key.
+        pool.uncertain[key.clone()] = true
+        if (fixed) pool.uncertain[rateKey(p.units.symbol,p.weight.symbol,day,true)] = true
+        return null
+    }
     val price = if (total || places >= 9) rate else rounded(rate,places)
     val matched = pool.resolve(key,price,tail,digits,true,units.contains(" ["),false)
     if (units.contains(" {")) return null
