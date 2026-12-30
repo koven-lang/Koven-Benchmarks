@@ -68,10 +68,14 @@ def controls(root):
     outside = root / "escape"
     outside.symlink_to(ref.parent.parent)
     for path in (unowned, symlink, outside / root.name):
-        for mode in ("init", "put", "read"):
+        for mode in ("init", "put", "read", "compact"):
             invoke(mode, path, reject=True)
     if sentinel.read_bytes() != b"keep" or list(unowned.iterdir()) != [sentinel]:
         raise ValueError("unowned directory changed")
+    absent = root / "absent"
+    invoke("compact", absent, reject=True)
+    if absent.exists():
+        raise ValueError("compaction created a new DB")
     db = root / "marked"
     invoke("init", db)
     invoke("init", db, reject=True)
@@ -81,21 +85,21 @@ def controls(root):
             entry.symlink_to(sentinel)
         else:
             entry.hardlink_to(sentinel)
-        for mode in ("read", "put"):
+        for mode in ("read", "put", "compact"):
             invoke(mode, db, reject=True)
         entry.unlink()
     marker = db / ".level-ref"
     saved = marker.read_bytes()
     marker.unlink()
     before = {p.name: p.read_bytes() for p in db.iterdir()}
-    for mode in ("read", "put"):
+    for mode in ("read", "put", "compact"):
         invoke(mode, db, reject=True)
     if before != {p.name: p.read_bytes() for p in db.iterdir()}:
         raise ValueError("unmarked DB changed")
     marker.write_bytes(saved + b"\nforged")
-    for mode in ("read", "put"):
+    for mode in ("read", "put", "compact"):
         invoke(mode, db, reject=True)
-    print("scratch rejects=18")
+    print("scratch rejects=26")
 
 
 with tempfile.TemporaryDirectory(dir=ref.parent) as folder:

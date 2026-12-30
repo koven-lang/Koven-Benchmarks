@@ -196,28 +196,27 @@ fun edit(a: Array<UByte>, offset: Int, strict: Boolean, inout meta: Descriptor):
             comparator = cursor.pos-length
         } else if (tag == 2uL || tag == 3uL || tag == 4uL || tag == 9uL) {
             val value = cursor.varint(a)
-            if (strict) {
-                if (tag == 2uL) {
+            if (tag == 2uL) {
+                message = "log number"
+                if (strict) {
                     meta.log = value
                     meta.hasLog = true
-                } else if (tag == 3uL) meta.hasNext = true
-                else if (tag == 4uL) {
+                } else fields[2] = "\n  LogNumber: ${value}"
+            } else if (tag == 3uL) {
+                message = "next file number"
+                if (strict) meta.hasNext = true
+                else fields[3] = "\n  NextFile: ${value}"
+            } else if (tag == 4uL) {
+                message = "last sequence number"
+                if (strict) {
                     if (value > 0xffffffffffffffuL) cursor.ok = false
                     meta.last = value
                     meta.hasLast = true
-                } else meta.previous = value
-            } else if (tag == 2uL) {
-                message = "log number"
-                fields[2] = "\n  LogNumber: ${value}"
-            } else if (tag == 3uL) {
-                message = "next file number"
-                fields[3] = "\n  NextFile: ${value}"
-            } else if (tag == 4uL) {
-                message = "last sequence number"
-                fields[4] = "\n  LastSeq: ${value}"
+                } else fields[4] = "\n  LastSeq: ${value}"
             } else {
                 message = "previous log number"
-                fields[9] = "\n  PrevLogNumber: ${value}"
+                if (strict) meta.previous = value
+                else fields[9] = "\n  PrevLogNumber: ${value}"
             }
         } else if (tag == 5uL || tag == 6uL || tag == 7uL) {
             val level = cursor.varint32(a)
