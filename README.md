@@ -2,11 +2,12 @@
 
 用真实程序检查 Koven 能否表达原版逻辑、哪些写法需要绕路，以及行为对齐后的运行成本。
 [程序目录](bench/v1/README.md)覆盖 14 个领域的 28 个目标，共用 24 个构建入口。部分目标仅实现原版的一个子集。
+[核查增量](bench/v1/coverage.md)记录已测范围和差异。[对照与计时](bench/drivers/README.md)列出直接使用本仓源码的运行方法。
 
 ## 快速验证
 
 在 macOS ARM64 或 Linux x86_64 的仓库根目录运行。需要 Python 3.11 或更高版本、原生 `kovenc` 和可用的本机链接工具链。
-先将 `CLI` 设为本机编译器的绝对路径。
+先将 `CLI` 设为本机编译器的绝对路径。需要支持 `koven.system.exitProcess` 的版本，旧版可能在构建 cat 时报告 L0148。
 
 ```sh
 CLI=/path/to/kovenc
