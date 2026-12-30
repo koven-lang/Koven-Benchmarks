@@ -134,8 +134,6 @@ class Editor(val path: String, var rows: MutableList<Row>, var x: Int, var y: In
                 this.x = length(this.rows,this.y)
             }
         }
-        if (key == 72) this.x = 0
-        if (key == 70) this.x = length(this.rows,this.y)
         // Start at the window edge, then apply the column limit on every
         // traversed line. The bottom of a short page may be past EOF.
         if (key == 53 || key == 54) {
@@ -273,32 +271,31 @@ class Editor(val path: String, var rows: MutableList<Row>, var x: Int, var y: In
 
     inout fun key(c: Int): Boolean {
         if (this.escape == 1) {
-            this.escape = 0
-            if (c == 91 || c == 79) {
-                this.escape = 2
-                return false
-            }
-            if (this.searching) this.searchKey(27)
+            // Kilo reads two bytes after ESC, even for unknown prefixes.
+            this.escape = if (c == 91 || c == 79) c else 2
+            return false
         }
-        if (this.escape == 2) {
-            this.escape = 0
-            if (c >= 48 && c <= 57) {
+        if (this.escape != 0) {
+            val prefix = this.escape
+            if (prefix == 91 && c >= 48 && c <= 57) {
                 this.escape = c
                 return false
             }
-            if (this.searching) this.searchEscape(c)
-            else this.cursor(c)
-            this.quit = 3
-            return false
-        }
-        if (this.escape > 2) {
-            val code = this.escape
-            this.escape = 0
-            if (c == 126 && (code == 51 || code == 53 || code == 54)) {
-                if (this.searching) this.searchEscape(code)
-                else if (code == 51) this.backspace()
-                else this.cursor(code)
+            val arrow = prefix == 91 && c >= 65 && c <= 68
+            val homeOrEnd = (prefix == 91 || prefix == 79) && (c == 72 || c == 70)
+            val extended = (prefix == 51 || prefix == 53 || prefix == 54) && c == 126
+            if (!arrow && !homeOrEnd && !extended) {
+                // Unknown sequences retry inside editorReadKey until timeout.
+                this.escape = 1
+                return false
             }
+            this.escape = 0
+            val code = if (extended) prefix else c
+            if (this.searching) this.searchEscape(code)
+            // Kilo 323d93b inserts the low bytes of HOME_KEY and END_KEY.
+            else if (homeOrEnd) this.insert(if (c == 72) 237u else 238u)
+            else if (code == 51) this.backspace()
+            else this.cursor(code)
             this.quit = 3
             return false
         }
