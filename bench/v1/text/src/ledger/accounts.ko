@@ -38,6 +38,7 @@ fun totalField(name: String, sums: MutableMap<String,Long>, units: MutableList<S
         first = symbol.clone()
         n = value
     }
+    if (scaledPayment(styles,first)) return scaledTotal(first,n,priceStyle(o.lotStyles,first))
     val style = if (first == "") unitStyle() else styles[before(first,"\0")] ?: unitStyle()
     return Value(1,first,n,style)
 }
@@ -134,12 +135,20 @@ fun compareParts(x: String, y: String, field: String, data: Accounts, own: Boole
             val second = unpricedKey(right,data,target)
             if (first || second) return if (first && second) 0 else if (first) -1 else 1
         }
-        a = sortTotal(left,data.sums,data.units)
-        b = sortTotal(right,data.sums,data.units)
+        val first = totalSymbol(left,data)
+        val second = totalSymbol(right,data)
+        a = amountFor(data.sums,code(left,first))
+        b = amountFor(data.sums,code(right,second))
         if (field.startsWith("abs(")) {
             a = abs(a)
             b = abs(b)
         }
+        // A report unit may differ by commodity. Compare quantities
+        // without expanding either rounded numerator back to billionths.
+        val da = data.sums[code("\0sort-scale",first)] ?: 1000000000L
+        val db = data.sums[code("\0sort-scale",second)] ?: 1000000000L
+        if (da != db) return comparePairPrice(ratioPrice(first,a.toString(),da.toString(),0L,unitStyle()),
+                                               ratioPrice(second,b.toString(),db.toString(),0L,unitStyle()))
     }
     return if (a < b) -1 else if (a > b) 1 else 0
 }

@@ -75,7 +75,10 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
             // A single inferred amount keeps its own precision. Once summed,
             // Ledger rounds the aggregate to the commodity display scale.
             val single = styles.contains("\0settle"+symbol) && (sums[settledCount(account,symbol)] ?: 0L) <= 1L
-            val shown = if (adjusted != symbol && unroundedRegister(o) && amountFor(sums,nativeKey(symbol)) == 0L) quoteChange(n,style.precision)
+            val offset = amountFor(sums,offsetDigits(account,symbol)).toInt()
+            val scaled = scaledPayment(styles,symbol)
+            if (!scaled && offset < 0 && !o.has("--unround") && !reportTruth(paymentValue(symbol,n,priceStyle(o.lotStyles,symbol),offset))) continue
+            val shown = if (scaled || offset != 0) n else if (adjusted != symbol && unroundedRegister(o) && amountFor(sums,nativeKey(symbol)) == 0L) quoteChange(n,style.precision)
                 else if (o.command == "reg" && (sums.contains(displayKey(symbol)) || multiExchange(o))) quoteChange(n,style.precision)
                 else if (gain && amountFor(sums,code("\0gain",symbol)) != 0L) n
                 else if (gain && !o.has("--unround")) quoteChange(n,style.precision)
@@ -97,11 +100,14 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
             val line = if (account == "\0\0lots" && symbol.startsWith("s\0")) {
                 val seconds = styles["s"] ?: unitStyle()
                 stringOf(Value(1,symbol.clone(),rounded(n,seconds.precision),seconds))
+            } else if (scaled) {
+                stringOf(scaledTotal(symbol,n,priceStyle(o.lotStyles,symbol)))
             } else if (sums.contains(offsetDigits(account,symbol))) {
                 val places = amountFor(sums,offsetDigits(account,symbol)).toInt()
                 val base = priceStyle(o.lotStyles,symbol)
-                if (places < 0) stringOf(Value(1,symbol.clone(),if (o.has("--unround")) n else rounded(n,base.precision),base))
-                else counterText(symbol,n,base,places)
+                if (places > 0 && adjusted != symbol) counterText(symbol,n,base,places)
+                else if (o.has("--unround")) stringOf(Value(1,symbol.clone(),n,base))
+                else stringOf(paymentValue(symbol,n,base,-1))
             } else if (isolated) {
                 settlementText(o.settlements,o,symbol,adjusted != "")
             } else if (single && o.largerUnits.contains(symbol) && sums.contains(code("\0digits",symbol))) {
@@ -187,10 +193,13 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
         val swap = styles.contains("\0swap") && !o.has("--dc") && !o.has("--amount")
         val digits = if (swap) swapScale(p,key,styles) else 0
         val reduce = (o.has("--exchange") && !average && !unitConversion(p.units,a,styles)) || o.has("--round")
-        var n = if (digits == 0 && reduce) rounded(a.n,style.precision) else a.n
+        var symbol = symbolFor(t,p,a,o)
+        val scaled = scaledPayment(styles,symbol)
+        var n = if (scaled) paymentUnits(a.n,priceStyle(o.lotStyles,key).precision)
+                else if (tradePayment(p,styles)) paymentInput(a.n,priceStyle(o.lotStyles,key),o)
+                else if (digits == 0 && reduce) rounded(a.n,style.precision) else a.n
         val dc = o.command == "bal" && o.has("--dc")
         val adjustment = dc && (t.header == "unrealized" || t.header == "unrealized-credit")
-        var symbol = symbolFor(t,p,a,o)
         if (o.has("--amount") && !adjustment && !dcScalar(o) && !scalarMarket(o)) {
             var env = bindings(t,p,o)
             val value = evalExpression(o.opt("--amount"),&env,0)
@@ -232,6 +241,11 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             trackOffset(account,symbol,digits,&sums)
             trackOffset("",symbol,digits,&sums)
         }
+        if (scaled) {
+            if (o.has("--sort")) sums[code("\0sort-scale",symbol)] = evalScale(priceStyle(o.lotStyles,symbol).precision)
+            checkPayment(&sums,account,symbol,a.n)
+            checkPayment(&sums,"",symbol,a.n)
+        }
         addFamily(&sums,account,symbol,n,credit,o)
         addFamily(&sums,"",symbol,n,credit,o)
         val day = postDate(t,p,o)
@@ -259,6 +273,7 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
                 if (residual) sums[settlementKey(name,symbol)] = 1L
                 if (basis) sums[code(origin+name,symbol)] = 1L
                 if (swap) trackOffset(name,symbol,digits,&sums)
+                if (scaled) checkPayment(&sums,name,symbol,a.n)
                 addFamily(&sums,name,symbol,n,credit,o)
                 if (pair || p.marker == "*") add(&sums,code("!"+name,symbol),cleared)
                 name = parent(name)
@@ -270,6 +285,8 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
 fun visibleBalance(name: String, styles: MutableMap<String,Style>, sums: MutableMap<String,Long>, symbols: MutableList<String>, o: Options): Boolean {
     for (s in symbols) {
         val n = reportAmount(name,s,sums,o)
+        if (!scaledPayment(styles,s) && !o.has("--unround") && amountFor(sums,offsetDigits(name,s)) < 0L &&
+            !reportTruth(paymentValue(s,n,priceStyle(o.lotStyles,s),-1))) continue
         if (((s == "h" || s == "m") && o.opt("--exchange") == s) || styles.contains("\0converted"+s)) {
             val style = styles[s] ?: unitStyle()
             if (quoteChange(n,style.precision) != 0L) return true

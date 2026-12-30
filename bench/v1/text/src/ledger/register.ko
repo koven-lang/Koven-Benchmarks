@@ -81,7 +81,7 @@ fun shortDate(day: String, format: String): String {
 fun marker(text: String): String = if (text == "") "" else text+" "
 fun codeText(text: String): String = if (text == "") "" else "("+text+") "
 
-fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p: Posting, o: Options, money: String, sum: String): String {
+fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, payment: Value, total: Value): String {
     if (k == "D" || k == "date") return postDate(t,p,o)
     if (k == "d" || k == "format_date(date)") return shortDate(postDate(t,p,o),o.opt("--date-format"))
     if (k == "P" || k == "payee") return postPayee(t,p,o)
@@ -153,7 +153,11 @@ fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p:
         if (price.kind == 17) env["lot_price"] = styledPrice(price,env)
     }
     if (o.has("projection") && p.virtual) env["account"] = text(if (p.original.startsWith("[")) "["+p.account+"]" else "("+p.account+")")
-    if (o.has("projection") && !sum.contains("\n")) {
+    if (payment.kind == 17) env["amount"] = dup(payment)
+    if (total.kind == 17) {
+        env["total"] = dup(total)
+        env["display_total"] = dup(total)
+    } else if (o.has("projection") && !sum.contains("\n")) {
         val value = if (sum == "0") num(0L) else valOf(amount(sum,"",false))
         env["total"] = dup(value)
         env["display_total"] = dup(value)
@@ -189,9 +193,9 @@ fun readsLotField(fmt: String, amount: Boolean): Boolean {
 }
 
 fun formatted(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String): String =
-    formattedTotals(fmt,t,p,o,money,sum,"",false,"","")
+    formattedTotals(fmt,t,p,o,money,sum,"",false,"","",nothing(),nothing())
 
-fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, full: String, changed: Boolean, rawMoney: String, rawSum: String): String {
+fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, full: String, changed: Boolean, rawMoney: String, rawSum: String, payment: Value, total: Value): String {
     val a = fmt.toCharArray()
     val units = formatUnits(fmt)
     return buildString { b ->
@@ -208,6 +212,10 @@ fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: 
                 // register columns (%t and %T) continue to print bare zero.
                 val expression = a[field.end-1] == ')' || a[field.end-1] == '}'
                 val value = if (field.key == "payee_changed") changed.toString()
+                    else if (payment.kind == 17 && expression && (field.key == "amount" || field.key == "scrub(amount)"))
+                        stringOf(payment)
+                    else if (payment.kind == 17 && expression && field.key == "display_amount" && money == "0") stringOf(payment)
+                    else if (total.kind == 17 && expression && fullTotal(field,a) && sum == "0") stringOf(total)
                     else if (full != "" && fullTotal(field,a)) full.clone()
                     // Only scrubbed columns promote C units. Expressions
                     // may request both representations in the same format.
@@ -215,8 +223,8 @@ fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: 
                     else if (expression && rawSum != "" && (field.key == "total" || fullTotal(field,a))) rawSum.clone()
                     else if (expression && quoteSwitch(t,p) && p.weight.n == 0L) {
                         val zero = stringOf(valOf(p.weight))
-                        registerField(units,field.key,t,p,o,zero,if (sum == "0") zero.clone() else sum.clone())
-                    } else registerField(units,field.key,t,p,o,money,sum)
+                        registerField(units,field.key,t,p,o,zero,if (sum == "0") zero.clone() else sum.clone(),payment,total)
+                    } else registerField(units,field.key,t,p,o,money,sum,payment,total)
                 b.append(pad(field,value,o.has("projection")))
                 i = field.end
             } else b.append(c)
