@@ -85,7 +85,7 @@ ledger)
     python3 -B "$p/ledger_price_checks.py" --amounts "${args[@]}" "$EVIDENCE/ledger_amounts.json"
     python3 -B "$p/ledger_price_checks.py" --range "${args[@]}" "$EVIDENCE/ledger_range.json"
     python3 -B "$p/ledger_price_checks.py" --lot-limits "${args[@]}" "$EVIDENCE/ledger_lot_limits.json"
-    for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory; do
+    for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory ledger_cash_checks; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
     mkdir -p "$WORK/previous"
@@ -146,6 +146,18 @@ goawk|cron)
         done
         python3 -B "$p/cron_go_checks.py" "$up/supercronic" "$WORK/cron-koven" "$EVIDENCE/cron_go.json"
     fi
+    ;;
+jq)
+    bash "$p/upstream.sh" jq-cli
+    "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
+    ref="$up/bin/jq"
+    sha256sum "$ref" "$WORK/jq" > "$EVIDENCE/jq.sha256"
+    for check in jq_atom_checks jq_literals jq_diagnostics; do
+        python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
+    done
+    python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"
+    python3 -B "$p/jq_input_checks.py" "$WORK/jq" "$ref" | tee "$EVIDENCE/jq_input.txt"
+    python3 -B "$p/jq_entry_checks.py" "$WORK/extended/ref/jq" "$ref" "$WORK/jq" "$EVIDENCE/jq_entry_checks.json"
     ;;
 fft)
     checkout kissfft https://github.com/mborgerding/kissfft.git de93ec32a1bed6360d6c37a71bea4d984394bb42

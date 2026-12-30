@@ -70,15 +70,16 @@ checkout BLAKE3 BLAKE3-team/BLAKE3 5598db50296ffeb363f7fe37e81c99fa5eb35121
 (cd BLAKE3/b3sum && cargo build --locked --release && cp target/release/b3sum ../../bin/)
 python3 "$driver" hash 1236 hash_cases
 ;;
-jq)
+jq|jq-cli)
 # GCC 15 defaults to C23. Oniguruma in jq 1.7.1 still uses pre-C23
 # unspecified parameter lists for its callbacks.
 checkout "$WORK/extended/ref/jq" jqlang/jq 71c2ab509a8628dbbad4bc7b3f98a64aa90d3297
 archive https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz jq.tar.gz \
     478c9ca129fd2e3443fe27314b455e211e0d8c60bc8ff7df703873deeee580c2
-tar -xzf jq.tar.gz
+python3 -B -m tarfile -e jq.tar.gz .
 (cd jq-1.7.1 && ./configure --disable-docs --disable-shared --with-oniguruma=builtin \
     --enable-all-static CFLAGS="-O2 -g0 -std=gnu17" && make -j 3 && cp jq ../bin/)
+if [[ $1 == jq-cli ]]; then exit 0; fi
 python3 "$driver" jq 738 corpora jq
 ;;
 queue)

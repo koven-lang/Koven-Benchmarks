@@ -55,6 +55,7 @@ python3 -B "$p/ledger_price_checks.py" --totals "$work/ledger" "$WORK/upstream/b
 python3 -B "$p/ledger_price_checks.py" --amounts "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/amounts.json"
 python3 -B "$p/ledger_price_checks.py" --range "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/range.json"
 python3 -B "$p/ledger_price_checks.py" --lot-limits "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/lot_limits.json"
+python3 -B "$p/ledger_cash_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/cash.json"
 python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/expressions.json"
 ```
 
