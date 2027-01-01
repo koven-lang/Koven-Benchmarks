@@ -36,9 +36,10 @@ archive https://go.dev/dl/go1.27.3.linux-amd64.tar.gz "$WORK/go.tar.gz" \
 tar -xzf "$WORK/go.tar.gz" -C "$WORK"
 go version
 ;;
-bbolt)
+bbolt|bbolt-cli)
 checkout bbolt etcd-io/bbolt eeed89eccab9a8ebfe00e5f6f18d5bbce20148e5
 (cd bbolt && go build -mod=readonly -o ../bin/bbolt ./cmd/bbolt)
+if [[ $1 == bbolt-cli ]]; then exit 0; fi
 python3 "$driver" bbolt 129 bolt_cases
 ;;
 cron|cron-cli)

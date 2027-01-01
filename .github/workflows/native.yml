@@ -90,6 +90,9 @@ jobs:
       - name: GoAWK upstream CLI and file streams
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh goawk
+      - name: bbolt snapshots and original command tests
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh bbolt
       - name: Streaming word counts and descriptor offsets
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh countwords

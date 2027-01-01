@@ -133,7 +133,7 @@ clox)
     K="$CLI" P="$p" SRC="$up/craftinginterpreters" OUT="$WORK/clox" bash "$d/clox/run.sh"
     cp -R "$WORK/clox/receipts" "$EVIDENCE/clox"
     ;;
-goawk|cron|countwords)
+goawk|cron|countwords|bbolt)
     # Reuse the existing Go archive digest and upstream pins. Only the
     # reference build runs here, without the historical hosted suites.
     export GOTELEMETRY=off GOTOOLCHAIN=local GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomod"
@@ -151,7 +151,15 @@ goawk|cron|countwords)
         exit 0
     fi
     bash "$p/upstream.sh" "$1-cli"
-    if [[ $1 == goawk ]]; then
+    if [[ $1 == bbolt ]]; then
+        ref="$up/bin/bbolt"
+        go -C "$up/bbolt" build -mod=readonly -buildvcs=false -o "$WORK/create-tx" "$p/fixtures/bbolt/transactions.go"
+        "$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$WORK/bolt-info"
+        sha256sum "$ref" "$WORK/create-tx" "$WORK/bolt-info" > "$EVIDENCE/bbolt.sha256"
+        python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-transactions.json"
+        python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" --generations > "$EVIDENCE/bolt-generations.json"
+        python3 -B "$p/bolt_upstream.py" "$up/bbolt" "$WORK/bolt-info" "$EVIDENCE/bolt-bridge.json"
+    elif [[ $1 == goawk ]]; then
         "$CLI" build --project "$p/text/project.toml" --entry goawk.run -o "$WORK/goawk"
         ref="$up/bin/goawk"
         sha256sum "$ref" "$WORK/goawk" > "$EVIDENCE/goawk.sha256"
