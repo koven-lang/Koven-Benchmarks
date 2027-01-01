@@ -17,7 +17,7 @@ fun book(line: String): Response {
     }
 }
 
-fun staticPage(request: String, path: String, args: Array<String>): Response {
+fun staticPage(request: String, path: String, args: Array<String>, inout output: HttpOutput): Response {
     val url = decodeUrl(before(path,"?"))
     if (!url.startsWith("/")) return message("400 Bad Request","Invalid path")
     if (url == "/upload") return message("403 Forbidden","Denied: file upload directory not set\n")
@@ -35,16 +35,16 @@ fun staticPage(request: String, path: String, args: Array<String>): Response {
             }
         } else if (arg.startsWith("--unmapped=") && url == after(arg,"=")) return message("400 Bad Request","Invalid path")
     }
-    return serveFile(request,resource,fallback,ssi)
+    return serveFile(request,resource,fallback,ssi,&output)
 }
 
-fun responseHeader(r: Response): Array<UByte> {
-    val header = "HTTP/1.1 "+r.status+"\r\n"+r.headers+"Content-Length: ${r.data.size}\r\n\r\n"
+fun responseHeader(r: Response, length: Long): Array<UByte> {
+    val header = "HTTP/1.1 "+r.status+"\r\n"+r.headers+"Content-Length: ${length}\r\n\r\n"
     return header.toBytes()
 }
 
 fun writeResponse(stream: TcpStream, r: Response, head: Boolean): Boolean {
-    val sent = stream.writeAll(responseHeader(r),5.seconds)
+    val sent = stream.writeAll(responseHeader(r,r.data.size.toLong()),5.seconds)
     if (sent is Err) return false
     if (!head && r.data.size > 0) {
         val body = stream.writeAll(r.data,5.seconds)
@@ -61,6 +61,9 @@ fun requestText(buf: Array<UByte>, n: Int): String {
     }
 }
 
+// Limit work per connection, amortizing timed accept over each file block.
+fun httpChunk(): Int = 262144
+
 // A timed write reports exactly the accepted prefix. On a short timeout
 // it has sent nothing, so the next visit can retry the same interval.
 fun writePart(stream: TcpStream, data: Array<UByte>, start: Int, began: TimeMark): Int {
@@ -68,7 +71,7 @@ fun writePart(stream: TcpStream, data: Array<UByte>, start: Int, began: TimeMark
     if (remaining <= 0L) return -1
     val slice = 200.microseconds
     val wait = if (remaining < slice.inWholeNanoseconds) remaining.nanoseconds else slice
-    val end = if (data.size-start > 65536) start+65536 else data.size
+    val end = if (data.size-start > httpChunk()) start+httpChunk() else data.size
     val result = stream.write(data,start,end,wait)
     return when (result) {
         is Ok -> result.success
@@ -79,12 +82,19 @@ fun writePart(stream: TcpStream, data: Array<UByte>, start: Int, began: TimeMark
 // At most one outstanding response. As with writeResponse, the header
 // and the body each have one five-second deadline across all short writes.
 class HttpOutput(var header: Array<UByte>, var page: Response, var offset: Int,
-                 var keep: Boolean, var began: TimeMark) {
-    fun pending(): Boolean = this.header.size > 0 || this.page.data.size > 0
+                 var keep: Boolean, var began: TimeMark,
+                 var source: FileSource?, var skip: Long, var left: Long) {
+    fun pending(): Boolean = this.header.size > 0 || this.page.data.size > 0 || this.left > 0L
 
     inout fun prepare(own page: Response, head: Boolean, keep: Boolean): Unit {
-        this.header = responseHeader(page)
+        val length = if (this.left > 0L) this.left else page.data.size.toLong()
+        this.header = responseHeader(page,length)
         if (!head) this.page = page
+        if (head || this.left == 0L) {
+            this.source = null
+            this.left = 0L
+            this.skip = 0L
+        }
         this.keep = keep
         this.began = markNow()
     }
@@ -99,13 +109,32 @@ class HttpOutput(var header: Array<UByte>, var page: Response, var offset: Int,
             this.header = emptyBytes()
             this.began = markNow()
         }
+        if (this.page.data.size == 0 && this.left > 0L) {
+            // FileSource has no seek. Skip at most one chunk per turn so
+            // another client can progress while a distant range is pending.
+            if (this.began.elapsedNow().inWholeSeconds >= 5L) return false
+            borrow val source = this.source
+            if (source == null) return false
+            val want = if (this.skip > 0L) this.skip else this.left
+            val read = source.read(if (want > httpChunk().toLong()) httpChunk() else want.toInt())
+            if (read is Err) return false
+            val block = read.success ?: return false
+            if (this.skip > 0L) {
+                this.skip = this.skip-block.size.toLong()
+                return true
+            }
+            this.left = this.left-block.size.toLong()
+            this.page.data = block
+        }
         if (this.page.data.size > 0) {
             val n = writePart(stream,this.page.data,this.offset,this.began)
             if (n < 0) return false
             this.offset = this.offset+n
             if (this.offset < this.page.data.size) return true
             this.offset = 0
-            this.page = Response("","",emptyBytes())
+            this.page.data = emptyBytes()
+            if (this.left > 0L) return true
+            this.source = null
         }
         return this.keep
     }
@@ -120,15 +149,12 @@ fun sendPage(stream: TcpStream, request: String, args: Array<String>, body: Arra
     }
     val tokens = words(line)
     if (tokens.size != 3 || !tokens[2].startsWith("HTTP/")) return false
-    val method = tokens[0].clone()
+    val head = lower(tokens[0]) == "head"
     val enabled = uploadsEnabled(args) && before(tokens[1],"?") == "/upload"
-    val r = if (enabled) multipart(request,body) else staticPage(request,tokens[1],args)
+    val r = if (enabled) multipart(request,body) else staticPage(request,tokens[1],args,&output)
     val keep = tokens[2] == "HTTP/1.1" && lower(headerValue(request,"connection")) != "close"
-    if (args.size > 1 && args[1] == "--serve") {
-        output.prepare(r,method == "HEAD",keep)
-        return true
-    }
-    return writeResponse(stream,r,method == "HEAD") && keep
+    output.prepare(r,head,keep)
+    return true
 }
 
 // The multipart handler expects the decoded body. Preserve bytes across
@@ -275,12 +301,20 @@ class HttpState(val header: Array<UByte>, var used: Int, var request: String,
 }
 
 fun httpState(): HttpState {
-    val output = HttpOutput(emptyBytes(),Response("","",emptyBytes()),0,false,markNow())
+    val output = HttpOutput(emptyBytes(),Response("","",emptyBytes()),0,false,markNow(),null,0L,0L)
     return HttpState(Array<UByte>(65536) { i -> 0u },0,"",0L,emptyBytes(),0,0,0,
                      output,Array<UByte>(16384) { i -> 0u },0,0,markNow())
 }
 
-value class HttpPeer(val stream: TcpStream, val state: HttpState)
+// The slot is occupied until removal. Extract the stream once for explicit
+// close, retaining any error returned by the host.
+class HttpPeer(var stream: TcpStream?, var state: HttpState) {
+    inout fun visit(args: Array<String>): Boolean {
+        borrow val stream = this.stream
+        if (stream == null) return false
+        return this.state.visit(stream,args,true)
+    }
+}
 
 fun admit(listener: TcpListener, inout peers: MutableList<HttpPeer>): Result<Unit, NetError> {
     val wait = if (peers.size == 0) 10.seconds else 100.microseconds
@@ -305,13 +339,14 @@ fun serve(listener: TcpListener, args: Array<String>): Result<Unit, NetError> {
     var peers: MutableList<HttpPeer> = mutableListOf()
     while (true) {
         admit(listener,&peers)?
-        var left = peers.size
-        while (left > 0) {
-            left = left-1
-            val (stream,state) = peers.removeAt(0)
-            var parser = state
-            if (parser.visit(stream,args,true)) peers.add(HttpPeer(stream,parser))
-            else stream.close()?
+        var i = 0
+        while (i < peers.size) {
+            if (peers[i].visit(args)) i = i+1
+            else {
+                val peer = peers.removeAt(i)
+                val stream = replace(&peer.stream,null)
+                if (stream != null) stream.close()?
+            }
         }
     }
     return Ok(done())
