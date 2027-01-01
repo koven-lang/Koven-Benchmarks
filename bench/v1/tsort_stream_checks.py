@@ -37,11 +37,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--build-buffered"]:
     _, _, compiler, output = sys.argv
     source = Path(__file__).with_name("tsort.ko").read_text()
     entry = "fun main(args: Array<String>): Result<Unit, IoError> = "
-    if source.count(entry + "sortInput(args,0,0)") != 1:
+    if source.count(entry + "sortInput(args,0,outputBlock())") != 1:
         raise ValueError("unexpected tsort main")
     with tempfile.TemporaryDirectory() as directory:
         copy = Path(directory) / "tsort.ko"
-        copy.write_text(source.replace(entry + "sortInput(args,0,0)", entry + "buffered(args)"))
+        copy.write_text(source.replace(entry + "sortInput(args,0,outputBlock())", entry + "buffered(args)"))
         subprocess.run([compiler, "build", copy, "-o", output], check=True)
     raise SystemExit(0)
 

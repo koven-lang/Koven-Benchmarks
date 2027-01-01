@@ -2,7 +2,7 @@ import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
 
-// NotFound merges ENOENT and ENOTDIR. Check directory entries without
+// NotFound merges ENOENT and ENOTDIR. Follow parent symlinks without
 // opening a parent for reading (it could be a pipe). Keep literal "..".
 fun missingReason(path: String): String {
     val bytes = path.toBytes()
@@ -10,88 +10,35 @@ fun missingReason(path: String): String {
     while (end > 0) {
         end = end-1
         if (end == 0 || bytes[end] != 47u) continue
-        var start = end
-        while (start > 0 && bytes[start-1] != 47u) { start = start-1 }
-        val part = path.sliceBytes(start,end)
-        end = start
-        if (part is Err) break
-        if (part.success == "" || part.success == "." || part.success == "..") continue
-        val parent = path.sliceBytes(0,start)
+        val parent = path.sliceBytes(0,end)
         if (parent is Err) break
-        val entries = Directory.list(if (start == 0) "." else parent.success.clone(),8192)
-        when (entries) {
-            is Ok -> {
-                for (entry in entries.success) {
-                    if (entry.name != part.success) continue
-                    if (entry.kind == DirectoryEntryKind.File || entry.kind == DirectoryEntryKind.Other)
-                        return "Not a directory"
-                    break
-                }
-                break
-            }
-            is Err -> if (entries.error.kind != IoErrorKind.NotFound) break
+        val meta = File.metadata(parent.success)
+        if (meta is Ok) {
+            if (meta.success.kind != DirectoryEntryKind.Directory) return "Not a directory"
+            break
         }
+        if (meta.error.kind != IoErrorKind.NotFound) break
     }
     return "No such file or directory"
 }
 
-// Darwin exposes descriptor types here even when opening /dev/stdin as a directory fails.
-fun stdinIsDirectory(): Boolean {
-    val entries = Directory.list("/dev/fd",8192)
-    if (entries is Ok) {
-        for (entry in entries.success) {
-            if (entry.name == "0") return entry.kind == DirectoryEntryKind.Directory
-        }
+// Keep the inherited descriptor for every "-" operand. A short read is
+// still data. Match sbase's Darwin BUFSIZ to bound read-ahead on write errors.
+fun copyInput(path: String): Result<Unit, IoError> {
+    val source: FileSource? = if (path == "-") null else File.source(path)?
+    while (true) {
+        val bytes = if (source == null) stdin.readBytes(1024)? else source.read(1024)?
+        if (bytes == null) break
+        stdout.writeBytes(bytes)?
     }
-    return false
+    return Ok(Unit)
 }
 
-// On Darwin a numeric path in /dev/fd can look like a regular file even
-// through a directory symlink. Reject ambiguous descriptors rather than
-// reopening them at the offset consumed by the first attempt.
-fun mayBeDescriptor(name: String): Boolean {
-    if (parseInt(name) is Err) return false
-    val entries = Directory.list("/dev/fd",8192)
-    if (entries is Err) return true
-    for (entry in entries.success) {
-        if (entry.name == name && entry.kind == DirectoryEntryKind.File) return true
-    }
-    return false
-}
-
-// Only a matching, non-symlink regular file may be retried once. The first
-// attempt already consumed up to 64 MiB + 1, so never retry a stream.
-fun retrySize(path: String): Int {
-    val bytes = path.toBytes()
-    var start = bytes.size
-    while (start > 0 && bytes[start-1] != 47u) { start = start-1 }
-    val parent = path.sliceBytes(0,start)
-    val name = path.sliceBytes(start,bytes.size)
-    if (parent is Err) return 0
-    if (name is Err) return 0
-    val entries = Directory.list(if (start == 0) "." else parent.success.clone(),8192)
-    if (entries is Err) return 0
-    for (entry in entries.success) {
-        if (entry.name != name.success || entry.kind != DirectoryEntryKind.File) continue
-        val size = entry.size ?: 0L
-        if (size <= 67108864L || size > 2147483647L || mayBeDescriptor(entry.name)) return 0
-        return size.toInt()
-    }
-    return 0
-}
-
-fun readInput(path: String): Result<Array<UByte>, IoError> {
-    val first = File.readBytes(path,67108864)
-    if (first is Ok) return first
-    if (path == "/dev/stdin" || path.startsWith("/dev/fd/") ||
-        first.error.kind != IoErrorKind.LimitExceeded ||
-        first.error.description != "file is larger than maxBytes") return first
-    val size = retrySize(path)
-    if (size == 0) return first
-    val retry = File.readBytes(path,size)
-    // A shorter second read cannot confirm that we copied the whole file.
-    if (retry is Ok && retry.success.size != size) return first
-    return retry
+fun isDirectory(path: String, error: IoError): Boolean {
+    if (error.description == "path is a directory") return true
+    if (path != "-" && path != "/dev/stdin") return false
+    val info = stdin.info()
+    return info is Ok && info.success.kind == StreamKind.Directory
 }
 
 fun otherReason(path: String, fallback: String): String {
@@ -125,48 +72,35 @@ fun main(args: Array<String>): Result<Unit, IoError> {
         }
         index = index + 1
     }
-    var used = false
     var failed = false
     while (true) {
         val path = if (index == args.size) "-" else args[index].clone()
-        val input = if (path == "-") "/dev/stdin" else path.clone()
-        if (path != "-" || !used) {
-            if (path == "-") used = true
-            val bytes = readInput(input)
-            when (bytes) {
-                is Ok -> {
-                    val written = stdout.writeBytes(bytes.success)
-                    if (written is Err) {
-                        // Stop immediately, retaining any prefix already written.
-                        // The runtime groups file size and quota errors together.
-                        if (written.error.kind != IoErrorKind.LimitExceeded) return Err(written.error)
-                        stderr.write("cat: write <stdout>: File too large\n")?
-                        stderr.flush()?
-                        exitProcess(1)
-                    }
-                }
-                is Err -> {
-                    val reason = when (bytes.error.kind) {
-                        IoErrorKind.NotFound -> missingReason(input)
-                        IoErrorKind.PermissionDenied -> "Permission denied"
-                        IoErrorKind.Other -> otherReason(input,bytes.error.description)
-                        else -> bytes.error.description.clone()
-                    }
-                    val dir = Directory.list(input,0)
-                    val folder = when (dir) {
-                        is Ok -> true
-                        is Err -> dir.error.kind == IoErrorKind.LimitExceeded && dir.error.description == "directory has more than maxEntries entries"
-                    }
-                    val stdinFolder = input == "/dev/stdin" && bytes.error.kind == IoErrorKind.Other && stdinIsDirectory()
-                    if (path == "-" && (folder || stdinFolder)) {
-                        // A failed read of a directory leaves the descriptor unchanged.
-                        used = false
-                        stderr.write("cat: read <stdin>: Is a directory\n")?
-                    } else if (folder || stdinFolder) stderr.write("cat: read ${path}: Is a directory\n")?
-                    else stderr.write("cat: open ${path}: ${reason}\n")?
-                    failed = true
-                }
+        val result = copyInput(path)
+        if (result is Err) {
+            val error = result.error
+            if (error.operation == "stdout.writeBytes") {
+                // Stop immediately, retaining any prefix already written.
+                // The runtime groups file size and quota errors together.
+                if (error.kind != IoErrorKind.LimitExceeded) return Err(error)
+                stderr.write("cat: write <stdout>: File too large\n")?
+                stderr.flush()?
+                exitProcess(1)
             }
+            val label = if (path == "-") "<stdin>" else path.clone()
+            if (isDirectory(path,error)) {
+                stderr.write("cat: read ${label}: Is a directory\n")?
+            } else if (error.operation == "File.source") {
+                val reason = when (error.kind) {
+                    IoErrorKind.NotFound -> missingReason(path)
+                    IoErrorKind.PermissionDenied -> "Permission denied"
+                    IoErrorKind.Other -> otherReason(path,error.description)
+                    else -> error.description.clone()
+                }
+                stderr.write("cat: open ${path}: ${reason}\n")?
+            } else {
+                stderr.write("cat: read ${label}: ${error.description}\n")?
+            }
+            failed = true
         }
         index = index + 1
         if (index >= args.size) break

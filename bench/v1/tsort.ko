@@ -78,15 +78,9 @@ fun missingReason(path: String): String {
     return "No such file or directory"
 }
 
-// Darwin exposes descriptor types here even when opening /dev/stdin as a directory fails.
 fun stdinIsDirectory(): Boolean {
-    val entries = Directory.list("/dev/fd",8192)
-    if (entries is Ok) {
-        for (entry in entries.success) {
-            if (entry.name == "0") return entry.kind == DirectoryEntryKind.Directory
-        }
-    }
-    return false
+    val input = stdin.info()
+    return input is Ok && input.success.kind == StreamKind.Directory
 }
 
 fun inputError(path: String, error: IoError, fromStdin: Boolean): Unit {
@@ -156,7 +150,18 @@ fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UB
     }
 }
 
-fun main(args: Array<String>): Result<Unit, IoError> = sortInput(args,0,0)
+// sbase buffers stdout on files and pipes. Loop warnings use stderr and
+// can overtake the last partial block when both streams share a descriptor.
+fun outputBlock(): Int {
+    val info = stdout.info()
+    if (info is Err) return 0
+    if (info.success.kind == StreamKind.Terminal) return 0
+    val size = info.success.blockSize ?: 0L
+    if (size <= 0L || size > 1048576L) return 0
+    return size.toInt()
+}
+
+fun main(args: Array<String>): Result<Unit, IoError> = sortInput(args,0,outputBlock())
 
 // Separate entry for the host adapter. Its first argument describes the
 // inherited stdout descriptor. Zero preserves immediate terminal output.
