@@ -251,8 +251,8 @@ python3 -B "$p/cron_field_checks.py" "$UP/bin/cronexpr" "$work/cron" "$work/cron
 ## xsv 分区对照
 
 在支持权限位和 FIFO 的本地文件系统以普通账户执行。`REFERENCE` 指向已构建的 xsv `2b4cbaa0`。
-`PREVIOUS` 和 `CURRENT` 指向同一编译器从本仓 `c5f6d7fea` 和当前源码构建的 `csvtool.run`。
-该旧版与 `5390f32dd` 的 text 项目只有 wc 的两个文件不同。原生 Linux 计时使用 Cargo release 原版。
+`PREVIOUS` 和 `CURRENT` 指向同一编译器构建的两版 `csvtool.run`。复测原生索引和分区时以 `8192a566c` 为旧版，Linux 工作流仍用 `c5f6d7fea`。
+`c5f6d7fea` 与 `5390f32dd` 的 text 项目只有 wc 的两个文件不同。原生 Linux 计时使用 Cargo release 原版。
 `long_names.json`、`writers.json` 中的 `protected` 只判文件行为、退出与有无报错。完整一致看 `match`。
 
 ```sh
@@ -265,6 +265,8 @@ python3 -B "$d/partition_costs.py" "$REFERENCE" "$PREVIOUS" "$CURRENT" "$work/pa
 上方 `clox/run.sh` 同时构建直接读取字节的实时入口和从文件读取的录制入口。
 [同输入回放](clox/recording.py)要求两者分别与 clox 一致，[生命周期检查](clox/lifetime.py)核对实时提示符、跨包字节与存活值。
 xsv 的 [文件差分](xsv/file_cases.py)同时报告上游逐字节一致数和预置文件保护数。
+索引时间测试要求文件系统能表示负纳秒，输出检查要求普通账户、硬链接、软链接和 FIFO。
+`split_directories.json` 另记目录状态。损坏索引和拒绝覆盖输入的检查单列，未计入上游匹配数。
 [分块与分区](xsv/chunk_cases.py)单独检查首个文件写入超限后的其余输出。文件大小限制只作用于测试子进程。
 
 以下命令分别演示原生实时输入和复跑 countwords。`UP` 包含 countwords 检出目录和 `bin/countwords`。
