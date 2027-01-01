@@ -106,13 +106,58 @@ fun endOfNumber(a: Array<Char>, start: Int): Int {
     return i
 }
 
-class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val tracing: Boolean, val marked: Boolean) {
+class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val tracing: Boolean, val marked: Boolean, var pipe: Pipe) {
     inout fun skip(a: Array<Char>): Unit {
         while (this.pos < a.size && space(a[this.pos])) { this.pos = this.pos+1 }
     }
 
-    inout fun string(a: Array<Char>): String? {
+    // Only fetch another block when the current JSON grammar needs it.
+    // A recursive container keeps its parsed children while the window moves.
+    inout fun need(inout a: Array<Char>): Unit {
+        this.skip(a)
+        while (this.pos == a.size && !this.pipe.eof) {
+            this.pipe.advance(a,this.pos)
+            a = this.pipe.read().toCharArray()
+            this.pos = 0
+            this.skip(a)
+        }
+    }
+
+    // Complete a single split token before decoding it. The first delimiter
+    // after an atom stays in the window for the enclosing container.
+    inout fun complete(inout a: Array<Char>, quoted: Boolean): Unit {
+        if (this.pipe.eof) return
+        var escaped = false
+        var i = if (quoted) this.pos+1 else this.pos
+        while (i < a.size) {
+            val c = a[i]
+            if (quoted) {
+                if (!escaped && c == '"') return
+                escaped = !escaped && c == '\\'
+            } else if (!atomChar(c)) return
+            i = i+1
+        }
+        this.pipe.advance(a,this.pos)
+        var parts = mutableListOf(segment(a,this.pos,a.size))
+        this.pos = 0
+        var done = false
+        while (!done && !this.pipe.eof) {
+            val piece = this.pipe.read()
+            for (c in piece.toCharArray()) {
+                if (quoted) {
+                    if (!escaped && c == '"') done = true
+                    escaped = !escaped && c == '\\'
+                } else if (!atomChar(c)) done = true
+                if (done) break
+            }
+            parts.add(piece)
+        }
+        a = rawSlurp(parts).toCharArray()
+    }
+
+    inout fun string(inout a: Array<Char>): String? {
         if (this.pos >= a.size || a[this.pos] != '"') return null
+        this.complete(&a,true)
         this.pos = this.pos+1
         val begin = this.pos
         while (this.pos < a.size) {
@@ -132,7 +177,7 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
 
     // A second value after a key or value is reported when jq recognizes
     // it. An atom can finish at EOF, a string finishes at its closing quote.
-    inout fun missingSeparator(a: Array<Char>, inout p: Pool, depth: Int): Unit {
+    inout fun missingSeparator(inout a: Array<Char>, inout p: Pool, depth: Int): Unit {
         val next = a[this.pos]
         if (next == '}' || next == ',' || next == ']' || next == ':') {
             this.pos = this.pos+1
@@ -143,7 +188,7 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
         var eof = false
         if (next == '[' || next == '{') this.pos = this.pos+1
         else {
-            val extra = this.read(a,&p,depth+1)
+            val extra = this.read(&a,&p,depth+1)
             if (extra < 0) return
             if (atomChar(next)) {
                 if (this.pos == a.size) eof = true
@@ -153,12 +198,12 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
         this.reason = if (eof) "Expected separator between values at EOF" else "Expected separator between values"
     }
 
-    inout fun read(a: Array<Char>, inout p: Pool, depth: Int): Int {
-        this.skip(a)
+    inout fun read(inout a: Array<Char>, inout p: Pool, depth: Int): Int {
+        this.need(&a)
         if (this.pos >= a.size || depth > 256) return -1
         val c = a[this.pos]
         if (c == '"') {
-            val s = this.string(a)
+            val s = this.string(&a)
             if (s == null) return -1
             return p.str(s)
         }
@@ -166,17 +211,17 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
             val obj = c == '{'
             val end = if (obj) '}' else ']'
             this.pos = this.pos+1
-            this.skip(a)
+            this.need(&a)
             var keys: MutableList<String> = mutableListOf()
             var items = empty()
             while (this.pos < a.size && a[this.pos] != end) {
                 if (items.size > 0) {
                     if (a[this.pos] != ',') {
-                        if (this.marked) this.missingSeparator(a,&p,depth)
+                        if (this.marked) this.missingSeparator(&a,&p,depth)
                         return -1
                     }
                     this.pos = this.pos+1
-                    this.skip(a)
+                    this.need(&a)
                 }
                 if (this.marked && this.pos < a.size && a[this.pos] == end) {
                     this.pos = this.pos+1
@@ -185,16 +230,16 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
                 }
                 if (obj) {
                     if (this.marked && this.pos < a.size && a[this.pos] != '"') {
-                        val other = this.read(a,&p,depth+1)
+                        val other = this.read(&a,&p,depth+1)
                         if (other < 0) return -1
-                        this.skip(a)
+                        this.need(&a)
                         if (this.pos < a.size) {
                             this.reason = if (a[this.pos] == ':') "Object keys must be strings" else "Objects must consist of key:value pairs"
                             this.pos = this.pos+1
                         }
                         return -1
                     }
-                    val key = this.string(a)
+                    val key = this.string(&a)
                     if (key == null) {
                         if (this.pos < a.size && this.reason == "") {
                             val whereKey = if (items.size == 0) "'{'" else "',' in object"
@@ -203,26 +248,26 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
                         return -1
                     }
                     if (this.tracing) this.path.add(p.str(key.clone()))
-                    this.skip(a)
+                    this.need(&a)
                     if (this.pos >= a.size || a[this.pos] != ':') {
                         if (!this.marked) this.reason = "Objects must consist of key:value pairs"
-                        else if (this.pos < a.size) this.missingSeparator(a,&p,depth)
+                        else if (this.pos < a.size) this.missingSeparator(&a,&p,depth)
                         return -1
                     }
                     this.pos = this.pos+1
-                    val id = this.read(a,&p,depth+1)
+                    val id = this.read(&a,&p,depth+1)
                     if (id < 0) return -1
                     put(&keys,&items,key,id)
                 } else {
                     if (this.tracing) this.path.add(p.int(items.size))
-                    val id = this.read(a,&p,depth+1)
+                    val id = this.read(&a,&p,depth+1)
                     if (id < 0) return -1
                     items.add(id)
                 }
                 if (this.tracing) {
                     val removed = this.path.removeLast()
                 }
-                this.skip(a)
+                this.need(&a)
             }
             if (this.pos >= a.size) {
                 if (this.tracing && !obj) this.path.add(p.int(items.size))
@@ -241,6 +286,7 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
         }
         // File literals stop at structural tokens, even inside arrays.
         // Never accept a parsed prefix such as the 1 in 1true.
+        this.complete(&a,false)
         val begin = this.pos
         val id = this.atom(a,&p)
         // jq passes numbers to a NUL-terminated decimal parser. Keywords
@@ -294,9 +340,9 @@ class Reader(var pos: Int, var path: MutableList<Int>, var reason: String, val t
 }
 
 fun parseJson(inout p: Pool, s: String): Int {
-    val a = s.toCharArray()
-    var reader = Reader(if (a.size > 0 && a[0].code == 65279) 1 else 0,empty(),"",false,false)
-    val id = reader.read(a,&p,0)
+    var a = s.toCharArray()
+    var reader = Reader(if (a.size > 0 && a[0].code == 65279) 1 else 0,empty(),"",false,false,closedPipe())
+    val id = reader.read(&a,&p,0)
     reader.skip(a)
     if (reader.pos != a.size) return -1
     return id

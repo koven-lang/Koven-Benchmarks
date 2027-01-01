@@ -199,7 +199,7 @@ fun atomChar(c: Char): Boolean =
 // A malformed --slurpfile is an option failure, before filter execution.
 fun records(inout p: Pool, text: String, raw: Boolean, context: String): MutableList<Int> {
     val slurpFile = context != ""
-    val chars = text.toCharArray()
+    var chars = text.toCharArray()
     var data = empty()
     if (raw) {
         var start = 0
@@ -213,12 +213,12 @@ fun records(inout p: Pool, text: String, raw: Boolean, context: String): Mutable
         }
         if (start < i) data.add(p.str(segment(chars,start,i)))
     } else {
-        var r = Reader(if (chars.size > 0 && chars[0].code == 65279) 1 else 0,empty(),"",false,slurpFile)
+        var r = Reader(if (chars.size > 0 && chars[0].code == 65279) 1 else 0,empty(),"",false,slurpFile,closedPipe())
         r.skip(chars)
         while (r.pos < chars.size) {
-            val id = r.read(chars,&p,0)
+            val id = r.read(&chars,&p,0)
             if (id < 0) {
-                if (slurpFile) diagnostic(2,context+fileProblem(chars,r.pos,r.reason))
+                if (slurpFile) diagnostic(2,context+fileProblem(chars,r.pos,r.reason,0,-1))
                 die(5,"parse error: Invalid JSON")
             }
             data.add(id)
@@ -263,11 +263,16 @@ fun readData(path: String, context: String): Array<UByte> {
         is Ok -> contents.success
         is Err -> {
             if (context == "") die(2,contents.error.description)
-            val problem = when (contents.error.kind) {
-                IoErrorKind.NotFound -> "No such file or directory"
-                IoErrorKind.PermissionDenied -> "Permission denied"
-                IoErrorKind.Other -> fileFailure(path,contents.error.description)
-                else -> contents.error.description.clone()
+            val problem = when (contents.error.reason) {
+                IoErrorReason.NotADirectory -> "Not a directory"
+                IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+                IoErrorReason.NameTooLong -> "File name too long"
+                else -> when (contents.error.kind) {
+                    IoErrorKind.NotFound -> "No such file or directory"
+                    IoErrorKind.PermissionDenied -> "Permission denied"
+                    IoErrorKind.Other -> fileFailure(path,contents.error.description)
+                    else -> contents.error.description.clone()
+                }
             }
             diagnostic(2,context+"Could not open "+path+": "+problem)
         }
@@ -278,7 +283,7 @@ fun rawSlurp(files: MutableList<String>): String = buildString { b ->
     for (file in files) { b.append(file) }
 }
 
-class InputFiles(val flags: String, val files: MutableList<String>) {
+class InputFiles(val flags: String, val files: MutableList<String>, var pipe: Pipe) {
     borrow fun flag(s: String): Boolean = this.flags.contains(s)
 }
 
@@ -384,7 +389,10 @@ fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
     if (o.flag("D")) dump(syntax.nodes,filter,p)
     // With -n, even an imported definition can mention input without
     // calling it. Only consume() should open files or wait for stdin.
-    val files = InputFiles(o.flags.clone(),replace(&o.files,mutableListOf()))
+    var pipe = closedPipe()
+    if (o.flag("n") && !o.flag("s") && !o.flag("T") && !o.flag("Q") && !o.flag("R") &&
+        o.files.size == 1 && o.files[0] == "-") pipe.eof = false
+    val files = InputFiles(o.flags.clone(),replace(&o.files,mutableListOf()),pipe)
     if (o.flag("n")) p.context.pending = files
     else {
         val data = inputs(files,&p)

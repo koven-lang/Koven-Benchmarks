@@ -166,12 +166,60 @@ def search_edges(root):
     yield 'blocked-package-only', root, ['-Lone','include "next"; go'], None
 
 
+def lookup_failures(root):
+    # Only ENOENT permits the next spelling under this same library.
+    # Other lookup failures must continue at the next library instead.
+    first, last = root/'first', root/'last'
+    (first/'m/jq').mkdir(parents=True)
+    last.mkdir()
+    (root/'file').write_text('regular')
+    for ext, expr in (('jq', 'include "m"; value'), ('json', 'import "m" as $m; $m')):
+        def module(place):
+            return f'def value: "{place}";' if ext == 'jq' else f'"{place}"'
+
+        (last/f'm.{ext}').write_text(module('last'))
+        (first/f'm/m.{ext}').write_text(module('nested'))
+        main = first/f'm/jq/main.{ext}'
+        main.write_text(module('main'))
+        for link, same in ((first/f'm.{ext}', 'main'), (main, 'nested')):
+            if link == main:
+                main.unlink()
+            for label, target in (('missing', root/'absent/child'), ('blocked', root/'file/child'),
+                                  ('loop', link.name), ('long', 'x'*256)):
+                link.symlink_to(target)
+                want = same if label == 'missing' else 'last'
+                yield f'{ext}-{same}-{label}', root, ['-Lfirst', '-Llast', expr], want if ext == 'jq' else [want]
+                link.unlink()
+
+        if os.geteuid() == 0:
+            continue
+        # Even with a readable nested module, denied traversal skips this root.
+        path = first/f'm.{ext}'
+        args = ['-Lfirst', '-Llast', expr]
+        hidden = root/'hidden'
+        hidden.mkdir(exist_ok=True)
+        (hidden/path.name).write_text(module('hidden'))
+        for label, folder in (('parent', first), ('link', hidden)):
+            if folder == hidden:
+                path.symlink_to(hidden/path.name)
+            folder.chmod(0)
+            try:
+                yield f'{ext}-deny-{label}', root, args, 'last' if ext == 'jq' else ['last']
+            finally:
+                folder.chmod(0o700)
+        path.unlink()
+        # A visible but unreadable file wins, even with a readable fallback.
+        path.write_text(module('first'))
+        path.chmod(0)
+        yield f'{ext}-deny-file', root, args, None
+
+
 def check(ref, app, report):
     identities = [sha256(path.read_bytes()).hexdigest() for path in (ref, app)]
     if identities[0] == identities[1]:
         raise ValueError('expected distinct jq binaries')
     rows = []
-    for group in (programs, nested, libraries, search_edges):
+    for group in (programs, nested, libraries, search_edges, lookup_failures):
         with TemporaryDirectory(dir=report.parent) as work:
             base = Path(work)
             # The stdlib cannot recover the target of a directory link.
@@ -182,11 +230,13 @@ def check(ref, app, report):
                 results = []
                 for exe in (ref, app):
                     p = subprocess.run(argv, executable=exe, cwd=cwd, input=b'', timeout=5,
-                                       env=dict(os.environ, HOME=work, PWD='/unrelated'), capture_output=True)
+                                       env=dict(os.environ, HOME=work, LC_ALL='C', PWD='/unrelated'), capture_output=True)
                     results.append((p.returncode, p.stdout, p.stderr))
                 a, b = results
                 if label == 'present-directory':
                     valid = a[0] == 3 and not a[1] and b"error loading data file" in a[2]
+                elif label.endswith('-deny-file'):
+                    valid = a[0] == 3 and not a[1] and b'Permission denied' in a[2]
                 elif expected is None:
                     valid = a[0] == 3 and not a[1] and b'module not found:' in a[2]
                 elif label == 'run-tests':
@@ -204,7 +254,11 @@ def check(ref, app, report):
                 rows.append(dict(label=label, group=group.__name__, exact=a==b, lexical=known,
                                  status=[a[0],b[0]], stdout=[r[1].decode() for r in results],
                                  stderr=[r[2].decode() for r in results]))
-    if len(rows) != 84 or len({r['label'] for r in rows}) != len(rows):
+    count = 106
+    if os.geteuid() == 0:
+        print('skipping six permission cases as root')
+        count = 100
+    if len(rows) != count or len({r['label'] for r in rows}) != len(rows):
         raise ValueError('unexpected case inventory')
     print('jq origin and libraries', sum(r['exact'] for r in rows), '/', len(rows),
           'lexical only', sum(r['lexical'] for r in rows))

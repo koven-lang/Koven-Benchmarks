@@ -68,21 +68,21 @@ fun moduleFile(roots: ModuleRoots, name: String, data: Boolean): ModuleFile {
     for (root in roots.paths) {
         if (root == "") continue
         val sub = root+"/"+name+"/"
-        val main = sub+"jq/main"+suffix
-        for (path in arrayOf(root+"/"+name+suffix,main.clone(),sub+file)) {
+        for (path in arrayOf(root+"/"+name+suffix,sub+"jq/main"+suffix,sub+file)) {
             val source = File.readText(path,8388608)
             if (source is Ok) return ModuleFile(absoluteDisplay(path),parentDirectory(path)+"/",source.success,"")
-            // The first present file wins, including a failed open.
-            if (source.error.kind != IoErrorKind.NotFound) {
-                val reason = fileFailure(path,source.error.description)
-                val shown = absoluteDisplay(path)
-                return ModuleFile(path.clone(),"","","loading data file "+shown+": Could not open "+shown+": "+reason)
-            }
-            // NotFound includes ENOTDIR. jq only tries name/name after ENOENT.
-            if (path == main) {
-                val parent = File.metadata(sub+"jq")
-                if (parent is Ok && parent.success.kind != DirectoryEntryKind.Directory) break
-            }
+            // Only ENOENT permits another spelling. Other lookup
+            // failures skip this library, even inside a symlink.
+            val why = source.error.reason
+            if (why == IoErrorReason.NotFound) continue
+            if (why == IoErrorReason.NotADirectory || why == IoErrorReason.LinkLoop ||
+                why == IoErrorReason.NameTooLong) break
+            // A present file that cannot be loaded still wins the search.
+            val denied = source.error.kind == IoErrorKind.PermissionDenied
+            if (denied && File.metadata(path) is Err) break
+            val reason = if (denied) "Permission denied" else fileFailure(path,source.error.description)
+            val shown = absoluteDisplay(path)
+            return ModuleFile(path.clone(),"","","loading data file "+shown+": Could not open "+shown+": "+reason)
         }
     }
     val extra = if (roots.missing == "") "" else " (Could not expand "+roots.missing+". (Could not find home directory.))"

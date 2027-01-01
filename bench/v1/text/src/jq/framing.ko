@@ -50,6 +50,12 @@ fun markedInput(own data: Array<UByte>, inout cuts: MutableMap<Int,Int>): String
     return markedText(Array<UByte>(written) { j -> kept[j] })
 }
 
+fun badDelimiter(a: Array<Char>, pos: Int): Boolean {
+    if (pos >= a.size || !atomChar(a[pos-1])) return false
+    val next = a[pos]
+    return next == ']' || next == '}' || next == ',' || next == ':'
+}
+
 // V1 reads a bounded file image. Emit the same leaf and closing records
 // after each complete JSON root, without claiming streaming memory usage.
 fun framed(inout p: Pool, text: String, o: InputFiles, inout data: MutableList<Int>,
@@ -70,11 +76,11 @@ fun framed(inout p: Pool, text: String, o: InputFiles, inout data: MutableList<I
         if (seq && chars[pos].code == 30) pos = pos+1
         var end = if (seq) pos else chars.size
         while (end < chars.size && chars[end].code != 30) { end = end+1 }
-        val part = segment(chars,pos,end).toCharArray()
-        var reader = Reader(0,empty(),"",o.flag("E"),marked)
+        var part = segment(chars,pos,end).toCharArray()
+        var reader = Reader(0,empty(),"",o.flag("E"),marked,closedPipe())
         reader.skip(part)
         while (reader.pos < part.size) {
-            val v = reader.read(part,&p,0)
+            val v = reader.read(&part,&p,0)
             if (v < 0) {
                 if (seq) {
                     val at = if (end < chars.size) end+1 else end
@@ -84,7 +90,7 @@ fun framed(inout p: Pool, text: String, o: InputFiles, inout data: MutableList<I
                     val msg = if (reader.reason == "") "Unfinished JSON term at EOF" else reader.reason.clone()
                     // The marked reader already consumed the failing delimiter.
                     // Keep its byte column, including invalid bytes before it.
-                    val problem = if (marked) fileProblem(chars,pos+reader.pos,reader.reason) else msg+location(chars,pos+at)
+                    val problem = if (marked) fileProblem(chars,pos+reader.pos,reader.reason,0,-1) else msg+location(chars,pos+at)
                     if (o.flag("E")) {
                         var path = empty()
                         append(&path,reader.path)
@@ -102,10 +108,7 @@ fun framed(inout p: Pool, text: String, o: InputFiles, inout data: MutableList<I
             }
             // jq checks the character that terminated a bare atom before
             // emitting it. Let the reader diagnose illegal root delimiters.
-            if (marked && reader.pos < part.size && atomChar(part[reader.pos-1])) {
-                val next = part[reader.pos]
-                if (next == ']' || next == '}' || next == ',' || next == ':') continue
-            }
+            if (marked && badDelimiter(part,reader.pos)) continue
             if (o.flag("T")) {
                 val prefix = p.array(empty())
                 recurseStream(&p,v,prefix,&data)
