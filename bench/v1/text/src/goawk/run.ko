@@ -1,6 +1,8 @@
 package goawk
 import koven.text.*
 import koven.io.*
+import wire.asBytes
+import wire.markedText
 
 fun argumentsOf(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): MutableList<Value> {
     var values: MutableList<Value> = mutableListOf()
@@ -19,7 +21,7 @@ fun printNode(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mut
     val crlf = vm.newline == "\r\n" && (n.name == ">" || n.name == ">>")
     // GoAWK writes ordinary print fields, separators and ORS separately.
     // Each write may expose a different prefix to another open stream.
-    if (fileRelay(vm) && n.kind != "printf" && vm.outputMode == "" && (n.name == ">" || n.name == ">>")) {
+    if (n.kind != "printf" && (values.size == 0 || vm.outputMode == "") && (n.name == ">" || n.name == ">>")) {
         var parts: MutableList<String> = mutableListOf()
         if (values.size == 0) parts.add(outputPart(currentLine(vm),crlf))
         else {
@@ -47,7 +49,18 @@ fun printNode(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mut
     val dest = eval(t,n.a,&vm,&store)
     if (vm.flow != "") return
     val name = text(vm,dest)
-    emit(&vm,&store,n.name,name,output)
+    if (n.kind == "print" && vm.outputMode != "" && output.byteLength() > 65536 &&
+        (n.name == ">" || n.name == ">>") && name != "-" && !name.startsWith("/dev/")) {
+        val data = asBytes(output)
+        val ends = csvWrites(data,vm.outputSep)
+        var start = 0
+        for (end in ends) {
+            val at = start
+            val part = Array<UByte>(end-at) { i -> data[at+i] }
+            emit(&vm,&store,n.name,name,markedText(part))
+            start = end
+        }
+    } else emit(&vm,&store,n.name,name,output)
 }
 
 fun afterLoop(inout vm: Machine): Boolean {

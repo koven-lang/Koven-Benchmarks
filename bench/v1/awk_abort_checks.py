@@ -1,4 +1,4 @@
-"""Separate missing-parent failures from intentional local no-truncate guards."""
+"""Reject failed opens immediately and preserve output already written before a runtime error."""
 import argparse
 import json
 import sys
@@ -36,11 +36,9 @@ def aborts():
             }
 
 
-# NotFound also covers a file in a parent position. The local abort
-# must preserve the file if absence cannot be confirmed.
+# A failed second open still drains every successful writer.
 def interrupted():
-    # Looking past a redundant path component must not expand the set of
-    # errors on which pending truncations are committed.
+    # Resolve the literal prefix, including redundant separators.
     for path in ('missing//file', 'missing/./file', 'missing/../file'):
         for op in ('>', '>>'):
             for files in ({}, {'out': b'old'}):
@@ -141,17 +139,15 @@ def run(ref, app, report, group):
             if reference != expected:
                 raise ValueError((source, args, reference, expected))
             initial = {k:v.hex() for k,v in files.items()}
-            target = reference if name == 'parent' else dict(reference, files=initial)
             rows.append(dict(group=name, args=args, source=source, initial=initial,
                              reference=reference, candidate=candidate,
-                             match=reference==candidate, contract=target==candidate))
+                             match=reference==candidate))
         subset = [r for r in rows if r['group']==name]
         if len(subset) != {'parent':12, 'abort':15, 'occupied':50, 'interrupted':12}[name]:
             raise ValueError(name)
-        print(name, len(subset), 'upstream matches', sum(r['match'] for r in subset),
-              'local contract', sum(r['contract'] for r in subset))
+        print(name, len(subset), 'upstream matches', sum(r['match'] for r in subset))
     report.write_text(json.dumps(rows, indent=2)+'\n')
-    return int(any(not r['contract'] for r in rows))
+    return int(any(not r['match'] for r in rows))
 
 
 if __name__ == '__main__':

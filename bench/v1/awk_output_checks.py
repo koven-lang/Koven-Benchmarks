@@ -1,4 +1,5 @@
 """Observe GoAWK file visibility at open, flush and close, plus rejected writes."""
+from hashlib import sha256
 import json
 import sys
 from pathlib import Path
@@ -15,7 +16,7 @@ def cases():
                       'print "new" > "out"; close("out"); print 1/0 }')
             reason = 'is a directory' if path else 'no such file or directory'
             err = ('output redirection error: open '+path+': '+reason+'\n').encode()
-            yield path, source, files, b'before\n', err, files, b'before\n'
+            yield path, source, files, b'before\n', err, files
 
         # Use a distinct stream name for the same file. Reopen after each
         # observation so a previously buffered reader cannot affect the result.
@@ -28,10 +29,7 @@ def cases():
                           'print (getline b < "./out"), b; print close("./out"); print 1/0 }')
                 after = b'0\n'+(b'1 old\n' if prefix else b'1 new\n')+b'0\n'
                 stdout = first+b'0\n'+after
-                # Read actual bytes until commit. A separate writer can make
-                # the same file visible under another spelling at any time.
-                local = (b'1 old\n0\n' if files else b'-1 \n-1\n')+after
-                yield 'out', source, files, stdout, b'division by zero\n', {'out': prefix+b'new\n'}, local
+                yield 'out', source, files, stdout, b'division by zero\n', {'out': prefix+b'new\n'}
 
 
 def writers():
@@ -106,17 +104,62 @@ def writers():
 
 def interrupted():
     source = 'BEGIN { print "ok" > "new"; print "good" > "f"; close("f"); print 1/0 }'
-    yield source, {'new': b'ok\n', 'f': b'good\n'}, b'good\n'
-    # An explicitly committed append must not apply a pending truncation.
+    yield source, {'new': b'ok\n', 'f': b'good\n'}
+    # The second open truncates immediately. Even on abort, closing its
+    # pending bytes overwrites the earlier explicit append.
     for statements in ('print "ok" >> "f"; print "later" > "./f"', 'print "later" > "./f"; print "ok" >> "f"'):
         for action in ('fflush', 'close'):
             source = 'BEGIN { '+statements+'; '+action+'("f"); print 1/0 }'
-            yield source, {'f': b'later\n'}, b'old\nok\n'
+            yield source, {'f': b'later\n'}
+
+
+def boundaries(ref, app, root):
+    # A command observes all writes, even when the command exits nonzero.
+    # If the alias reader sees EOF it can take an unwanted fallback branch.
+    for command, status in (("true", 0), ("false", 1)):
+        source = ('BEGIN { print "now" > "f"; print system("'+command+'"); '
+                  'if ((getline a < "./f")<=0) print "fallback" > "g"; print a }')
+        files = {"f": b"old\n", "g": b"protected\n"}
+        args = ["-Escript"]
+        a, b = [invoke(exe, args, source, files, b"", root) for exe in (ref, app)]
+        expected = dict(exit=0, stdout=f"{status}\nnow\n".encode().hex(), stderr="",
+                        files={"f": b"now\n".hex(), "g": files["g"].hex()})
+        if a != expected:
+            raise ValueError((source, a))
+        yield dict(source=source, args=args, reference=a, candidate=b, match=a == b)
+
+    # Bare print sends $0 and ORS separately even in CSV/TSV mode.
+    for mode, sep in (("csv", ","), ("tsv", "\\t")):
+        for n in (65535, 65536, 65537):
+            source = ('BEGIN { $0="'+sep+'" sprintf("%0'+str(n)+'d",7); print > "f"; '
+                      'if ((getline a < "./f")>0 && length(a)<length($0)) print "partial" > "g"; print length(a) }')
+            args = ["-o",mode,"-Escript"]
+            a, b = [invoke(exe,args,source,{"g":b"protected\n"},b"",root) for exe in (ref,app)]
+            if a["exit"] or a["stderr"] or a["files"]["g"] != b"protected\n".hex():
+                raise ValueError((source,mode))
+            for result in (a,b):
+                result["files"] = {k: sha256(bytes.fromhex(v)).hexdigest() for k,v in result["files"].items()}
+            yield dict(source=source, args=args, reference=a, candidate=b, match=a == b)
+
+    # Truncate through an alias after the CSV encoder has filled the file
+    # buffer. The original writer must still hold the unflushed suffix.
+    for mode in ("csv", "tsv", "csv separator=中"):
+        for n in (65535, 65536, 65537, 131073, 150000):
+            for field in (f'sprintf("%{n}s","a")', f'sprintf("%0{n}d",7)', f'"x",sprintf("%0{n}d",7)'):
+                source = ('BEGIN { print '+field+', "b" > "f"; printf "z" > "./f"; '
+                          'close("./f"); close("f") }')
+                args = ["-o", mode, "-Escript"]
+                a, b = [invoke(exe, args, source, {}, b"", root) for exe in (ref, app)]
+                if a["exit"] or a["stderr"] or a["stdout"] or len(a["files"]["f"]) <= 2*n:
+                    raise ValueError((source, mode))
+                for result in (a, b):
+                    result["files"] = {k: sha256(bytes.fromhex(v)).hexdigest() for k,v in result["files"].items()}
+                yield dict(source=source, args=args, reference=a, candidate=b, match=a == b)
 
 
 def run(ref, app, report):
     rows = []
-    for path, source, files, stdout, stderr, result, local in cases():
+    for path, source, files, stdout, stderr, result in cases():
         args = ['-Escript', path]
         reference, candidate = [invoke(exe,args,source,files,b'',report.parent) for exe in (ref,app)]
         expected = dict(exit=1, stdout=stdout.hex(), stderr=stderr.hex(),
@@ -124,8 +167,7 @@ def run(ref, app, report):
         if reference != expected:
             raise ValueError((source, args, reference, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
-                         reference=reference, candidate=candidate, match=reference==candidate,
-                         contract=candidate==dict(reference, stdout=local.hex())))
+                         reference=reference, candidate=candidate, match=reference==candidate))
     for source, files, stdout, result in writers():
         args = ['-Escript']
         reference, candidate = [invoke(exe,args,source,files,b'',report.parent) for exe in (ref,app)]
@@ -133,10 +175,9 @@ def run(ref, app, report):
         if reference != expected:
             raise ValueError((source, reference, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
-                         reference=reference, candidate=candidate, match=reference==candidate,
-                         contract=candidate==reference))
-    # Only the explicitly published stream is committed on a local abort.
-    for source, result, committed in interrupted():
+                         reference=reference, candidate=candidate, match=reference==candidate))
+    # Runtime errors also drain the writers that have not been closed.
+    for source, result in interrupted():
         args = ['-Escript']
         files = {'f': b'old\n'}
         reference, candidate = [invoke(exe,args,source,files,b'',report.parent) for exe in (ref,app)]
@@ -144,16 +185,15 @@ def run(ref, app, report):
                         files={k:v.hex() for k,v in result.items()})
         if reference != expected:
             raise ValueError((source, reference, expected))
-        local = dict(expected, files={'f': committed.hex()})
         rows.append(dict(args=args, source=source, initial={'f': files['f'].hex()}, reference=reference,
-                         candidate=candidate, match=reference==candidate, contract=candidate==local))
-    if len(rows) != 129:
+                         candidate=candidate, match=reference==candidate))
+    rows.extend(boundaries(ref, app, report.parent))
+    if len(rows) != 182:
         raise ValueError(len(rows))
     report.write_text(json.dumps(rows, indent=2)+'\n')
     passed = sum(r['match'] for r in rows)
-    protected = sum(r['contract'] for r in rows)
-    print('output checks', len(rows), 'upstream matches', passed, 'local contract', protected)
-    return int(protected != len(rows))
+    print('output checks', len(rows), 'upstream matches', passed)
+    return int(passed != len(rows))
 
 
 if __name__ == '__main__':

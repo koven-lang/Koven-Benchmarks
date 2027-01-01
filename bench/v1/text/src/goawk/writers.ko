@@ -1,0 +1,115 @@
+package goawk
+import koven.io.*
+import koven.text.*
+import pattern.segment
+
+// One open file description per literal AWK stream name. The first
+// redirection selects truncate or append until close, even for aliases.
+value class Writer(val sink: FileSink, var pending: MutableList<UByte>, var failed: String)
+
+fun drain(w: Writer): Result<Unit,IoError> {
+    if (w.pending.size == 0) return Ok(Unit)
+    return w.sink.writeBytes(bytes(w.pending))
+}
+
+// Match Go's bufio.Writer. An exactly full buffer is still pending.
+// A large write bypasses an empty buffer, including after a partial flush.
+fun bufferOutput(sink: FileSink, inout pending: MutableList<UByte>, data: Array<UByte>): Result<Unit,IoError> {
+    var i = 0
+    if (data.size > 65536-pending.size) {
+        if (pending.size == 0) return sink.writeBytes(data)
+        while (pending.size < 65536) {
+            pending.add(data[i])
+            i = i+1
+        }
+        sink.writeBytes(bytes(pending))?
+        pending.clear()
+        if (data.size-i > 65536) {
+            val start = i
+            return sink.writeBytes(Array<UByte>(data.size-start) { j -> data[start+j] })
+        }
+    }
+    while (i < data.size) {
+        pending.add(data[i])
+        i = i+1
+    }
+    return Ok(Unit)
+}
+
+// exitProcess does not run destructors. Publish earlier output before
+// reporting the runtime error. Never retry a partially failed write.
+fun drainWriters(vm: Machine): Unit {
+    for ((path,w) in vm.writers) {
+        if (w.failed == "") { val result = drain(w) }
+    }
+}
+
+fun runtimeError(vm: Machine, reason: String): Nothing {
+    drainWriters(vm)
+    problem(reason)
+}
+
+fun runtimeUnsupported(vm: Machine, reason: String): Nothing {
+    drainWriters(vm)
+    unsupported(reason)
+}
+
+// NotFound merges ENOTDIR and ENOENT. Resolve each prefix with stat
+// after the failed open, without reading a parent or normalizing "..".
+fun openReason(path: String, error: IoError, darwin: Boolean): String {
+    if (error.kind == IoErrorKind.NotFound) {
+        val a = path.toCharArray()
+        var end = a.size
+        while (end > 0) {
+            end = end-1
+            if (end == 0 || a[end] != '/') continue
+            val parent = File.metadata(segment(a,0,end))
+            if (parent is Ok) {
+                if (parent.success.kind != DirectoryEntryKind.Directory) return "not a directory"
+                break
+            }
+            if (parent.error.kind != IoErrorKind.NotFound) break
+        }
+        return "no such file or directory"
+    }
+    if (error.kind == IoErrorKind.Other) {
+        if (!darwin && path.endsWith("/")) return "is a directory"
+        val entry = File.metadata(path)
+        if (entry is Ok && entry.success.kind == DirectoryEntryKind.Directory) return "is a directory"
+    }
+    return error.description.clone()
+}
+
+fun writeOutput(inout vm: Machine, path: String, append: Boolean, data: Array<UByte>): Unit {
+    if (!vm.writers.contains(path)) {
+        val open = File.sink(path,append)
+        if (open is Err) runtimeError(vm,"output redirection error: open "+path+": "+openReason(path,open.error,vm.darwin))
+        vm.writers.put(path.clone(),Writer(open.success,mutableListOf(),""))
+    }
+    val w = vm.writers.remove(path) ?: runtimeUnsupported(vm,"missing output")
+    val (sink,pending,failed) = w
+    if (failed != "") runtimeError(vm,failed)
+    var buffer = pending
+    val status = bufferOutput(sink,&buffer,data)
+    if (status is Err) runtimeError(vm,"write "+path+": "+status.error.description)
+    vm.writers.put(path.clone(),Writer(sink,buffer,failed))
+}
+
+fun publish(inout vm: Machine, path: String, stage: String): Int {
+    var w = vm.writers.remove(path) ?: return -1
+    if (w.failed == "") {
+        val status = drain(w)
+        if (status is Err) w.failed = "write "+path+": "+status.error.description
+        w.pending.clear()
+    }
+    var message = w.failed.clone()
+    if (stage == "closing") {
+        val (sink,pending,failed) = w
+        val closed = sink.close()
+        if (closed is Err && message == "") message = "close "+path+": "+closed.error.description
+    } else vm.writers.put(path.clone(),w)
+    if (message == "") return 0
+    val logged = stderr.write("error "+stage+" "+quoted(charView(path.toCharArray()))+": "+message+"\n")
+    if (logged is Err) problem("stderr")
+    return -1
+}

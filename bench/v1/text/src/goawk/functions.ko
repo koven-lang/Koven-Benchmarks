@@ -61,7 +61,7 @@ fun indexOf(s: String, find: String, chars: Boolean): Int {
 }
 
 fun splitArray(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
-    if (count(n) < 2) problem("split requires a target array")
+    if (count(n) < 2) runtimeError(vm,"split requires a target array")
     val value = argument(t,n,0,&vm,&store)
     if (vm.flow != "") return nil()
     val target = nameAt(t,arg(n,1))
@@ -97,7 +97,7 @@ fun replacement(spec: Array<Char>, input: String): String = buildString { b ->
 }
 
 fun substitute(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
-    if (count(n) < 2) problem("sub requires pattern and replacement")
+    if (count(n) < 2) runtimeError(vm,"sub requires pattern and replacement")
     val source = regexText(t,arg(n,0),&vm,&store)
     val id = cache(&vm,&store,source)
     val spec = argument(t,n,1,&vm,&store)
@@ -134,7 +134,7 @@ fun substitute(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mu
     return integer(matched)
 }
 
-fun numericFunc(name: String, a: Double, b: Double): Value {
+fun numericFunc(vm: Machine, name: String, a: Double, b: Double): Value {
     if (name == "int") return num(trunc(a))
     if (name == "sin") return num(sine(a))
     if (name == "cos") return num(cosine(a))
@@ -150,7 +150,7 @@ fun numericFunc(name: String, a: Double, b: Double): Value {
         if (b < 0.0) return num(arctangent(a/b)+(if (a < 0.0) -3.141592653589793 else 3.141592653589793))
         return num(if (a < 0.0) -1.5707963267948966 else if (a > 0.0) 1.5707963267948966 else 0.0)
     }
-    unsupported(name)
+    runtimeUnsupported(vm,name)
 }
 
 fun builtin(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
@@ -188,7 +188,7 @@ fun builtin(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutab
         return vm.str(substring(s,start,size,vm.chars))
     }
     if (name == "close" || name == "fflush" || name == "system") return ioFunction(&vm,&store,name,s)
-    return numericFunc(name,numberOf(vm,x),numberOf(vm,y))
+    return numericFunc(vm,name,numberOf(vm,x),numberOf(vm,y))
 }
 
 // Array arguments alias the caller's map. Scalars and trailing locals are
@@ -245,7 +245,7 @@ fun userFunction(t: MutableList<Node>, n: Node, def: Int, inout vm: Machine, ino
     var result = nil()
     while (true) {
         depth = depth+1
-        if (depth > 1000) problem("calling \""+n.name+"\" exceeded maximum call depth of 1000")
+        if (depth > 1000) runtimeError(vm,"calling \""+n.name+"\" exceeded maximum call depth of 1000")
         vm.frame = frame
         var i = 0
         val end = if (recur) size-1 else size

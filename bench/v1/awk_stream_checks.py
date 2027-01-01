@@ -199,12 +199,7 @@ def check(ref, app, report):
         print(group, count, "native", sum(r["native_match"] for r in selected),
               "relay", sum(r["relay_match"] for r in selected))
     report.write_text(json.dumps(rows, indent=2)+"\n")
-    # The direct program intentionally differs on abort. Its local invariants
-    # are checked separately by awk_output_checks and awk_abort_checks.
-    floors = dict(alias=104, writers=104, visibility=14, abort=42)
-    regression = any(sum(r["native_match"] for r in rows if r["group"] == group) < minimum
-                     for group, minimum in floors.items())
-    return int(regression or any(not r["relay_match"] for r in rows))
+    return int(any(not row["native_match"] or not row["relay_match"] for row in rows))
 
 
 if __name__ == "__main__":

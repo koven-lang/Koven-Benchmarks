@@ -15,14 +15,14 @@ class Format(var pos: Int, var arg: Int) {
             if (index >= values.size) return def
             val n = numberOf(vm,values[index])
             if (n != n || (def == 0 && n <= -1.0)) return -1
-            if (abs(n) >= 1000001.0) problem("format error: width or precision too large")
+            if (abs(n) >= 1000001.0) runtimeError(vm,"format error: width or precision too large")
             return asInt(n)
         }
         if (!digit(a[this.pos])) return def
         var n = 0
         while (this.pos < a.size && digit(a[this.pos])) {
             n = n*10+a[this.pos].code-48
-            if (n > 1000000) problem("format error: width or precision too large")
+            if (n > 1000000) runtimeError(vm,"format error: width or precision too large")
             this.pos = this.pos+1
         }
         return n
@@ -44,10 +44,10 @@ class Format(var pos: Int, var arg: Int) {
             prec = this.number(a,vm,values,0)
         }
         while (this.pos+1 < a.size && "hlLqjzt".contains(a[this.pos].toString())) { this.pos = this.pos+1 }
-        if (this.pos >= a.size) problem("format error: expected type specifier after %")
+        if (this.pos >= a.size) runtimeError(vm,"format error: expected type specifier after %")
         val verb = a[this.pos]
-        if (verb == '\n') problem("format error: invalid format type '\\n'")
-        if (!"%diouxXeEfFgGaAcs".contains(verb.toString())) problem("format error: invalid format type '"+verb.toString()+"'")
+        if (verb == '\n') runtimeError(vm,"format error: invalid format type '\\n'")
+        if (!"%diouxXeEfFgGaAcs".contains(verb.toString())) runtimeError(vm,"format error: invalid format type '"+verb.toString()+"'")
         this.pos = this.pos+1
         return Spec(flags,width,prec,verb)
     }
@@ -118,7 +118,7 @@ fun formatOne(vm: Machine, spec: Spec, v: Value): String {
 }
 
 fun format(vm: Machine, values: MutableList<Value>): String {
-    if (values.size == 0) problem("format error: expected format")
+    if (values.size == 0) runtimeError(vm,"format error: expected format")
     val a = text(vm,values[0]).toCharArray()
     var f = Format(0,1)
     var pieces: MutableList<String> = mutableListOf()
@@ -135,7 +135,7 @@ fun format(vm: Machine, values: MutableList<Value>): String {
             f.arg = f.arg+1
         }
     }
-    if (f.arg > values.size) problem("format error: got "+(values.size-1).toString()+" args, expected "+(f.arg-1).toString())
+    if (f.arg > values.size) runtimeError(vm,"format error: got "+(values.size-1).toString()+" args, expected "+(f.arg-1).toString())
     return buildString { b ->
         for (piece in pieces) { b.append(piece) }
     }

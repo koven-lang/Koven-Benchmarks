@@ -30,116 +30,23 @@ fun send(inout vm: Machine, text: String): Unit {
     val s = if (vm.newline == "\r\n") translate(text) else text.clone()
     if (fileRelay(vm)) {
         val status = exchange(vm,"OUTPUT","",s)
-        if (status.code != 0) problem("output")
+        if (status.code != 0) runtimeError(vm,"output")
     } else if (vm.outPath != "") {
         for (v in asBytes(s)) { vm.bytes.add(v) }
     } else if (byteSize(s) == s.byteLength()) {
         val result = stdout.write(s)
-        if (result is Err) problem(result.error.description)
+        if (result is Err) runtimeError(vm,result.error.description)
     } else {
         val result = stdout.writeBytes(asBytes(s))
-        if (result is Err) problem(result.error.description)
+        if (result is Err) runtimeError(vm,result.error.description)
     }
 }
 
-fun writeFile(path: String, s: String): Unit {
+fun writeFile(vm: Machine, path: String, s: String): Unit {
     if (path == "/dev/null") return
-    if (path.startsWith("/dev/")) unsupported("device output")
+    if (path.startsWith("/dev/")) runtimeUnsupported(vm,"device output")
     val result = File.writeBytes(path,asBytes(s))
-    if (result is Err) problem(result.error.description)
-}
-
-// An unflushed create/truncate is visible to ARGV readers as an empty file.
-// Keep actual writes at flush/close so a failed script cannot truncate early.
-fun emptyFileKey(path: String): String {
-    if (!path.startsWith("./")) return ":empty:"+path
-    val a = path.toCharArray()
-    var i = 0
-    while (i+1 < a.size && a[i] == '.' && a[i+1] == '/') {
-        i = i+2
-        while (i < a.size && a[i] == '/') { i = i+1 }
-    }
-    return ":empty:"+segment(a,i,a.size)
-}
-
-// Compare pending output names without resolving ".." across links.
-// Keep absolute and relative names distinct. Never open the comparison key.
-fun outputName(path: String): String {
-    val parts = path.split("/")
-    if (parts is Err) return path.clone()
-    return buildString { b ->
-        if (path.startsWith("/")) b.append('/')
-        for (part in parts.success) {
-            if (part != "" && part != ".") {
-                b.append(part)
-                b.append('/')
-            }
-        }
-    }
-}
-
-// Directory.list folds ENOTDIR and ENOENT into NotFound. Abort immediately
-// on an occupied component. Only a confirmed absence allows a flush.
-fun missingOutputParent(store: MutableMap<String,Value>, path: String, darwin: Boolean): Boolean {
-    if (!path.contains("/")) return false
-    val a = path.toCharArray()
-    var end = a.size-1
-    while (end > 0 && a[end] != '/') { end = end-1 }
-    if (end == 0) return false
-    val probe = Directory.list(segment(a,0,end),0)
-    if (probe is Ok || probe.error.kind != IoErrorKind.NotFound) return false
-    val pending = outputs(store)
-    var trailing = a.size
-    while (trailing > 0 && a[trailing-1] == '/') { trailing = trailing-1 }
-    var ambiguous = false
-    var preserve = trailing < a.size
-    while (end > 0) {
-        var start = end
-        while (start > 0 && a[start-1] != '/') { start = start-1 }
-        val part = segment(a,start,end)
-        if (part == "" || part == "." || part == "..") {
-            // Do not resolve ".." across links. Earlier components must
-            // still be directories for this exact path to be traversable.
-            preserve = true
-            end = start-1
-            continue
-        }
-        var occupied = false
-        for (file in pending) {
-            if (file != part && !file.endsWith("/"+part)) continue
-            // A namesake blocks inferring absence, but must not hide a file.
-            if (store.contains("|"+file) || outputName(file) != outputName(segment(a,0,end))) ambiguous = true
-            else occupied = true
-        }
-        val parent = if (start == 0) "." else segment(a,0,start)
-        val entries = Directory.list(parent,8192)
-        when (entries) {
-            is Ok -> {
-                for (entry in entries.success) {
-                    if (entry.name != part) continue
-                    if (entry.kind != DirectoryEntryKind.File) return false
-                    occupied = true
-                    break
-                }
-                // Stop before the next statement. Do not flush pending truncations.
-                // Linux rejects creation with a trailing slash before
-                // testing the final component. Earlier components must
-                // still be directories on both hosts.
-                if (end == trailing && !darwin && (occupied || !ambiguous))
-                    problem("output redirection error: open "+path+": is a directory")
-                if (occupied) problem("output redirection error: open "+path+": not a directory")
-                if (preserve && !ambiguous)
-                    problem("output redirection error: open "+path+": no such file or directory")
-                return !ambiguous
-            }
-            is Err -> {
-                if (entries.error.kind != IoErrorKind.NotFound) return false
-                if (occupied) ambiguous = true
-            }
-        }
-        end = start-1
-    }
-    return false
+    if (result is Err) runtimeError(vm,result.error.description)
 }
 
 fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, path: String, output: String): Unit {
@@ -150,10 +57,10 @@ fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, p
     if (path == "/dev/stderr") {
         val bytes = if (vm.newline == "\r\n") asBytes(translate(output)) else asBytes(output)
         val r = stderr.writeBytes(bytes)
-        if (r is Err) problem("stderr")
+        if (r is Err) runtimeError(vm,"stderr")
         return
     }
-    if (store.contains("<"+path)) problem("can't write to reader stream")
+    if (store.contains("<"+path)) runtimeError(vm,"can't write to reader stream")
     val key = ">"+path
     if (fileRelay(vm) && op != "|") {
         // Use the literal stream name. Opening the same file through a second
@@ -167,47 +74,19 @@ fun emit(inout vm: Machine, inout store: MutableMap<String,Value>, op: String, p
         val keep = if (size <= space) pending+size
             else if (pending == 0 || size-space > 65536) 0 else size-space
         val status = exchange(vm,verb+" "+keep.toString(),path,output)
-        if (status.code != 0) problem("output redirection error: "+status.data)
+        if (status.code != 0) runtimeError(vm,"output redirection error: "+status.data)
         store[key] = integer(keep)
         return
     }
-    var prefix = ""
-    if (store.contains(key)) {
-        if (!store.contains(":flushed:"+path)) prefix = setting(vm,store,key)
-    } else if (op != "|" && !path.startsWith("/dev/")) {
-        // A rejected open must stop before a later close can overwrite another file.
-        if (path == "") problem("output redirection error: open : no such file or directory")
-        // Check existing ordinary files without creating or truncating them.
-        val writable = File.writeBytesAt(path,0L,arrayOf<UByte>())
-        if (writable is Err && writable.error.kind != IoErrorKind.NotFound) {
-            if (writable.error.kind != IoErrorKind.Other)
-                problem("output redirection error: open "+path+": "+writable.error.description)
-            // Positioned writes reject final symlinks. Keep their previous handling
-            // but reject directories and unresolvable paths before the next statement.
-            val probe = Directory.list(path,0)
-            if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded)
-                problem("output redirection error: open "+path+": is a directory")
-            if (probe is Err && probe.error.kind != IoErrorKind.NotFound)
-                problem("output redirection error: open "+path+": "+probe.error.description)
-        }
-        if (writable is Err && missingOutputParent(store,path,vm.darwin)) {
-            finish(&vm,&store)
-            problem("output redirection error: open "+path+": no such file or directory")
-        }
-        if (op == ">>") {
-            val old = File.readBytes(path,67108864)
-            if (old is Err) {
-                if (old.error.kind != IoErrorKind.NotFound) problem(old.error.description)
-                store[emptyFileKey(path)] = integer(1)
-            }
-            store[":append:"+path] = integer(1)
-        } else {
-            store[emptyFileKey(path)] = integer(1)
-            store[":truncate:"+outputName(path)] = nil()
-        }
+    // GoAWK keys files and pipes by the same literal name. Reusing an
+    // open file as a pipe must never launch a command with that name.
+    if (vm.writers.contains(path) || (op != "|" && !store.contains("|"+path) && !path.startsWith("/dev/"))) {
+        writeOutput(&vm,path,op == ">>",asBytes(output))
+        store[key] = integer(1)
+        return
     }
+    val prefix = if (store.contains(key)) setting(vm,store,key) else ""
     if (op == "|") store["|"+path] = integer(1)
-    val changed = store.remove(":flushed:"+path)
     store[key] = vm.str(prefix+output)
 }
 
@@ -229,7 +108,7 @@ fun fullDevice(): Boolean {
 
 fun redirectedWrite(vm: Machine, path: String, data: String, stage: String): Int {
     if (path != "/dev/full" || !fullDevice()) {
-        writeFile(path,data)
+        writeFile(vm,path,data)
         return 0
     }
     var message = ""
@@ -245,38 +124,8 @@ fun redirectedWrite(vm: Machine, path: String, data: String, stage: String): Int
         }
     }
     val logged = stderr.write("error "+stage+" \""+path+"\": write "+path+": "+message+"\n")
-    if (logged is Err) problem("stderr")
+    if (logged is Err) runtimeError(vm,"stderr")
     return -1
-}
-
-// A negative offset appends. Writes past EOF leave a zero-filled gap.
-fun overlayBytes(prior: Array<UByte>, data: Array<UByte>, offset: Int): Array<UByte> {
-    val start = if (offset < 0) prior.size else offset
-    if (data.size > 2147483647-start) problem("file too large")
-    val end = start+data.size
-    val length = if (data.size == 0 || prior.size > end) prior.size else end
-    return Array<UByte>(length) { i ->
-        if (i >= start && i < end) data[i-start]
-        else if (i < prior.size) prior[i]
-        else 0u
-    }
-}
-
-// Positioned writes cannot extend a file or follow final links. In those
-// cases preserve the bytes actually present, including sibling writes.
-fun writeRange(path: String, data: Array<UByte>, offset: Int): Unit {
-    if (offset >= 0) {
-        if (data.size == 0) return
-        val positioned = File.writeBytesAt(path,offset.toLong(),data)
-        if (positioned is Ok) return
-        if (positioned.error.kind != IoErrorKind.InvalidInput && positioned.error.kind != IoErrorKind.Other)
-            problem(positioned.error.description)
-    }
-    val old = File.readBytes(path,67108864)
-    if (old is Err && old.error.kind != IoErrorKind.NotFound) problem(old.error.description)
-    val prior = if (old is Ok) old.success else arrayOf<UByte>()
-    val result = File.writeBytes(path,overlayBytes(prior,data,offset))
-    if (result is Err) problem(result.error.description)
 }
 
 fun commitOutput(inout vm: Machine, inout store: MutableMap<String,Value>, path: String, stage: String): Int {
@@ -286,36 +135,12 @@ fun commitOutput(inout vm: Machine, inout store: MutableMap<String,Value>, path:
         if (status.code == 0) store[">"+path] = integer(0)
         if (status.code != 0) {
             val error = stderr.write("error "+stage+" "+quoted(charView(path.toCharArray()))+": "+status.data+"\n")
-            if (error is Err) problem("stderr")
+            if (error is Err) runtimeError(vm,"stderr")
         }
         return status.code
     }
-    val data = setting(vm,store,">"+path)
-    if (path.startsWith("/dev/")) return redirectedWrite(vm,path,data,stage)
-    // Closing a stream with no new bytes must not undo a sibling's flush.
-    if (store.contains(":flushed:"+path)) return 0
-    if (stage == "flushing") store[":flushed:"+path] = integer(1)
-    val bytes = asBytes(data)
-    val truncate = ":truncate:"+outputName(path)
-    val key = ":offset:"+path
-    val offset = if (store.contains(":append:"+path)) -1 else asInt(global(store,key).n)
-    if (offset >= 0 && bytes.size > 2147483647-offset) problem("file too large")
-    if (offset == 0 && !store.contains(key) && store.contains(truncate)) {
-        val prior = asBytes(setting(vm,store,truncate))
-        val applied = store.remove(truncate)
-        val result = File.writeBytes(path,overlayBytes(prior,bytes,0))
-        if (result is Err) problem(result.error.description)
-    } else {
-        writeRange(path,bytes,offset)
-        // A sibling's pending truncation must not discard the original bytes
-        // on abort. Remember only what survives if that sibling commits.
-        if (store.contains(truncate)) {
-            val prior = asBytes(setting(vm,store,truncate))
-            store[truncate] = vm.storeString(markedText(overlayBytes(prior,bytes,offset)))
-        }
-    }
-    if (offset >= 0) store[key] = integer(offset+bytes.size)
-    return 0
+    if (path.startsWith("/dev/")) return redirectedWrite(vm,path,setting(vm,store,">"+path),stage)
+    return publish(&vm,path,stage)
 }
 
 fun closeStream(inout vm: Machine, inout store: MutableMap<String,Value>, path: String): Int {
@@ -330,10 +155,6 @@ fun closeStream(inout vm: Machine, inout store: MutableMap<String,Value>, path: 
         }
         val status = commitOutput(&vm,&store,path,"closing")
         val old = store.remove(">"+path)
-        val append = store.remove(":append:"+path)
-        val offset = store.remove(":offset:"+path)
-        val flushed = store.remove(":flushed:"+path)
-        val empty = store.remove(emptyFileKey(path))
         return status
     }
     if (store.contains("<"+path)) {
@@ -366,16 +187,16 @@ fun finish(inout vm: Machine, inout store: MutableMap<String,Value>): Unit {
     }
     if (vm.outPath != "") {
         val result = File.writeBytes(vm.outPath,bytes(vm.bytes))
-        if (result is Err) problem(result.error.description)
+        if (result is Err) runtimeError(vm,result.error.description)
     }
     val r = stdout.flush()
-    if (r is Err) problem("output")
+    if (r is Err) runtimeError(vm,"output")
 }
 
 fun flushFiles(inout vm: Machine, inout store: MutableMap<String,Value>, path: String): Int {
     if (path != "" && !store.contains(">"+path)) {
         val result = stderr.write("error flushing \""+path+"\": not an output file or pipe\n")
-        if (result is Err) problem("stderr")
+        if (result is Err) runtimeError(vm,"stderr")
         return -1
     }
     val names = if (path == "") outputs(store) else mutableListOf(path.clone())
@@ -383,9 +204,6 @@ fun flushFiles(inout vm: Machine, inout store: MutableMap<String,Value>, path: S
     for (name in names) {
         if (!store.contains("|"+name)) {
             if (commitOutput(&vm,&store,name,"flushing") != 0) status = -1
-            else {
-                val empty = store.remove(emptyFileKey(name))
-            }
         }
     }
     val r = stdout.flush()
@@ -395,18 +213,20 @@ fun flushFiles(inout vm: Machine, inout store: MutableMap<String,Value>, path: S
 fun ioFunction(inout vm: Machine, inout store: MutableMap<String,Value>, name: String, s: String): Value {
     if (name == "close") return integer(closeStream(&vm,&store,s))
     if (name == "fflush") return integer(flushFiles(&vm,&store,s))
-    val input = if (s == "cat" && vm.relay == "") readFile("-") else ""
+    // system() must observe all output produced before the command.
+    val flushed = flushFiles(&vm,&store,"")
+    val input = if (s == "cat" && vm.relay == "") readStream(vm,"-") else ""
     val result = pipeCommand(vm,s,input)
     send(&vm,result.data)
     return integer(result.code)
 }
 
 fun redirected(inout vm: Machine, inout store: MutableMap<String,Value>, path: String, pipe: Boolean): Value {
-    if (store.contains(">"+path)) problem("can't read from writer stream")
+    if (store.contains(">"+path)) runtimeError(vm,"can't read from writer stream")
     val key = "<"+path
     if (!store.contains(key)) {
         if (pipe) {
-            val line = if (path == "cat" && vm.relay == "") readFile("-") else ""
+            val line = if (path == "cat" && vm.relay == "") readStream(vm,"-") else ""
             val result = pipeCommand(vm,path,line)
             store[key.clone()] = vm.str(result.data.clone())
             store["!"+path] = integer(result.code)
@@ -418,7 +238,7 @@ fun redirected(inout vm: Machine, inout store: MutableMap<String,Value>, path: S
                 is Ok -> store[key.clone()] = vm.str(decoded(source.success))
                 is Err -> {
                     // A local read limit must not enable an AWK fallback that overwrites the input.
-                    if (source.error.kind == IoErrorKind.LimitExceeded) problem(source.error.description)
+                    if (source.error.kind == IoErrorKind.LimitExceeded) runtimeError(vm,source.error.description)
                     val failure = Value(-1,0.0,0)
                     // A directory opened before the read failed. Keep its stream until close().
                     if (source.error.kind == IoErrorKind.Other && isDirectory(path)) store[key.clone()] = failure
@@ -463,27 +283,27 @@ fun getline(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutab
 // Explicit test-only transport. Only host_awk.py can authorize a command.
 // Koven still performs all parsing, redirection and close-status handling.
 fun pipeCommand(vm: Machine, commandLine: String, data: String): Command {
-    if (vm.relay == "") return command(commandLine,data)
+    if (vm.relay == "") return command(vm,commandLine,data)
     return exchange(vm,"RUN",commandLine,data)
 }
 
 fun exchange(vm: Machine, operation: String, commandLine: String, data: String): Command {
     val root = vm.relay.clone()
-    writeFile(root+"/command",commandLine)
-    writeFile(root+"/payload",data)
+    writeFile(vm,root+"/command",commandLine)
+    writeFile(vm,root+"/payload",data)
     val sent = stdout.write(operation+"\n")
-    if (sent is Err) problem("command transport")
+    if (sent is Err) runtimeError(vm,"command transport")
     val flushed = stdout.flush()
-    if (flushed is Err) problem("command transport")
+    if (flushed is Err) runtimeError(vm,"command transport")
     val raw = stdin.readLine(32)
     when (raw) {
-        is Err -> problem("command reply missing")
+        is Err -> runtimeError(vm,"command reply missing")
         is Ok -> {
             val status = raw.success
-            if (status == null) problem("command reply missing")
+            if (status == null) runtimeError(vm,"command reply missing")
             val code = parseInt(status)
-            if (code is Ok) return Command(readFile(root+"/result"),code.success)
+            if (code is Ok) return Command(readStream(vm,root+"/result"),code.success)
         }
     }
-    problem("bad command reply")
+    runtimeError(vm,"bad command reply")
 }

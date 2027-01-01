@@ -34,7 +34,7 @@ fun place(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: Mutable
         val x = eval(t,left(t,id),&vm,&store)
         return Place("",true,numberOf(vm,x))
     }
-    problem("expected lvalue")
+    runtimeError(vm,"expected lvalue")
 }
 
 fun get(vm: Machine, store: MutableMap<String,Value>, loc: Place): Value {
@@ -79,7 +79,7 @@ fun choice(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: Mutabl
 fun eval(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
     if (id == 0 || vm.flow != "") return nil()
     vm.charge()
-    if (vm.depth >= 96) unsupported("expression stack limit")
+    if (vm.depth >= 96) runtimeUnsupported(vm,"expression stack limit")
     vm.depth = vm.depth+1
     val result = evaluate(t,id,t[id],&vm,&store)
     vm.depth = vm.depth-1
@@ -101,7 +101,7 @@ fun change(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutabl
     val a = numberOf(vm,old)
     val b = numberOf(vm,other)
     val op = n.name.toCharArray()[0].toString()
-    val value = num(arithmetic(op,a,b))
+    val value = num(arithmetic(vm,op,a,b))
     put(&vm,&store,target,value)
     return if (n.kind == "post") num(a) else value
 }
@@ -125,7 +125,7 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
         val x = eval(t,n.a,&vm,&store)
         if (vm.flow != "") return nil()
         if (k == "named") {
-            if (!store.contains(":header")) problem("no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
+            if (!store.contains(":header")) runtimeError(vm,"no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
             val column = global(store,":column:"+text(vm,x))
             if (column.tag == 0) return Value(2,0.0,0)
             return vm.field(asInt(column.n))
@@ -180,5 +180,5 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
     }
     if (k == "call") return call(t,n,&vm,&store)
     if (k == "getline") return getline(t,n,&vm,&store)
-    unsupported(k)
+    runtimeUnsupported(vm,k)
 }

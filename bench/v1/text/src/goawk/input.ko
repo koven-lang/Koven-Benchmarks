@@ -12,6 +12,12 @@ fun readFile(path: String): String {
     }
 }
 
+fun readStream(vm: Machine, path: String): String {
+    val contents = loadFile(path)
+    if (contents is Err) runtimeError(vm,inputError(path,contents.error))
+    return contents.success
+}
+
 fun inputError(path: String, error: IoError): String {
     if (error.kind == IoErrorKind.NotFound) return "file "+quoted(charView(path.toCharArray()))+" not found"
     return error.description.clone()
@@ -66,7 +72,6 @@ fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<B
     }
     val previousError = store.remove(":readError")
     if (path == "-" && store.contains(":stdin")) vm.input = arrayOf<Char>()
-    else if (path != "-" && store.contains(emptyFileKey(path))) vm.input = arrayOf<Char>()
     else {
         val file = if (path == "-" && vm.relay != "") vm.relay+"/input" else path.clone()
         val data = loadFile(file)
@@ -76,7 +81,7 @@ fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<B
                 val kind = data.error.kind
                 if (kind == IoErrorKind.NotFound || kind == IoErrorKind.PermissionDenied) return Err(inputError(file,data.error))
                 // A local size limit or unknown host error must never run AWK fallback code.
-                if (kind != IoErrorKind.Other || !isDirectory(file)) problem(data.error.description)
+                if (kind != IoErrorKind.Other || !isDirectory(file)) runtimeError(vm,data.error.description)
                 // The directory opened successfully. Reads fail until nextfile.
                 store[":readError"] = vm.str("error reading from input: read "+path+": is a directory")
             }

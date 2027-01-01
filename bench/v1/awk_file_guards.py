@@ -57,17 +57,30 @@ def run(ref, app, report):
                          and actual['before'] == actual['after'])
             rows.append(dict(args=args, source=source, reference=reference, candidate=actual, protected=protected))
 
-    # Existing immediate aborts must not introduce any additional truncation.
-    # GoAWK flushes these streams on error, so this is a local guard only.
+    # A runtime error ends the script, but must not drop prior output.
     for path in ('file=1', 'ordinary'):
         for initial in ({}, {path:b'prior\n'}):
-            for abort, code in (('print 1/0',1), ('print (getline x < ARGV[1])',1)):
-                source = 'BEGIN { print "pending" > ARGV[1]; '+abort+' }'
-                outcome = invoke(app,['-Escript', path],source,initial,b'',report.parent)
-                expected = {k:v.hex() for k,v in initial.items()}
-                rows.append(dict(source=source,path=path,initial=expected,actual=outcome,
-                                    protected=outcome['exit']==code and outcome['files']==expected))
-    if len(rows) != 18:
+            for abort in ('print 1/0', 'print (getline x < ARGV[1])', 'NF=-1', 'NF=1000001',
+                          'ARGC=1000001', '$1000001=1', 'printf "%q",1', 'printf "%"', 'printf "%s"',
+                          'OUTPUTMODE="bad"', 'INPUTMODE="csv header=bad"', 'INPUTMODE="csv separator=xx"',
+                          's="["; print ("test" ~ s)', 'print @"no"'):
+                source = 'BEGIN { print "pending" > ARGV[1]; '+abort+'; print "unreachable" }'
+                a, b = [invoke(exe,['-Escript', path],source,initial,b'',report.parent) for exe in (ref,app)]
+                if a['exit'] != 1 or not a['stderr'] or a['stdout'] or a['files'] != {path:b'pending\n'.hex()}:
+                    raise ValueError((source, a))
+                rows.append(dict(source=source, path=path, initial={k:v.hex() for k,v in initial.items()},
+                                 reference=a, actual=b, protected=a == b))
+    # The direct interpreter rejects unsupported commands without running
+    # them. It must still preserve earlier file writes on the way out.
+    for statement in ('"printf hello" | getline s', 'print "hello" | "printf hello"; close("printf hello")'):
+        for op in (">", ">>"):
+            source = 'BEGIN { print "written" '+op+' "f"; '+statement+' }'
+            actual = invoke(app, ["-Escript"], source, {"f": b"protected\n"}, b"", report.parent)
+            prefix = b"protected\n" if op == ">>" else b""
+            expected = dict(exit=64, stdout="", stderr=b"goawk: unsupported: external command printf hello\n".hex(),
+                            files={"f": (prefix+b"written\n").hex()})
+            rows.append(dict(source=source, actual=actual, protected=actual == expected))
+    if len(rows) != 70:
         raise ValueError("missing local file protection cases")
     report.write_text(json.dumps(rows, indent=2)+'\n')
     print('local protections', sum(row['protected'] for row in rows), '/', len(rows))

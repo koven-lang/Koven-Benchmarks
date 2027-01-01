@@ -76,7 +76,8 @@ fun allowedEscape(a: Array<Char>, i: Int, end: Int, inClass: Boolean): Boolean {
     return !inClass && "AbBz".contains(c.toString())
 }
 
-fun failPattern(line: String): Nothing {
+fun failPattern(vm: Machine, line: String): Nothing {
+    drainWriters(vm)
     val result = stderr.writeBytes(asBytes(line))
     if (result is Err) exitProcess(2)
     exitProcess(1)

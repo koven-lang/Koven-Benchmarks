@@ -10,10 +10,10 @@ fun cache(inout vm: Machine, inout store: MutableMap<String,Value>, source: Stri
     val old = global(store,key)
     if (old.tag != 0) return old.id
     val id = vm.regexes.size
-    if (id > 8192) unsupported("regexp cache limit")
+    if (id > 8192) runtimeUnsupported(vm,"regexp cache limit")
     val view = charView(source.toCharArray())
     val error = regexSyntax(view)
-    if (error != "") failPattern("invalid regex "+quoted(view)+": "+error+"\n")
+    if (error != "") failPattern(vm,"invalid regex "+quoted(view)+": "+error+"\n")
     val pattern = segment(view.chars,0,view.chars.size)
     vm.regexes.add(compileAwk(pattern))
     store[key] = Value(5,0.0,id)
@@ -145,7 +145,7 @@ fun resize(inout vm: Machine, size: Int): Unit {
 fun setField(inout vm: Machine, inout store: MutableMap<String,Value>, index: Double, v: Value): Unit {
     val raw = text(vm,v)
     val value = vm.str(raw)
-    if (index > 1000000.0) problem("field index too large: "+limited(index))
+    if (index > 1000000.0) runtimeError(vm,"field index too large: "+limited(index))
     val i = asInt(index)
     if (i == 0) {
         setRow(&vm,&store,value)
@@ -164,9 +164,9 @@ fun setField(inout vm: Machine, inout store: MutableMap<String,Value>, index: Do
 fun setScalar(inout vm: Machine, inout store: MutableMap<String,Value>, name: String, v: Value): Unit {
     if (name == "NF" || name == "ARGC") {
         val value = trunc(numberOf(vm,v))
-        if ((name == "NF" || name == "ARGC") && value > 1000000.0) problem(name+" set too large: "+limited(value))
+        if ((name == "NF" || name == "ARGC") && value > 1000000.0) runtimeError(vm,name+" set too large: "+limited(value))
         if (name == "NF") {
-            if (value < 0.0) problem("NF set to negative value: "+limited(value))
+            if (value < 0.0) runtimeError(vm,"NF set to negative value: "+limited(value))
             resize(&vm,asInt(value))
             refresh(&vm,&store)
         }

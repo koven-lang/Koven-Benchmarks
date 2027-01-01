@@ -1,10 +1,12 @@
 package goawk
 import koven.text.*
 import pattern.segment
+import runes.scalar
+import runes.width
 
-fun modeChar(name: String, value: String): Char {
+fun modeChar(vm: Machine, name: String, value: String): Char {
     val chars = value.toCharArray()
-    if (chars.size != 1) problem("invalid CSV/TSV "+name+" \""+value+"\"")
+    if (chars.size != 1) runtimeError(vm,"invalid CSV/TSV "+name+" \""+value+"\"")
     return chars[0]
 }
 
@@ -12,7 +14,7 @@ fun mode(inout vm: Machine, input: Boolean, s: String): String {
     val parts = separate(s.toCharArray()," ",false,vm.regexes,-1)
     val name = if (parts.size > 0) parts[0].clone() else ""
     val type = if (input) "input" else "output"
-    if (name != "" && name != "csv" && name != "tsv") problem("invalid "+type+" mode \""+name+"\"")
+    if (name != "" && name != "csv" && name != "tsv") runtimeError(vm,"invalid "+type+" mode \""+name+"\"")
     val defaultSep = if (name == "tsv") '\t' else ','
     var sep = defaultSep
     var comment = Char(0)
@@ -24,13 +26,13 @@ fun mode(inout vm: Machine, input: Boolean, s: String): String {
         while (j < a.size && a[j] != '=') { j = j+1 }
         val key = segment(a,0,j)
         val value = if (j == a.size) "" else segment(a,j+1,a.size)
-        if (key == "separator") sep = modeChar(key,value)
-        else if (key == "comment" && input) comment = modeChar("comment character",value)
+        if (key == "separator") sep = modeChar(vm,key,value)
+        else if (key == "comment" && input) comment = modeChar(vm,"comment character",value)
         else if (key == "header" && input) {
             if (value == "" || value == "true") header = true
             else if (value == "false") header = false
-            else problem("invalid header value \""+value+"\"")
-        } else problem("invalid "+type+" mode key \""+key+"\"")
+            else runtimeError(vm,"invalid header value \""+value+"\"")
+        } else runtimeError(vm,"invalid "+type+" mode key \""+key+"\"")
         i = i+1
     }
     if (input) {
@@ -100,4 +102,49 @@ fun quoteCSV(s: String, sep: Char, crlf: Boolean): String {
         }
         b.append('"')
     }
+}
+
+// The CSV writer first buffers 4096 bytes. It forwards a long field
+// directly only when that buffer is empty. Record the boundaries before
+// writing to the file's separate 64 KiB buffer. A quoted field starts
+// with an individual quote byte, so it can fill the first block early.
+fun csvWrites(data: Array<UByte>, separator: Char): MutableList<Int> {
+    var ends: MutableList<Int> = mutableListOf()
+    var start = 0
+    var i = 0
+    var quoted = false
+    while (i < data.size) {
+        val c = scalar(data,i)
+        if (c == 34) quoted = !quoted
+        if (c == 34 || c == 10 || c == 13 || (!quoted && c == separator.code)) {
+            // WriteRune reserves room for a complete UTF-8 scalar.
+            if (c >= 128 && i-start > 4092) {
+                ends.add(i)
+                start = i
+            }
+            i = i+width(c)
+        } else {
+            var end = i+width(c)
+            while (end < data.size) {
+                val next = scalar(data,end)
+                if (next == 34 || next == 10 || next == 13 || (!quoted && next == separator.code)) break
+                end = end+width(next)
+            }
+            if (i > start && end-start > 4096) {
+                start = start+4096
+                ends.add(start)
+            }
+            if (end-start > 4096) {
+                start = end
+                ends.add(start)
+            }
+            i = end
+        }
+        if (i-start == 4096) {
+            start = i
+            ends.add(i)
+        }
+    }
+    if (start < data.size) ends.add(data.size)
+    return ends
 }
