@@ -123,15 +123,28 @@ fun digits(a: Array<UByte>, start: Int, end: Int): Boolean {
     return end > start
 }
 
+fun fileNumber(bytes: Array<UByte>, start: Int, end: Int): ULong? {
+    if (!digits(bytes,start,end)) return null
+    var n = 0uL
+    var i = start
+    while (i < end) {
+        val d = (bytes[i].toInt()-48).toULong()
+        if (n > (18446744073709551615uL-d)/10uL) return null
+        n = n*10uL+d
+        i = i+1
+    }
+    return n
+}
+
 fun fileType(path: String): Int {
     val pathBytes = path.toBytes()
     var first = pathBytes.size
     while (first > 0 && pathBytes[first-1].toInt() != 47) { first = first-1 }
     val name = field(pathBytes,first,pathBytes.size-first)
     if (name == "CURRENT" || name == "LOCK" || name == "LOG" || name == "LOG.old") return -1
-    if (name.startsWith("MANIFEST-") && digits(pathBytes,first+9,pathBytes.size)) return 2
-    if (name.endsWith(".dbtmp") && digits(pathBytes,first,pathBytes.size-6)) return -1
-    if (!digits(pathBytes,first,pathBytes.size-4)) return 0
+    if (name.startsWith("MANIFEST-") && fileNumber(pathBytes,first+9,pathBytes.size) != null) return 2
+    if (name.endsWith(".dbtmp") && fileNumber(pathBytes,first,pathBytes.size-6) != null) return -1
+    if (fileNumber(pathBytes,first,pathBytes.size-4) == null) return 0
     if (name.endsWith(".log")) return 1
     if (name.endsWith(".ldb") || name.endsWith(".sst")) return 3
     return 0
@@ -140,6 +153,30 @@ fun fileType(path: String): Int {
 fun report(message: String): Unit {
     val result = stderr.write(message+"\n")
     if (result is Err) exitProcess(2)
+}
+
+// A sequential read of a directory fails after open. LevelDB reports
+// this through its log corruption callback and still finishes the file.
+fun dumpReadFailed(path: String, typ: Int, error: IoError): Boolean {
+    if (typ != 3 && error.kind == IoErrorKind.Other && error.reason == IoErrorReason.Unspecified) {
+        val info = File.metadata(path)
+        if (info is Ok && info.success.kind == DirectoryEntryKind.Directory) {
+            checkedLine("corruption: 32768 bytes; IO error: "+path+": Is a directory")
+            return false
+        }
+    }
+    if (error.reason == IoErrorReason.NotFound) {
+        report("NotFound: "+path+": No such file or directory")
+        return true
+    }
+    val why = when (error.reason) {
+        IoErrorReason.NotADirectory -> "Not a directory"
+        IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+        IoErrorReason.NameTooLong -> "File name too long"
+        else -> if (error.kind == IoErrorKind.PermissionDenied) "Permission denied" else error.description.clone()
+    }
+    report("IO error: "+path+": "+why)
+    return true
 }
 
 public fun dump(args: Array<String>): Result<Unit, IoError> {
@@ -151,14 +188,24 @@ public fun dump(args: Array<String>): Result<Unit, IoError> {
     var failed = false
     while (i < args.size) {
         val path = args[i].clone()
+        i = i+1
         val typ = fileType(path)
         if (typ < 1) {
             val why = if (typ == 0) "unknown file type" else "not a dump-able file type"
             report("Invalid argument: "+path+": "+why)
             failed = true
         } else {
-            val data = File.readBytes(path,67108864)?
-            if (typ == 3) {
+            val read = File.readBytes(path,67108864)
+            if (read is Err) {
+                if (dumpReadFailed(path,typ,read.error)) failed = true
+                continue
+            }
+            val data = read.success
+            if (typ == 3 && data.size == 0) {
+                // POSIX mmap rejects an empty table before Table::Open.
+                report("IO error: "+path+": Invalid argument")
+                failed = true
+            } else if (typ == 3) {
                 val error = table(data)
                 if (error != "") {
                     report("Corruption: "+error)
@@ -169,7 +216,6 @@ public fun dump(args: Array<String>): Result<Unit, IoError> {
                 logs(data,typ == 2,&state)
             }
         }
-        i = i+1
     }
     if (failed) exitProcess(1)
     return stdout.flush()

@@ -94,6 +94,56 @@ def write_errors(args, root, paths):
     return passed == len(labels)
 
 
+def dump_paths(args, root):
+    root.mkdir()
+    maximum = '18446744073709551615'
+    overflow = '18446744073709551616'
+    batch = log_record(7, b'\x00\x01a', 1)
+    files = {'1.log': batch, '2.log': log_record(8, b'\x00\x01b', 1),
+             '00' + maximum + '.log': batch, overflow + '.log': batch,
+             '3.log': b'', 'MANIFEST-3': b'', '3.ldb': b'', '3.sst': b'', '4.sst': b'x'}
+    for path, data in files.items():
+        (root / path).write_bytes(data)
+    for path in ('5.log', 'MANIFEST-5'):
+        (root / path).mkdir()
+    (root / '6.log').symlink_to('6.log')
+    # Keep names relative so diagnostics and receipts include no temporary root.
+    cases = {
+        'empty-logs': (0, '3.log', 'MANIFEST-3'),
+        'empty-tables': (1, '3.sst', '3.ldb', '4.sst'),
+        'directories': (0, '5.log', 'MANIFEST-5'),
+        'number-boundary': (0, '00' + maximum + '.log'),
+        'overflow': (1, overflow + '.log', overflow + '.dbtmp', 'MANIFEST-' + overflow,
+                     overflow + '.sst', overflow + '.ldb'),
+        'unrecognized': (1, 'CURRENT', 'LOCK', 'LOG', 'LOG.old', maximum + '.dbtmp', '.log', 'MANIFEST-'),
+        'missing': (1, '9.log', 'MANIFEST-9', '9.ldb'),
+        'non-directory': (1, '1.log/7.log'),
+        'link-loop': (1, '6.log'),
+        'too-long': (1, '0' * 256 + '.log'),
+        'continue': (1, '9.log', '2.log', '6.log', '1.log', '5.log', '4.sst', '2.log'),
+    }
+    results = {}
+    for label, (code, *names) in cases.items():
+        streams = []
+        for exe in (args.reference, args.candidate):
+            p = subprocess.run([exe, 'dump', *names], cwd=root, capture_output=True, timeout=10)
+            streams.append((p.returncode, p.stdout, p.stderr))
+            if any((root / path).read_bytes() != data for path, data in files.items()):
+                raise ValueError(('input changed', label, exe))
+        want, got = streams
+        if want[0] != code or bool(want[2]) != bool(code):
+            raise ValueError(('invalid oracle', label, want))
+        results[label] = dict(match=want == got, code=code, stdout=sha256(want[1]).hexdigest(),
+                              stderr=sha256(want[2]).hexdigest())
+        if want != got:
+            print('dump paths', label, want, got)
+    if args.evidence:
+        (args.evidence / 'dump-paths.json').write_text(json.dumps(results, indent=2))
+    passed = sum(row['match'] for row in results.values())
+    print('LevelDB dump paths', passed, '/', len(cases))
+    return passed == len(cases)
+
+
 def check(args, root):
     paths = []
     for i, (label, data) in enumerate(records()):
@@ -142,7 +192,8 @@ def check(args, root):
                   'actual', sha256(got[1]).hexdigest(), got[2][:100])
     print('LevelDB dump', passed, '/', len(paths), 'native manifests', 3)
     writes = write_errors(args, root, paths)
-    return int(len(paths) != 25 or passed != len(paths) or not writes)
+    operands = dump_paths(args, root / 'operands')
+    return int(len(paths) != 25 or passed != len(paths) or not writes or not operands)
 
 
 if __name__ == '__main__':
