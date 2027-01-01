@@ -62,7 +62,7 @@ def verify_outputs(exe, require_case_sensitive=False):
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         member = gzip.compress(BINARY, mtime=0)
-        for name in ("link.gz", "regular.gz", "Exact.gz"):
+        for name in ("link.gz", "regular.gz", "Exact.gz", "decode.gz"):
             (work / name).write_bytes(member)
         for name in ("Keep", "Regular", "pack", "Exact"):
             (work / name).write_bytes(TEXT)
@@ -70,6 +70,13 @@ def verify_outputs(exe, require_case_sensitive=False):
         (work / "Pack.GZ").symlink_to("Keep")
         (work / "Dangling").symlink_to("absent")
         os.link(work / "Keep", work / "Hard")
+        os.link(work / "Keep", work / "Keep.gz")
+        os.link(work / "Exact.gz", work / "linked")
+        os.link(work / "decode.gz", work / "decode")
+        (work / "alias").symlink_to("Exact.gz")
+        (work / "inherited").symlink_to("/dev/stdin")
+        (work / "é").write_bytes(TEXT)
+        os.link(work / "é", work / "É.gz")
         os.mkfifo(work / "Pipe")
         (work / "Dir").mkdir()
         # On a case-sensitive volume both names exist. An exact regular
@@ -92,9 +99,46 @@ def verify_outputs(exe, require_case_sensitive=False):
         # An exact destination can still be a later input under a case alias.
         checks = [(args, b"output exists\n") for args in cases]
         checks.append((["-f", "Exact", "eXact.gz"], b"output would replace input\n"))
+        # Forced writes must preserve every operand, including aliases of
+        # later inputs and stdin redirected from the proposed destination.
+        for args in (["-f", "Keep"], ["-df", "decode.gz"], ["-f", "Exact", "./Exact.gz"],
+                     ["-f", "Exact", "linked"], ["-f", "Exact", "alias"]):
+            checks.append((args, b"output would replace input\n"))
+        checks.append((["-f", "Exact", "absent"], b"cannot inspect input or output\n"))
+        checks.append((["-f", "Exact", "-"], b"cannot verify redirected input\n"))
+        # GNU/Linux identifies the file directly. macOS exposes the
+        # descriptor path under a different device, including via a link.
+        redirected = ("/dev/stdin", "/dev/fd/0", "inherited")
+        with (work / "Exact.gz").open("rb") as source:
+            for name in redirected:
+                args = ["-f", "Exact", name]
+                result = subprocess.run([exe, *args], cwd=work, env=ENV, stdin=source,
+                                        capture_output=True, timeout=5)
+                if (result.returncode != 2 or result.stdout or source.tell() != 0
+                        or result.stderr not in (b"cannot verify redirected input\n", b"output would replace input\n")
+                        or output_snapshot(work) != before):
+                    raise ValueError(("redirected input changed", name, result))
+        with (work / "Exact.gz").open("rb") as source:
+            descriptor = f"/dev/fd/{source.fileno()}"
+            (work / "fd-link").symlink_to(descriptor)
+            saved = output_snapshot(work)
+            for name in (descriptor, "fd-link"):
+                result = subprocess.run([exe, "-f", "Exact", name], cwd=work, env=ENV,
+                                        stdin=subprocess.DEVNULL, pass_fds=(source.fileno(),),
+                                        capture_output=True, timeout=5)
+                if (result.returncode != 2 or result.stdout or source.tell() != 0
+                        or result.stderr not in (b"cannot verify redirected input\n", b"output would replace input\n")
+                        or output_snapshot(work) != saved):
+                    raise ValueError(("inherited input changed", name, result))
+            (work / "fd-link").unlink()
+        if (work / "é.gz").exists():
+            checks.append((["-f", "é"], b"output exists\n"))
+            checks.append((["--bytes-to", "é.gz", "é"], b"output exists\n"))
         for args, error in checks:
-            result = subprocess.run([exe, *args], cwd=work, env=ENV, input=b"",
-                                    capture_output=True, timeout=5)
+            with (work / "Exact.gz").open("rb") as source:
+                result = subprocess.run([exe, *args], cwd=work, env=ENV,
+                                        stdin=source if "-" in args else subprocess.DEVNULL,
+                                        capture_output=True, timeout=5)
             actual = result.returncode, result.stdout, result.stderr
             after = output_snapshot(work)
             changed = [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]
@@ -104,7 +148,7 @@ def verify_outputs(exe, require_case_sensitive=False):
         after = output_snapshot(work)
         if after.pop("Exact")[-1] != BINARY or after != {k: v for k, v in before.items() if k != "Exact"}:
             raise ValueError("forced output changed other files")
-        print(len(checks), "output conflicts rejected and exact forced output passed",
+        print(len(checks)+len(redirected)+2, "output conflicts rejected and exact forced output passed",
               "(case-only link present)" if sensitive else "(case-insensitive volume)")
 
 

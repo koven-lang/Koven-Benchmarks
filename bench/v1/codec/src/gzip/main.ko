@@ -122,7 +122,27 @@ fun derived(path: String, o: Settings): String {
     invalid("unrecognized suffix")
 }
 
-fun checkOutput(path: String, force: Boolean): Unit {
+// macOS stat("/dev/fd/N") can expose a different device than fstat(N).
+// For links and descriptor paths, refuse an ambiguous forced overwrite.
+// A different length rules out a shared regular file in a stable snapshot.
+fun checkDescriptorAlias(file: String, output: String): Unit {
+    val input = File.metadata(file)
+    val dest = File.metadata(output)
+    if (input is Err) invalid("cannot inspect input or output")
+    if (dest is Err) invalid("cannot inspect input or output")
+    if (input.success.size != dest.success.size) return
+    val link = File.linkMetadata(file)
+    if (link is Err || link.success.kind == DirectoryEntryKind.Symlink)
+        invalid("cannot verify redirected input")
+    val raw = file.toBytes()
+    var i = raw.size
+    while (i > 0 && raw[i-1].toInt() != 47) { i = i-1 }
+    val folder = if (i == 0) "." else section(file,0,i)
+    val descriptors = File.isSameFile(folder,"/dev/fd")
+    if (descriptors is Err || descriptors.success) invalid("cannot verify redirected input")
+}
+
+fun checkOutput(path: String, force: Boolean, files: MutableList<String>): Unit {
     val raw = path.toBytes()
     var i = raw.size
     while (i > 0 && raw[i-1].toInt() != 47) { i = i-1 }
@@ -137,14 +157,31 @@ fun checkOutput(path: String, force: Boolean): Unit {
             for (entry in listing.success) {
                 if (entry.name == name) {
                     if (!force || entry.kind != DirectoryEntryKind.File) invalid("output exists")
+                    // A forced write truncates the inode, including any
+                    // operand that reaches it by another name.
+                    val stream = stdin.info()
+                    for (file in files) {
+                        if (file == "-") {
+                            if (stream is Err || stream.success.kind == StreamKind.File)
+                                invalid("cannot verify redirected input")
+                            continue
+                        }
+                        val same = File.isSameFile(file,path)
+                        if (same is Err) invalid("cannot inspect input or output")
+                        if (same.success) invalid("output would replace input")
+                        checkDescriptorAlias(file,path)
+                    }
                     return
                 }
                 if (!alias && entry.name.byteLength() == name.byteLength() && foldedName(entry.name) == folded)
                     alias = true
             }
-            // V1 cannot probe an output without potentially following a link
-            // or blocking on a FIFO. Reject case-only collisions even with -f.
             if (alias) invalid("output exists")
+            // The host may resolve spellings beyond ASCII case folding.
+            // Check without opening a FIFO or following a final symlink.
+            val info = File.linkMetadata(path)
+            if (info is Ok) invalid("output exists")
+            if (info.error.kind != IoErrorKind.NotFound) invalid("cannot inspect output")
         }
         is Err -> invalid("cannot inspect output directory")
     }
@@ -193,7 +230,7 @@ fun command(args: Array<String>, mini: Boolean, decodeByName: Boolean): Result<U
     if (o.listing) return listFiles(files,o.test,o.force || o.stream)
     // All positional operands are inputs. File output for the survey
     // requires an explicit destination, including the two-file case.
-    if (o.target != "" && !o.test) checkOutput(o.target,false)
+    if (o.target != "" && !o.test) checkOutput(o.target,false,files)
     var joined: MutableList<UByte> = mutableListOf()
     for (file in files) {
         val path = if (file == "-") "/dev/stdin" else file.clone()
@@ -206,7 +243,7 @@ fun command(args: Array<String>, mini: Boolean, decodeByName: Boolean): Result<U
                 if (name == dest || (o.force && name.byteLength() == dest.byteLength() && foldedName(name) == foldedDest))
                     invalid("output would replace input")
             }
-            checkOutput(dest,o.force)
+            checkOutput(dest,o.force,files)
         }
         val data = File.readBytes(path,67108864)?
         if (o.decode) {
