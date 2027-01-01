@@ -50,13 +50,13 @@
 
 ### 04 线程
 
-- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。下一步分离写线程与分词、复制的成本。
+- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。[分段移交](coverage.md#mapreduce-分段移交)已去掉每段一次克隆，继续分离写线程与分词成本。
 - [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。[本机输入身份保护](coverage.md#pigz-强制覆盖) 30 项。继续核对 Linux 描述符、并行压缩与解压。
 
 ### 05 文本
 
 - [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。[软链目标内部的路径错误](coverage.md#minigrep-软链目标)仍有 2 项差异，待标准库区分 ENOTDIR 与 ENOENT 后复测。
-- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。补非 UTF-8 路径、预处理子进程和退出状态的原生检查。
+- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。补非 UTF-8 路径、预处理子进程和退出状态的原生检查。
 
 ### 06 序列化
 
