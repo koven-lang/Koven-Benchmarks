@@ -99,19 +99,25 @@ fun main(args: Array<String>): Result<Unit, IoError> {
         }
         index = index + 1
     }
-    val output = stdout.info()?
+    // A closed stdout is only an error if we actually have bytes to write.
+    val output = stdout.info()
+    if (output is Err && output.error.reason != IoErrorReason.BadHandle) return Err(output.error)
+    val regular = output is Ok && output.success.size != null
     var snapshot = 0L
     var failed = false
     while (true) {
         val path = if (index == args.size) "-" else args[index].clone()
-        val result = copyInput(path,output.size != null,&snapshot)
+        val result = copyInput(path,regular,&snapshot)
         if (result is Err) {
             val error = result.error
             if (error.operation == "stdout.writeBytes") {
                 // Stop immediately, retaining any prefix already written.
                 // The runtime groups file size and quota errors together.
-                if (error.kind != IoErrorKind.LimitExceeded) return Err(error)
-                stderr.write("cat: write <stdout>: File too large\n")?
+                val problem = if (error.kind == IoErrorKind.LimitExceeded) "File too large"
+                    else if (error.reason == IoErrorReason.WouldBlock || error.reason == IoErrorReason.BadHandle)
+                        reason(error)
+                    else return Err(error)
+                stderr.write("cat: write <stdout>: ${problem}\n")?
                 stderr.flush()?
                 exitProcess(1)
             }

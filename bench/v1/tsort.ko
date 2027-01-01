@@ -129,13 +129,18 @@ fun lineBytes(text: String): Array<UByte> {
     return Array<UByte>(chars.size+1) { i -> if (i == chars.size) 10u else chars[i].code.toUByte() }
 }
 
-fun drain(joined: MutableList<UByte>): Unit {
-    if (joined.size == 0) return
-    val status = stdout.writeBytes(Array<UByte>(joined.size) { j -> joined[j] })
-    if (status is Err) exitProcess(2)
+fun writeOutput(bytes: Array<UByte>): IoError? {
+    val status = stdout.writeBytes(bytes)
+    if (status is Err) return status.error
+    return null
 }
 
-fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UByte>): Unit {
+fun drain(joined: MutableList<UByte>): IoError? {
+    if (joined.size == 0) return null
+    return writeOutput(Array<UByte>(joined.size) { j -> joined[j] })
+}
+
+fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UByte>): IoError? {
     val line = lineBytes(name)
     if (binary) {
         for (byte in line) { joined.add(byte) }
@@ -143,15 +148,14 @@ fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UB
         // A full stdio block stays pending until the next byte.
         for (byte in line) {
             if (joined.size == block) {
-                drain(joined)
+                val failure = drain(joined)
+                if (failure != null) return failure
                 joined.clear()
             }
             joined.add(byte)
         }
-    } else {
-        val status = stdout.writeBytes(line)
-        if (status is Err) exitProcess(2)
-    }
+    } else return writeOutput(line)
+    return null
 }
 
 // sbase buffers stdout on files and pipes. Loop warnings use stderr and
@@ -227,6 +231,9 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
     var stack: MutableList<Int> = mutableListOf()
     var limit = 0
     var left = n
+    // fshut reports stdout failure after graph diagnostics, including
+    // loops found after the first failed block. Do not retry that block.
+    var failure: IoError? = null
     var cycle = false
     while (left > 0) {
         var pending = 0
@@ -246,7 +253,7 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
                 val top = stack[stack.size-1]
                 if (color[top] == 0) {
                     color[top] = 1
-                    emit(names[top],output != "",block,&joined)
+                    if (failure == null) failure = emit(names[top],output != "",block,&joined)
                 }
                 if (cursor[top] == -1) {
                     color[top] = 2
@@ -263,7 +270,7 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
                     val line = lineBytes("tsort: loop detected between ${names[top]} and ${names[next]}")
                     val status = stderr.writeBytes(line)
                     if (status is Err) {
-                        if (output == "" && block > 0) drain(joined)
+                        if (output == "" && block > 0 && failure == null) drain(joined)
                         exitProcess(2)
                     }
                     cycle = true
@@ -274,7 +281,21 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
         limit = limit + 1
     }
     if (output != "") File.writeBytes(output,Array<UByte>(joined.size) { j -> joined[j] })?
-    else if (block > 0) drain(joined)
+    else if (block > 0 && failure == null) failure = drain(joined)
+    if (failure != null) {
+        val problem = if (failure.kind == IoErrorKind.LimitExceeded) "File too large" else reason(failure)
+        warn("ferror <stdout>: "+problem)
+        exitProcess(2)
+    }
+    // With no vertices sbase still checks fclose. Keep the inherited
+    // descriptor open and inspect it only when no write could reveal EBADF.
+    if (n == 0 && output == "") {
+        val info = stdout.info()
+        if (info is Err && info.error.reason == IoErrorReason.BadHandle) {
+            warn("fclose <stdout>: "+reason(info.error))
+            exitProcess(2)
+        }
+    }
     stdout.flush()?
     if (cycle) exitProcess(1)
     return stderr.flush()

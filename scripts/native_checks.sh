@@ -103,6 +103,7 @@ cat)
     make -C "$up/sbase" CC=clang CFLAGS=-O2 cat
     "$CLI" build "$p/cat.ko" -o "$WORK/cat"
     sha256sum "$up/sbase/cat" "$WORK/cat" > "$EVIDENCE/cat.sha256"
+    python3 -B "$p/sbase_write_checks.py" "$up/sbase/cat" "$WORK/cat" cat | tee "$EVIDENCE/cat-write.txt"
     python3 -B "$p/cat_checks.py" "$WORK/cat" "$up/sbase/cat" | tee "$EVIDENCE/cat.txt"
     python3 -B "$p/cat_paths.py" "$up/sbase/cat" "$WORK/cat" "$EVIDENCE/paths.json"
     python3 -B "$p/cat_large.py" "$WORK/cat" "$up/sbase/cat" | tee "$EVIDENCE/large.txt"
@@ -112,6 +113,7 @@ sort)
     make -C "$up/sbase" CC=clang CFLAGS=-O2 sort tsort
     "$CLI" build "$p/tsort.ko" -o "$WORK/tsort"
     sha256sum "$up/sbase/tsort" "$WORK/tsort" > "$EVIDENCE/tsort.sha256"
+    python3 -B "$p/sbase_write_checks.py" "$up/sbase/tsort" "$WORK/tsort" tsort | tee "$EVIDENCE/tsort-write.txt"
     python3 -B "$p/tsort_graph_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort-graph.txt"
     python3 -B "$p/tsort_stream_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort.txt"
     python3 -B "$p/tsort_paths.py" "$up/sbase/tsort" "$WORK/tsort" "$EVIDENCE/tsort-paths.json"
