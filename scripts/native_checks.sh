@@ -94,6 +94,7 @@ ledger)
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"
     python3 -B "$p/ledger_balance_sort.py" --register "${args[@]}" "$EVIDENCE/ledger_register.json"
+    python3 -B "$p/ledger_item_checks.py" "${args[@]}" "$EVIDENCE/ledger_items.json"
     mkdir -p "$WORK/previous"
     "$CLI" build --project "$previous/text/project.toml" --entry ledger.run -o "$WORK/previous/ledger"
     python3 -B "$d/record_costs.py" "$p" "$up" "$WORK/previous" "$WORK" "$WORK/ledger-costs" --ledger-prices

@@ -67,6 +67,7 @@ Linux 的 libstdc++ 和 macOS 的 libc++ 对短账户列表的比较顺序不同
 ```sh
 python3 -B "$p/ledger_balance_sort.py" --upstream "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/balance-sort-original.json"
 python3 -B "$p/ledger_balance_sort.py" --register "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/register.json"
+python3 -B "$p/ledger_item_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/items.json"
 ```
 
 历史对照 `ledger_delta.py --reports` 要求旧版严格符合 #997 的 116 条通过记录摘要。
