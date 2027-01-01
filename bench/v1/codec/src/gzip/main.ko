@@ -187,7 +187,7 @@ fun checkOutput(path: String, force: Boolean, files: MutableList<String>): Unit 
     }
 }
 
-fun decode(data: Array<UByte>, o: Settings): Decoded {
+fun decode(own data: Array<UByte>, o: Settings): Decoded {
     if (o.mode == "raw") {
         val result = inflate(data,0,67108864)
         if (result.next != data.size) invalid("trailing raw DEFLATE data")
@@ -195,14 +195,15 @@ fun decode(data: Array<UByte>, o: Settings): Decoded {
     }
     if (o.mode == "zlib") return unzlib(data,67108864)
     if (o.mode == "zip") return unarchive(data)
-    val magic = if (data.size < 2) 0u else little(data,0,2)
+    val size = data.size
+    val magic = if (size < 2) 0u else little(data,0,2)
     val copy = o.force && o.stream && !o.test
     if (magic == 0x8b1fu) return Decoded(members(data,copy,o.mini),data.size)
-    if (o.mini) return Decoded(copyRange(data,0,data.size),data.size)
+    if (o.mini) return Decoded(data,size)
     if (magic == 0x9d1fu) return Decoded(unlzw(data),data.size)
     if (magic == 0x4b50u) return unarchive(data)
     if ((magic and 15u) == 8u && ((magic and 255u)*256u+(magic shr 8u))%31u == 0u) return unzlib(data,67108864)
-    if (copy) return Decoded(copyRange(data,0,data.size),data.size)
+    if (copy) return Decoded(data,size)
     invalid("unrecognized input")
 }
 

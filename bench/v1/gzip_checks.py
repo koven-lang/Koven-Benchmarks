@@ -152,7 +152,38 @@ def verify_outputs(exe, require_case_sensitive=False):
               "(case-only link present)" if sensitive else "(case-insensitive volume)")
 
 
-def verify(exe, reference):
+def passthrough(exe, reference, mini):
+    # decode takes ownership. Exercise both the moved buffer and decoded
+    # members so the next operand cannot accidentally reuse the last one.
+    flags = ["-d", "-c"] if mini else ["-dfc"]
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        files = {"empty": b"", "one": b"q", "plain": b"A\x00\xff",
+                 "middle.gz": gzip.compress(TEXT, mtime=0), "last": b"\xfe\xff"}
+        for name, data in files.items():
+            (work / name).write_bytes(data)
+        before = output_snapshot(work)
+        for app in (exe, reference) if reference else (exe,):
+            for name in ("empty", "one", "plain"):
+                stream(app, work, b"", *flags, name, expected=files[name])
+            # The pinned minigzip closes stdout after the first file.
+            if not mini:
+                stream(app, work, b"", *flags, "plain", "middle.gz", "last",
+                       expected=files["plain"] + TEXT + files["last"])
+            if output_snapshot(work) != before:
+                raise ValueError((app, "passthrough changed files"))
+        # Koven's explicit file destination joins all decoded operands.
+        stream(exe, work, b"", *flags, "--bytes-to", "joined", "plain", "middle.gz", "last",
+               expected=b"")
+        after = output_snapshot(work)
+        joined = after.pop("joined")
+        if after != before or not stat.S_ISREG(joined[0]) or joined[-1] != files["plain"] + TEXT + files["last"]:
+            raise ValueError((exe, "wrong passthrough destination"))
+        print(exe, 3 if mini else 4, "passthrough checks and joined output passed")
+
+
+def verify(exe, reference, mini=False):
+    passthrough(exe, reference, mini)
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         for data in (BINARY, TEXT, b""):
@@ -213,6 +244,6 @@ if __name__ == "__main__":
                         help="require an exact output and its case-only link to coexist")
     args = parser.parse_args()
     root = args.upstream.resolve() if args.upstream else None
-    verify(args.minigzip.resolve(), root and root / "bin/minigzip")
+    verify(args.minigzip.resolve(), root and root / "bin/minigzip", mini=True)
     verify(args.pigz.resolve(), root and root / "pigz/pigz")
     verify_outputs(args.pigz.resolve(), args.require_case_sensitive)

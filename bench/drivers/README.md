@@ -160,6 +160,7 @@ python3 -B "$p/level_overlap.py" "$work/level/level_ref" "$work/level/snapshot" 
 隐式报价和重复打开文件的对照要求三方都有 `ledger` 和 `goawk`。每组 Ledger 检查 64 笔原始秒价及显示列，或等量的价格表达式，包括换算、超大单价和固定成本，另验 300 次打开、写入和关闭的中间值和最终文件内容。结果不符的旧版不计时。
 `--awk-read` 只需 `bin/goawk` 及两份同名复写可执行文件 `goawk`。复跑本批取 `9dc3ff6f1` 和当前源，编译入口见下方 GoAWK 一节。首条退出只报时间和内存。
 `--direct` 使用同一编译器构建的两份 jq、goawk、ledger。旧源为 `8a6826f98`，上游三份同名程序在 `UP/bin`。两版各用独立目录，保存源码与编译器提交号，结果目录必须尚未创建。先校验组合个数、正则匹配数和指定日期的报价，再做六组等输出对照。
+`--passthrough` 使用 `UP/pigz/pigz` 和两个目录中的 `pigz`。用同一编译器分别从 `1dbf5d7` 和当前源构建 `gzip.run`。三者都要把 32 MiB 普通输入逐字节输出，详情见[复制成本](../v1/coverage.md#编解码器的复制成本)。
 矩阵对照使用 clang、`plb2` 1181b3b8 和 `bin/matmul`，直接构建当前源码。
 
 ```sh
@@ -167,6 +168,7 @@ python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/streams
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices" --prices
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/awk-read" --awk-read
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/direct" --direct
+python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/passthrough" --passthrough
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
 

@@ -305,10 +305,16 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
     return dict(stats=stats, samples=samples)
 
 
-def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False, awk_read=False, direct=False):
+def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False, awk_read=False, direct=False, passthrough=False):
     sys.path.insert(0, str(replay))
-    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices or awk_read or direct)
-    if direct:
+    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices or awk_read or direct or passthrough)
+    if passthrough:
+        os.environ.pop("GZIP", None)
+        os.environ.pop("PIGZ", None)
+        plain = bytes(range(256)) * 131072
+        tools = ("pigz",)
+        workloads = [("plain", "pigz", ["-dfc", "input.bin"], plain)]
+    elif direct:
         tools, workloads = ("jq", "goawk", "ledger"), direct_workloads()
     elif awk_read:
         tools, workloads = ("goawk",), awk_read_workloads()
@@ -332,6 +338,8 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     else:
         tools, workloads = ("jq", "rg", "leveldb"), cases()
     paths = {"cat": "sbase/cat", "tsort": "sbase/tsort", "leveldb": "level-build/leveldbutil"}
+    if passthrough:
+        paths["pigz"] = "pigz/pigz"
     if gnu_wc:
         paths.update(sort="sbase/sort", wc=gnu_wc.resolve())
     bins = {
@@ -347,6 +355,8 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     launcher = linux_launcher(root) if sys.platform == "linux" else None
     hashes = identities(bins)
     commands, expected, checks = prepare(root, bins, workloads)
+    if passthrough and expected != {"plain": (0, plain, b"")}:
+        raise ValueError("forced decompression did not preserve plain input")
     if ledger_prices and len(checks) != 6:
         raise ValueError("incomplete Ledger price inventory")
     if direct:
@@ -357,7 +367,7 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     if awk_read and {k: v[1] for k, v in expected.items()} != {
             "awk-first": b"4096\n", "awk-main": b"32 131072\n", "awk-getline": b"32 131072\n"}:
         raise ValueError("unexpected GoAWK record count or byte total")
-    if (gnu_wc or streams or ledger_prices or awk_read or direct) and not all(c["valid"] == list(bins) for c in checks.values()):
+    if (gnu_wc or streams or ledger_prices or awk_read or direct or passthrough) and not all(c["valid"] == list(bins) for c in checks.values()):
         raise ValueError("these workloads require all three outputs to match")
     save(root/'checks.json', dict(hashes=hashes, os=platform.system(), release=platform.release(),
                                    arch=platform.machine(), python=platform.python_version(), checks=checks))
@@ -389,9 +399,10 @@ if __name__ == '__main__':
     groups.add_argument("--terminal", action="store_true", help="measure Ledger valuation and cutoff")
     groups.add_argument("--period", action="store_true", help="measure Ledger periods and GoAWK patterns")
     groups.add_argument("--ledger-prices", action="store_true", help="require three matching Ledger price implementations")
+    groups.add_argument("--passthrough", action="store_true", help="measure pigz forced plain-file passthrough")
     groups.add_argument("--direct", action="store_true", help="measure jq, GoAWK and Ledger lowering workarounds")
     groups.add_argument("--awk-read", action="store_true", help="compare main and redirected file reads")
     groups.add_argument("--prices", action="store_true", help="measure Ledger implicit prices and GoAWK file reopens")
     args = parser.parse_args()
     main(args.replay.resolve(), args.upstream.resolve(), args.previous.resolve(),
-         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices, args.awk_read, args.direct)
+         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices, args.awk_read, args.direct, args.passthrough)
