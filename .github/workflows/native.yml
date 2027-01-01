@@ -78,13 +78,16 @@ jobs:
       - name: WAL generations and interrupted writers
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh queue
+      - name: Mongoose static file validators and ranges
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh static
       - name: File operands and partial writes
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh cat
       - name: sbase sort keys and tsort stream order
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh sort
-      - name: Kilo PTY sessions
+      - name: Kilo and Bubble Tea PTY sessions
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh terminal
       - name: GoAWK upstream CLI and file streams

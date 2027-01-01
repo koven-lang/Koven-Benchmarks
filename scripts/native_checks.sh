@@ -18,6 +18,14 @@ checkout() {
     [[ "$(git -C "$folder" rev-parse HEAD)" == "$revision" ]]
     printf '%s\t%s\n' "$url" "$revision" >> "$EVIDENCE/upstream.tsv"
 }
+prepare_go() {
+    export GOTELEMETRY=off GOTOOLCHAIN=local GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomod"
+    if [[ ! -x "$WORK/go/bin/go" ]]; then
+        bash "$p/upstream.sh" go
+    fi
+    export PATH="$WORK/go/bin:$PATH"
+    go version > "$EVIDENCE/go-version.txt"
+}
 prepare_sbase() {
     local rev=52f075d1fbaea818ae220cf90f800cde38d7fe44
     if [[ ! -d "$up/sbase" ]]; then
@@ -55,6 +63,26 @@ terminal)
     for name in kilo_escape kilo_render kilo_navigation kilo; do
         python3 -B "$p/${name}_checks.py" "$up/bin/kilo" "$WORK/events" "$EVIDENCE/$name.json"
     done
+    prepare_go
+    checkout bubbletea https://github.com/charmbracelet/bubbletea.git 5fa601554ac54b88b389c6a313866229d1f07bac
+    (cd "$up/bubbletea/examples" && go build -mod=readonly -o "$up/bin/timer" ./timer)
+    python3 -B "$p/timer_key_checks.py" "$up" "$WORK/events" "$EVIDENCE/timer.json"
+    ;;
+static)
+    checkout mongoose https://github.com/cesanta/mongoose.git 96cb3f81d145c30883f141fd2fc7b0963b01a422
+    make -C "$up/mongoose/tutorials/http/http-server" CC=clang example
+    cp "$up/mongoose/tutorials/http/http-server/example" "$up/bin/mongoose"
+    # Reuse the clean server from the WAL checks when present.
+    app="$WORK/crash/server"
+    if [[ ! -x "$app" ]]; then
+        app="$WORK/static-server"
+        "$CLI" build --project "$p/network/project.toml" --entry server.run -o "$app"
+    fi
+    sha256sum "$up/bin/mongoose" "$app" > "$EVIDENCE/http.sha256"
+    python3 -B "$p/http_file_checks.py" "$app" "$up" | tee "$EVIDENCE/http.txt"
+    python3 -B "$p/http_checks.py" "$app" "$up/bin/mongoose" | tee -a "$EVIDENCE/http.txt"
+    python3 -B "$p/http_mime_checks.py" "$app" "$up" | tee -a "$EVIDENCE/http.txt"
+    python3 -B "$p/http_schedule.py" "$app" "$up/bin/mongoose" | tee -a "$EVIDENCE/http.txt"
     ;;
 cat)
     prepare_sbase
@@ -70,6 +98,7 @@ sort)
     make -C "$up/sbase" CC=clang CFLAGS=-O2 sort tsort
     "$CLI" build "$p/tsort.ko" -o "$WORK/tsort"
     sha256sum "$up/sbase/tsort" "$WORK/tsort" > "$EVIDENCE/tsort.sha256"
+    python3 -B "$p/tsort_graph_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort-graph.txt"
     python3 -B "$p/tsort_stream_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort.txt"
     python3 -B "$p/tsort_paths.py" "$up/sbase/tsort" "$WORK/tsort" "$EVIDENCE/tsort-paths.json"
     clang -std=c11 -Wall -Wextra -Werror -I "$up/sbase" "$d/sort_representative.c" -o "$WORK/host-sort"
@@ -138,12 +167,7 @@ clox)
 goawk|cron|countwords|bbolt)
     # Reuse the existing Go archive digest and upstream pins. Only the
     # reference build runs here, without the historical hosted suites.
-    export GOTELEMETRY=off GOTOOLCHAIN=local GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomod"
-    if [[ ! -x "$WORK/go/bin/go" ]]; then
-        bash "$p/upstream.sh" go
-    fi
-    export PATH="$WORK/go/bin:$PATH"
-    go version > "$EVIDENCE/go-version.txt"
+    prepare_go
     if [[ $1 == countwords ]]; then
         checkout countwords https://github.com/benhoyt/countwords.git d8c5cf3af2f58f4ca8b4f6d59cfd3329f815c453
         go build -o "$up/bin/countwords" "$up/countwords/simple.go"
