@@ -61,7 +61,7 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     if (text == "" || text == "()") assertionError(o,row,source,"Expected balance amount")
     val expression = text.startsWith("(") && text.endsWith(")")
     val value = if (expression) text.clone() else before(before(before(text," {")," [")," (").trim()
-    val target = canonicalAmount(amount(value,defaultUnit,comma),names)
+    val target = canonicalAmount(styledAmount(value,defaultUnit,comma,styles),names)
     val named = !expression && hasDetails(text)
     val wanted = Posting(p.account.clone(),copyAmount(target),copyAmount(target),"",text.clone(),"",p.virtual,false,
                          p.original.clone(),p.line,false,false,null)
@@ -113,7 +113,7 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
             symbol = s.clone()
         }
     }
-    if (symbol == target.symbol) remember(&styles,symbol,target.style)
+    if (symbol == target.symbol && !names.contains(code("format",symbol))) remember(&styles,symbol,target.style)
     val style = styles[symbol] ?: target.style
     val current = prior[symbol] ?: 0L
     val delta = checkedAdd(target.n,-current)
@@ -147,7 +147,7 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     val units = Amount(symbol.clone(),delta,style)
     val written = if (suffix == "") "= "+text else stringOf(valOf(units))+suffix
     val assigned = Posting(p.account.clone(),copyAmount(units),units,p.note.clone(),written,p.marker.clone(),
-        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
     if (suffix.contains(" {")) return withWeight(assigned,costBasis(assigned,o))
     return assigned
 }
@@ -182,12 +182,12 @@ fun assignmentIndex(posts: MutableList<Posting>, virtual: Boolean,
 fun correctedAssignment(p: Posting, n: Long): Posting {
     val amount = Amount(p.units.symbol.clone(),n,p.units.style)
     return Posting(p.account.clone(),copyAmount(amount),amount,p.note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun copyPost(p: Posting): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
-            p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+            p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 
 // A lot accepts year/month[/day] or month/day. Validate the spelling
 // before date() can reinterpret a final year as a leading one.
@@ -264,7 +264,7 @@ fun virtualOffset(p: Posting, key: String, n: Long, styles: MutableMap<String,St
     val cost = if (costs.contains(key)) Amount(unit.clone(),-amountFor(costs,key),styles[unit] ?: unitStyle())
         else copyAmount(units)
     return Posting(p.account.clone(),units,cost,p.note.clone(),"",p.marker.clone(),
-        true,true,p.original.clone(),p.line,generated,p.separateNote,copyDates(p.inheritedDates))
+        true,true,p.original.clone(),p.line,generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun pairedVirtual(posts: MutableList<Posting>, styles: MutableMap<String,Style>, inout history: MutableList<Prior>,

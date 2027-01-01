@@ -144,8 +144,21 @@ fun unapply(line: String, inout stack: MutableList<String>, inout names: Mutable
     names[kind.clone()] = after(frame,"\0")
 }
 
+// Lot calculations also run while balancing the journal, before prepare()
+// collects the final lot styles. Make the declared decimal mark available then.
+fun declareStyle(key: String, style: Style, inout styles: MutableMap<String,Style>,
+                 inout o: Options, lineNumber: Int): Unit {
+    remember(&styles,key,style)
+    remember(&styles,"\0quote"+key,style)
+    styles["\0input-style"+key] = style
+    if (style.comma) {
+        if (!o.commaFrom.contains(key)) o.commaFrom[key.clone()] = lineNumber
+        remember(&o.lotStyles,key,style)
+    }
+}
+
 fun declaration(line: String, content: MutableList<String>, comma: Boolean, inout names: MutableMap<String,String>,
-                inout styles: MutableMap<String,Style>): Unit {
+                inout styles: MutableMap<String,Style>, inout o: Options, lineNumber: Int): Unit {
     val kind = before(line," ")
     val local = after(line," ").trim()
     val scope = get(names,"account")
@@ -175,8 +188,7 @@ fun declaration(line: String, content: MutableList<String>, comma: Boolean, inou
         else if (kind == "payee" && sub == "uuid") names[code("uuid",value)] = key.clone()
         else if (kind == "commodity" && sub == "format") {
             val a = amount(value,"",comma)
-            remember(&styles,key,a.style)
-            remember(&styles,"\0quote"+key,a.style)
+            declareStyle(key,a.style,&styles,&o,lineNumber)
             names[code("format",key)] = "1"
         } else if (kind == "commodity" && sub == "nomarket") names[code("no-market",key)] = "1"
         else if ((kind == "commodity" || kind == "account") && sub == "value") {

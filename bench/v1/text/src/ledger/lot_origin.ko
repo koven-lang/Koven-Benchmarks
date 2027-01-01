@@ -171,7 +171,7 @@ fun collectLotQuotes(entries: MutableList<Entry>, o: Options): MutableMap<String
             if (explicit && !raw.contains(" {{")) continue
             if (!explicit && !raw.contains(" @@")) continue
             val body = if (explicit) before(after(raw," {{"),"}") else before(after(raw," @@")," =")
-            val paid = amount(body.trim(),"",o.has("--decimal-comma"))
+            val paid = writtenAmountAt(body.trim(),"",o,p.line)
             if (paid.style.precision >= price.style.precision) continue
             val places = paid.style.precision+6+p.units.style.precision
             val symbol = commodityName(price.text,true)

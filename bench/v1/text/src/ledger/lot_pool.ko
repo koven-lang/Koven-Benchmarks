@@ -63,15 +63,15 @@ fun rateKey(symbol: String, currency: String, day: String, fixed: Boolean): Stri
 
 fun replaceLot(p: Posting, raw: String, weight: Amount): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(weight),p.note.clone(),raw.clone(),p.marker.clone(),
-            p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+            p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 
 // Resolve written prices before settlement: the cost of a named sale
 // comes from the original lot, not the rounded price used to name it.
 fun namedPrice(t: Transaction, p: Posting, o: Options, inout pool: LotPool): Posting {
     val raw = before(tradeText(p.raw)," @")
     if (!raw.contains(" {") || !raw.contains(" [") || raw.contains(" (") || raw.contains(" {{")) return copyPost(p)
-    val wide = preciseAnnotation(raw,o)
-    val a = if (wide == null) settlementPrice(raw,o) else
+    val wide = preciseAnnotation(raw,o,p.line)
+    val a = if (wide == null) settlementPrice(raw,o,p.line) else
         Amount(wide.symbol.clone(),wide.n/(wide.basis/1000000000L),wide.style)
     if (a.symbol == "" || a.n < 0L) return copyPost(p)
     val lot = details(t,p,o)
@@ -89,7 +89,7 @@ fun namedPrice(t: Transaction, p: Posting, o: Options, inout pool: LotPool): Pos
     val digits = decimal(n,if (extra == "") 0 else 9,false,o.has("--decimal-comma"))+extra
     val value = digits+" "+commodityName(a.symbol,true)
     val updated = before(p.raw," {")+marker+value+"}"+after(p.raw,"}")
-    val rate = preciseAnnotation(updated,o)
+    val rate = preciseAnnotation(updated,o,p.line)
     val cost = if (hasTrade(p.raw)) copyAmount(p.weight)
         else if (rate != null) Amount(a.symbol.clone(),applyRatio(p.units.n,rate.n,rate.basis),p.weight.style)
         else Amount(a.symbol.clone(),multiply(p.units.n,n),p.weight.style)
@@ -107,7 +107,7 @@ fun tradedPrice(t: Transaction, p: Posting, o: Options, styles: MutableMap<Strin
     val trade = before(after(raw," @")," =").trim()
     if (trade == "" || hasDetails(trade) || units.contains(" ((") || p.units.n == 0L ||
         p.weight.symbol == "" || p.weight.style.precision > 9) return null
-    val wide = wideTrade(p.raw,o)
+    val wide = wideTrade(p.raw,o,p.line)
     if (wide != null && !wideLotReport(o)) return null
     val total = trade.startsWith("@")
     val source = if (total) rest(trade,1).trim() else trade.clone()
@@ -153,7 +153,7 @@ fun tradedPrice(t: Transaction, p: Posting, o: Options, styles: MutableMap<Strin
         tail = priceTail(unit.extra)
     } else if (total) rate = abs(unitLotRate(p.weight.n,p.units.n,places))
     else {
-        val written = amount(source,"",o.has("--decimal-comma"))
+        val written = styledAmount(source,"",o.has("--decimal-comma"),styles)
         rate = written.n
     }
     if (rate < 0L) return null

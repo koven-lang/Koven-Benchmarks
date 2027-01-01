@@ -7,8 +7,8 @@ import koven.text.*
 fun swapPrecision(p: Posting, left: String, right: String, o: Options): Int {
     val source = p.units.style.precision
     val payment = p.weight.style.precision
-    val base = settlementPrice(left,o).style.precision
-    val received = settlementPrice(right,o).style.precision
+    val base = settlementPrice(left,o,p.line).style.precision
+    val received = settlementPrice(right,o,p.line).style.precision
     val held = base+source+(if (left.contains(" {{")) source+6 else 0)
     val paid = received+payment+(if (right.startsWith("@")) 0 else source)+
         (if (right.contains(" {{")) payment+6 else 0)
@@ -183,7 +183,7 @@ fun swapCurrency(p: Posting, o: Options): String {
     val left = before(raw," @")
     val right = after(raw," @")
     if (!left.contains(" {") || !right.contains(" {")) return ""
-    val unit = settlementPrice(left,o).symbol.clone()
-    if (unit == "" || unit == p.weight.symbol || settlementPrice(right,o).symbol != unit) return ""
+    val unit = settlementPrice(left,o,p.line).symbol.clone()
+    if (unit == "" || unit == p.weight.symbol || settlementPrice(right,o,p.line).symbol != unit) return ""
     return unit
 }

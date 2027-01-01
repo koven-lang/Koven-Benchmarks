@@ -224,7 +224,13 @@ def originals(reader, repo, ref, app, env, transactions=False):
                     continue
                 args = shlex.split(case.command)
                 if transactions:
-                    if not any(x.split("=")[0] in ("--sort-all", "--sort-xacts", "--period-sort") for x in args):
+                    # The three overlaps are one assertion each. Include the
+                    # sibling file-context diagnostics and posting counters.
+                    within = any(x.split("=")[0] in ("--sort-all", "--sort-xacts", "--period-sort") for x in args)
+                    global_sort = args[:1] in (["reg"], ["register"]) and any(
+                        x.split("=")[0] == "--sort" or x.startswith("-S") for x in args)
+                    siblings = path.name == "1103.test" or (path.name == "lookup-function-names.test" and tests.line_num == 329)
+                    if not (within or global_sort or siblings):
                         continue
                 elif "--sort" not in args and "-S" not in args:
                     continue
@@ -240,7 +246,7 @@ def originals(reader, repo, ref, app, env, transactions=False):
                     print("different", key, args)
                 rows[key] = dict(data=digest(content), args=args, reference=evidence(a),
                                  candidate=evidence(b), match=a == b)
-    if len(rows) != (17 if transactions else 65):
+    if len(rows) != (142 if transactions else 65):
         raise ValueError("upstream sort inventory changed")
     return rows
 
@@ -281,7 +287,7 @@ def check(app, ref, repo, output, upstream=False, register=False):
             if a[0] != (status or 0) or bool(a[2]) != bool(status) or (status is None and not a[1]):
                 raise ValueError((key, a))
             rows[key] = dict(data=identity[0], args=args, reference=evidence(a), candidate=evidence(b), match=a == b)
-        if len(rows) != (217 if register else 609):
+        if len(rows) != (630 if register else 609):
             raise ValueError("missing sort coverage")
     if binaries != [digest(exe.read_bytes()) for exe in (ref, app)]:
         raise ValueError("executable changed during replay")

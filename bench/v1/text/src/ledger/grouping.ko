@@ -84,7 +84,7 @@ fun projected(t: Transaction, p: Posting, o: Options, book: Book, matched: Boole
     // A projected header loses the original "=" marker, including
     // an explicit auxiliary date equal to the primary date.
     val aux = postingAux(t,p)
-    val dates = if (aux == "") copyDates(p.inheritedDates) else PostingDates(postingDay(p,false),aux)
+    val dates = if (aux == "") copyOrigin(p.origin) else withDates(p.origin,postingDay(p,false),aux)
     val post = Posting(account,copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
         p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,dates)
     return ReportPost(group,matched,header,post)

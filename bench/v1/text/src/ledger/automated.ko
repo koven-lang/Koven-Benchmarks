@@ -71,7 +71,7 @@ fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options, inout 
 
 fun extendedPost(p: Posting, note: String): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 
 fun generatedCost(p: Posting, value: Amount, o: Options): Amount {
     if (value.symbol != p.units.symbol || p.weight.symbol == value.symbol || p.units.n == 0L) return copyAmount(value)
@@ -80,11 +80,11 @@ fun generatedCost(p: Posting, value: Amount, o: Options): Amount {
     return Amount(paid.symbol.clone(),n,paid.style)
 }
 
-fun sourceDates(p: Posting): PostingDates? {
+fun sourceDates(p: Posting): PostingOrigin? {
     val primary = postingDay(p,false)
     val auxiliary = postingDay(p,true)
     if (primary == "" && auxiliary == "") return null
-    return PostingDates(primary,auxiliary)
+    return PostingOrigin(primary,auxiliary,0,0,"","",0)
 }
 
 fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<String>, line: Int,
@@ -97,7 +97,7 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
         if (raw.startsWith(";")) {
             if (!started) {
                 if (header != "") header = header+"\n"
-                header = header+rest(raw,1).trim()
+                header = header+rest(raw,1)
             }
             continue
         }

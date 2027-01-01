@@ -20,7 +20,8 @@ fun bandKey(t: Transaction, day: String, o: Options, anchor: String): String {
         val id = weekday(integer(cut(day,0,4)),integer(cut(day,5,7)),integer(rest(day,8)))
         return id.toString()
     }
-    if (o.has("--by-payee")) return t.payee.clone()
+    // An anonymous payee has a fresh identity for every transaction.
+    if (o.has("--by-payee") && !o.has("--anon")) return t.payee.clone()
     return right(t.id.toString(),10)
 }
 
@@ -201,7 +202,7 @@ fun orderedBands(keys: MutableList<String>, groups: MutableMap<String,Long>, day
             val kind = before(after(item,"\0"),"\0")
             val symbol = groupSymbol(item)
             val style = book.styles[symbol] ?: unitStyle()
-            order.add(Order(id,posts.size,0,i,mutableListOf()))
+            order.add(Order(id,posts.size,0,i,mutableListOf(),0))
             posts.add(subtotalPost(account,symbol,bandAmount(keys[i],groups),style,kind,o))
             i = i+1
         }
@@ -482,7 +483,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
     borrow val styles = book.styles
     val plot = o.has("--plot-amount") || o.has("--plot-total")
-    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"")
+    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0)
     if (o.has("--dc") && o.has("--collapse") && !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") &&
         !o.has("--subtotal") && !o.has("--format") && !o.has("--display") && !o.has("--amount") && !o.has("--total") &&
         !o.has("--average") && !o.has("--deviation") && !o.has("--percent") && !o.has("--plot-amount") && !o.has("--plot-total")) {
@@ -540,11 +541,13 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
     val sourceOrder = byAccount && !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") &&
         !o.has("--subtotal")
     if (opening && sourceOrder) orderOpeningGroups(&encountered)
+    // Payee subtotals participate in a single amount sort across bands.
+    val payeeAmounts = o.has("--by-payee") && simple && (byAmount || o.opt("--sort") == "-amount")
     val reorder = (o.has("--sort") || o.has("--sort-xacts")) && !opening && quoted.size == 0 &&
-        !o.has("--collapse") && !o.has("--collapse-if-zero") && (byAccount || o.has("interval"))
+        !o.has("--collapse") && !o.has("--collapse-if-zero") && (byAccount || o.has("interval") || payeeAmounts)
     val initialKeys = if (sourceOrder) encountered else sortedGroups(groups,byAmount && !reorder)
     val keys = if (reorder) orderedBands(initialKeys,groups,days,ends,titles,book,o) else initialKeys
-    var last = LastRow(-1,"","")
+    var last = LastRow(-1,"","","","")
     var previous = ""
     var delta: MutableMap<String,Long> = mutableMapOf()
     var nextChange = 0

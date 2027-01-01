@@ -80,7 +80,8 @@ class Options(val command: String, val path: String, var flags: MutableMap<Strin
               var payees: MutableMap<String,String>, var settlements: MutableMap<String,DecimalPrice>,
               var actualLots: MutableMap<String,String>, var namedRates: MutableMap<Int,LotRate>, var pairRates: MutableMap<Int,PairRate>,
               var inheritedLots: MutableMap<Int,Boolean>, var lotValues: MutableMap<String,String>, var lotQuotes: MutableMap<String,String>,
-              var largerUnits: MutableMap<String,Conversion>, var smallerUnits: MutableMap<String,Conversion>) {
+              var largerUnits: MutableMap<String,Conversion>, var smallerUnits: MutableMap<String,Conversion>,
+              var commaFrom: MutableMap<String,Int>) {
     inout fun prepare(names: MutableMap<String,String>, entries: MutableList<Entry>, inout styles: MutableMap<String,Style>): Unit {
         var known = collectLotStyles(entries,styles,wideLotReport(this))
         // A declared precision overrides extra digits on unrelated postings.
@@ -244,7 +245,7 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
     var path = ""
     if (args.size == 2 && (args[0] == "balance" || args[0] == "accounts") && !args[1].startsWith("-")) {
         flags["legacy"] = "true"
-        return Options(op(args[0]),args[1].clone(),flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+        return Options(op(args[0]),args[1].clone(),flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
     }
     var i = 0
     var terms: MutableList<String> = mutableListOf()
@@ -474,7 +475,7 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
         !flags.contains("--total") && !flags.contains("--amount") && !flags.contains("--average") &&
         !flags.contains("--deviation") && !flags.contains("--percent")) flags["lot-total"] = "true"
     if (cmd == "select") cmd = selectReport(&flags)
-    return Options(cmd,path,flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+    return Options(cmd,path,flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
 }
 
 public fun run(args: Array<String>): Result<Unit,IoError> = report(args,false)
@@ -555,7 +556,7 @@ fun report(args: Array<String>, gnu: Boolean): Result<Unit,IoError> {
     if (o.command == "script") return draftScript(&book,o)
     if (o.command == "xact" || o.command == "template") {
         var stock = draftStock(book.entries,o)
-        draft(&book,o,&stock)
+        draft(&book,&o,&stock)
         return stdout.flush()
     }
     if (o.has("--gain")) {

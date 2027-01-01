@@ -9,7 +9,7 @@ fun averageDigits(p: Posting, o: Options): Int {
     val raw = before(tradeText(p.raw)," @")
     val scale = p.units.style.precision
     if (raw.contains(" {")) {
-        val digits = settlementPrice(raw,o).style.precision
+        val digits = settlementPrice(raw,o,p.line).style.precision
         return if (raw.contains(" {{")) digits+scale+6 else digits
     }
     return p.weight.style.precision+scale+6+(if (p.raw.contains(" @@")) 0 else scale)

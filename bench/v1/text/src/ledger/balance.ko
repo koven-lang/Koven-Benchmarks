@@ -427,7 +427,7 @@ fun exchangeSingles(entries: MutableList<Entry>, depth: Int, names: MutableMap<S
             if (!hasTrade(p.raw) && !p.raw.contains(" {")) continue
             val raw = tradeText(p.raw)
             val lot = if (before(raw," @").contains(" {")) costBasis(p,o)
-                      else tradeCost(raw,p.units,"",o.has("--decimal-comma"))
+                      else tradeCost(raw,p.units,"",o.has("--decimal-comma"),null,o.commaFrom,p.line)
             if (!matchesLot(p.units,lot,names,o)) continue
             currencies[lot.symbol.clone()] = 1
             var name = accountPath(p.account,depth)

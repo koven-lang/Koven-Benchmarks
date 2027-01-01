@@ -104,7 +104,7 @@ fun boundAnnotation(lot: Lot, p: Posting, o: Options): Value {
     if (unit.startsWith("=")) unit = rest(unit,1).trim()
     var places = after(raw,".").byteLength()
     if (unit != "" && !unit.startsWith("(")) {
-        val written = decimalLiteral(unit,"",o.has("--decimal-comma"))
+        val written = writtenLiteralAt(unit,o,p.line)
         if (written.symbol == price.text) {
             places = written.style.precision
             if (!explicit || total) {
@@ -249,7 +249,7 @@ fun pricePercent(a: Value, b: Value): Value {
     val n = component(priceTop(fraction),"*","100")
     val raw = priceComponent(n,"/",priceBottom(fraction),2) ?: unsupported("price percentage")
     val signed = if (raw == "0" && n.startsWith("-")) "-0" else raw.clone()
-    return text(priceLabel(signed,"%",Style(2,false,false,false,false)))
+    return text(priceLabel(signed,"%",Style(2,false,false,'\0',false)))
 }
 
 // Do not fold a unitless amount or a different currency into the

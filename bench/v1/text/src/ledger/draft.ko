@@ -147,7 +147,7 @@ fun showDraft(d: Draft, posts: MutableList<DraftLine>): Unit {
         if (p.raw != "") {
             val n = amount(p.raw,"",false)
             var styles: MutableMap<String,Style> = mutableMapOf()
-            styles[n.symbol.clone()] = Style(0,true,false,false,false)
+            styles[n.symbol.clone()] = Style(0,true,false,'\0',false)
             println("  Amount:       "+display(styles,n.symbol,n.n))
         }
         if (p.cost != "") println("  Cost:         "+p.cost)
@@ -393,7 +393,7 @@ fun draftStock(entries: MutableList<Entry>, o: Options): Inventory {
     return stock
 }
 
-fun draft(inout book: Book, o: Options, inout stock: Inventory): Unit {
+fun draft(inout book: Book, inout o: Options, inout stock: Inventory): Unit {
     // A script can set a session option without inserting a transaction.
     if (o.command == "xact" && !o.flags.contains("draft")) return
     val args = split(o.opt("draft"),"\0")
@@ -414,7 +414,7 @@ fun draft(inout book: Book, o: Options, inout stock: Inventory): Unit {
     // and lot splitting before printing or looking up a later draft.
     if (matching(o) || o.has("script-line")) {
         val copied = if (d.posts.size == 0) index else -1
-        lines = bookDraft(&book,o,defaultUnit,title,lines,copied,&stock)
+        lines = bookDraft(&book,&o,defaultUnit,title,lines,copied,&stock)
     }
     println(title)
     for (line in lines) { println(line) }
@@ -445,7 +445,7 @@ fun copiedDraft(e: Entry, styles: MutableMap<String,Style>, o: Options): Mutable
     return posts
 }
 
-fun bookDraft(inout book: Book, o: Options, defaultUnit: String, title: String,
+fun bookDraft(inout book: Book, inout o: Options, defaultUnit: String, title: String,
               lines: MutableList<String>, copied: Int, inout stock: Inventory): MutableList<String> {
     val t = header(title,book.entries.size,"",lines,book.names,o)
     var history: MutableList<Prior> = mutableListOf()
@@ -454,7 +454,7 @@ fun bookDraft(inout book: Book, o: Options, defaultUnit: String, title: String,
     borrow val conversions = book.conversions
     var pool = lotPool()
     var posts = if (copied >= 0) copiedDraft(book.entries[copied],book.styles,o)
-                else transaction(t,lines,defaultUnit,o.has("--decimal-comma"),0,names,o,conversions,
+                else transaction(t,lines,defaultUnit,o.has("--decimal-comma"),0,names,&o,conversions,
                                  &history,&book.styles,&issue,stock,&pool)
     if (matching(o) && !hasExchange(posts)) posts = matchSales(t,posts,stock,o)
     if (issue != "") die(issue)

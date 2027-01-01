@@ -30,7 +30,7 @@ fun isolatedSettlements(book: Book, o: Options, flags: MutableMap<String,String>
         for (p in e.posts) {
             val key = p.weight.symbol.clone()
             if (p.implied || !book.styles.contains("\0wide"+key)) continue
-            val price = wideTrade(p.raw,o)
+            val price = wideTrade(p.raw,o,p.line)
             if (price == null || result.contains(key) || e.posts.size != 2 || !e.posts[1].implied ||
                 e.posts[1].units.symbol != key || p.virtual || p.units.n%1000000000L != 0L) unsupported("unit price settlement")
             for (q in book.rates) {
@@ -72,9 +72,9 @@ fun settlementText(costs: MutableMap<String,DecimalPrice>, o: Options, key: Stri
     return prefix+number.toString()+"."+fraction
 }
 
-fun exactLot(raw: String, o: Options): DecimalPrice? {
+fun exactLot(raw: String, o: Options, line: Int): DecimalPrice? {
     if (o.settlements.size == 0 && !wideLotReport(o)) return null
-    return wideTrade(raw,o)
+    return wideTrade(raw,o,line)
 }
 
 fun compoundCorrection(symbols: MutableList<String>, sums: MutableMap<String,Long>, costs: MutableMap<String,DecimalPrice>, adjusted: String): Boolean {

@@ -5,7 +5,7 @@ import koven.text.*
 // Braced amounts supply a quantity without declaring display conventions.
 fun evalUnit(unit: String, env: MutableMap<String,Value>): Style {
     val key = "\0unit"+unit
-    return if (env.contains(key)) resolve(env,key).style else Style(0,true,false,false,false)
+    return if (env.contains(key)) resolve(env,key).style else Style(0,true,false,'\0',false)
 }
 
 fun evalLiteral(s: String, braced: Boolean, inout env: MutableMap<String,Value>): Value {
@@ -17,7 +17,7 @@ fun evalLiteral(s: String, braced: Boolean, inout env: MutableMap<String,Value>)
     val scale = if (old.precision > t.precision) old.precision else t.precision
     val space = old.spaced || t.spaced || (t.prefix && s.contains(" -"))
     val style = Style(scale,old.prefix && t.prefix,space,
-        old.grouped || t.grouped,old.comma || t.comma)
+        grouping(old,t),old.comma || t.comma)
     val v = Value(1,a.symbol.clone(),a.n,style)
     env["\0unit"+a.symbol] = dup(v)
     return v

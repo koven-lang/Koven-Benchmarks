@@ -11,7 +11,7 @@ fun cutoff(o: Options): String {
 }
 
 fun quantity(n: Long, symbol: String, styles: MutableMap<String,Style>): Amount {
-    val style = styles[symbol] ?: Style(0,true,false,false,false)
+    val style = styles[symbol] ?: Style(0,true,false,'\0',false)
     return Amount(symbol.clone(),n,style)
 }
 
@@ -43,7 +43,7 @@ fun route(a: Amount, target: String, day: String, book: Book, rates: MutableList
     if (a.symbol == "s" && (target == "h" || target == "m")) {
         val hours = target == "h"
         val scale = if (hours) 3600L else 60L
-        val style = book.styles[target] ?: Style(if (hours) 2 else 1,false,false,false,false)
+        val style = book.styles[target] ?: Style(if (hours) 2 else 1,false,false,'\0',false)
         return Amount(target.clone(),divide(a.n,scale*1000000000L),style)
     }
     // A C reduction deferred for precision must still precede every P
@@ -163,9 +163,9 @@ fun costBasis(p: Posting, o: Options): Amount {
     var value = if (total) rest(text,1) else text.clone()
     if (value.startsWith("=")) value = rest(value,1).trim()
     if (value == "") return copyAmount(p.weight)
-    val rate = preciseAnnotation(p.raw,o)
+    val rate = preciseAnnotation(p.raw,o,costLine(p))
     if (rate != null) return Amount(rate.symbol.clone(),applyRatio(p.units.n,rate.n,rate.basis),priceStyle(o.lotStyles,rate.symbol))
-    val price = amount(value,"",o.has("--decimal-comma"))
+    val price = writtenAmountAt(value,"",o,costLine(p))
     val n = if (total) (if (p.units.n < 0L) -price.n else price.n) else multiply(p.units.n,price.n)
     return Amount(price.symbol.clone(),n,price.style)
 }
@@ -251,6 +251,10 @@ fun declaredValue(a: Amount, target: String, day: String, book: Book, o: Options
 fun marketValue(a: Amount, day: String, book: Book): Amount {
     val src = canonicalName(book.names,"commodity",a.symbol)
     if (a.symbol != src || book.names.contains(code("no-market",src))) return copyAmount(a)
+    // An explicit default commodity selects the destination even if
+    // the newest quote is in a different currency.
+    val preferred = get(book.names,"default-commodity")
+    if (preferred != "") return convert(a,preferred,day,book)
     val to = marketTarget(src,day,book.rates)
     if (to == "") return copyAmount(a)
     return convert(a,to,day,book)
@@ -340,7 +344,7 @@ fun pricePosting(t: Transaction, p: Posting, day: String, book: Book, o: Options
             var env = initial(o)
             env["date"] = calendar(day)
             env["amount"] = valOf(p.units)
-            val q = if (valueLiteral(formula)) valOf(amount(formula,"",false)) else evalExpression(formula,&env,0)
+            val q = if (valueLiteral(formula)) valOf(styledAmount(formula,"",false,book.styles)) else evalExpression(formula,&env,0)
             if (q.kind != 1) unsupported("valuation expression")
             if (q.text != p.units.symbol) a = Amount(q.text.clone(),multiply(q.n,p.units.n),q.style)
         }
@@ -353,7 +357,7 @@ fun pricePosting(t: Transaction, p: Posting, day: String, book: Book, o: Options
     val n = if (use && !rawCsv && !registerGain(o) && !registerQuote(o) && !multiExchange(o) && !o.has("--plopen") && !historicalRegister(o) && !o.settlements.contains(a.symbol) && !unitConversion(p.units,a,book.styles) && o.command != "bal" && a.symbol != p.units.symbol &&
         (roundedRegister(o) || (!o.has("--unround") && !o.has("--no-rounding")))) rounded(a.n,displayStyle.precision) else a.n
     return Posting(p.account.clone(),copyAmount(p.units),Amount(a.symbol.clone(),n,displayStyle),p.note.clone(),
-        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Options): Long {
@@ -386,7 +390,7 @@ fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Opti
 }
 
 fun withWeight(p: Posting, own paid: Amount): Posting {
-    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 // With -H, -V and -X apply market twice: first at the posting
@@ -563,7 +567,7 @@ fun roundedRegister(o: Options): Boolean =
 fun registerQuote(o: Options): Boolean {
     if (roundedRegister(o)) return false
     if (o.has("--exchange")) return registerExchange(o)
-    return o.has("--market") && !o.has("--price") && !showLots(o) && !o.has("--sort") && plainRegister(o)
+    return o.has("--market") && !o.has("--price") && !showLots(o) && plainRegister(o)
 }
 
 fun singleTarget(goal: String): Boolean =
@@ -736,7 +740,9 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     if (!registerQuote(o) || o.has("--collapse") || o.has("--price") || o.has("--dc") || o.has("--no-revalued") ||
         projects(o,book.rewrites) || repeating(o)) return false
     if (zeroPricePosting(book,o)) return true
-    if (!registerExchange(o)) return false
+    // Synthetic market rows belong between sorted source postings.
+    // A grouped register still consumes chronological quote events.
+    if (!registerExchange(o)) return !o.has("--depth") && (o.has("--sort") || o.has("--sort-xacts"))
     if (o.has("--sort") || o.has("--market")) return true
     if (crossExchange(book,o)) return true
     var prior = ""

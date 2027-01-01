@@ -30,6 +30,18 @@ fun anonymousReport(command: String, flags: MutableMap<String,String>): Unit {
         }
         return
     }
+    if (command == "reg" && flags.contains("--by-payee")) {
+        val order = get(flags,"--sort")
+        if (order != "amount" && order != "-amount") unsupported("anonymous register order")
+        if (format != "%(display_amount)\\n" && format != "%(amount)\\n" && format != "%t\\n")
+            unsupported("anonymous register format")
+        for ((key,value) in flags) {
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--format" &&
+                key != "--now" && key != "position-date" && key != "--by-payee" && key != "--sort")
+                unsupported("anonymous register option")
+        }
+        return
+    }
     if (command != "bal" || format == "") unsupported("anonymous balance format")
     if (!format.startsWith("%/") && !flags.contains("--sort")) unsupported("anonymous balance order")
     for ((key,value) in flags) {

@@ -72,7 +72,7 @@ fun printedPosition(t: Transaction, p: Posting, styles: MutableMap<String,Style>
     // The written total belongs to this posting, not the pooled unit lot.
     // Use the currency's minimum scale without rounding away extra digits.
     if (units.contains(" {{") && units.contains("}}")) {
-        val price = settlementPrice(units,o)
+        val price = settlementPrice(units,o,p.line)
         val shown = quoteAmount(price,o)
         val fixed = before(after(units," {{"),"}}").trim().startsWith("=")
         if (units.contains(" ((")) return original.clone()

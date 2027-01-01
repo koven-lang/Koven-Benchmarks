@@ -5,15 +5,15 @@ import pattern.segment
 
 class Transaction(val id: Int, val date: String, val effective: String, val marker: String,
                   val code: String, val payee: String, val note: String, val header: String)
-class PostingDates(val primary: String, val auxiliary: String)
+class PostingOrigin(val primary: String, val auxiliary: String, val xact: Int, val account: Int, val context: String, val note: String, val costLine: Int)
 
-fun copyDates(dates: PostingDates?): PostingDates? =
-    if (dates == null) null else PostingDates(dates.primary.clone(),dates.auxiliary.clone())
+fun copyOrigin(dates: PostingOrigin?): PostingOrigin? =
+    if (dates == null) null else PostingOrigin(dates.primary.clone(),dates.auxiliary.clone(),dates.xact,dates.account,dates.context.clone(),dates.note.clone(),dates.costLine)
 
 class Posting(val account: String, val units: Amount, val weight: Amount, val note: String,
               val raw: String, val marker: String, val virtual: Boolean, val implied: Boolean, val original: String, val line: Int, val generated: Boolean, val separateNote: Boolean,
-              val inheritedDates: PostingDates?)
-class Entry(val transaction: Transaction, val posts: MutableList<Posting>)
+              var origin: PostingOrigin?)
+class Entry(val transaction: Transaction, var posts: MutableList<Posting>)
 class Book(var entries: MutableList<Entry>, var styles: MutableMap<String,Style>, val rates: MutableList<Quote>, val cycles: MutableList<Schedule>, val names: MutableMap<String,String>,
            val rewrites: MutableList<Rewrite>, val lines: Array<String>, val values: MutableMap<String,Amount>, val conversions: MutableMap<String,Conversion>)
 
@@ -77,17 +77,18 @@ fun separator(s: String): Int {
     return a
 }
 
-fun tradeCost(raw: String, a: Amount, defaultUnit: String, comma: Boolean): Amount {
+fun tradeCost(raw: String, a: Amount, defaultUnit: String, comma: Boolean, styles: MutableMap<String,Style>?,
+              marks: MutableMap<String,Int>?, line: Int): Amount {
     val total = raw.contains(" @@")
     val text = if (total) after(raw," @@") else after(raw," @")
-    val b = amount(before(before(before(text," =")," {")," ["),defaultUnit,comma)
+    val b = readAmount(before(before(before(text," =")," {")," ["),defaultUnit,comma,styles,marks,line)
     val weight = if (!total) multiply(a.n,b.n) else if (a.n < 0L) -b.n else b.n
     return Amount(b.symbol.clone(),weight,b.style)
 }
 
 // The settlement commodity supplies the scale, never the unit price.
 // Only materialize the product in billionths, just as multiply does.
-fun wideTrade(raw: String, o: Options): DecimalPrice? {
+fun wideTrade(raw: String, o: Options, line: Int): DecimalPrice? {
     val lots = wideLotReport(o)
     if (!lots && (o.command != "reg" || !o.has("--historical") || hasDetails(raw))) return null
     val input = if (lots) tradeText(raw) else raw.clone()
@@ -95,7 +96,7 @@ fun wideTrade(raw: String, o: Options): DecimalPrice? {
     val trade = after(input," @").trim()
     val text = if (wideLotReport(o) && trade.startsWith("=")) rest(trade,1).trim() else trade.clone()
     if (text.startsWith("(") || text.startsWith("=")) return null
-    val rate = decimalLiteral(text,"",o.has("--decimal-comma"))
+    val rate = writtenLiteralAt(text,o,line)
     if (rate.basis == 1000000000L) return null
     if (rate.n <= 0L || rate.symbol == "") unsupported("unit price")
     return rate
@@ -119,7 +120,12 @@ fun posting(key: String, original: String, at: Int, input: String, marker: Strin
     }
     val base = before(before(raw," =")," @").trim()
     val value = before(before(before(base," {")," [")," (").trim()
-    val parsed = amount(value,defaultUnit,comma)
+    val parsed = styledAmount(value,defaultUnit,comma,styles)
+    // Inferred counter-postings, prices, costs and bare numbers can
+    // change display precision without declaring a decimal separator.
+    val inputStyle = "\0input-style"+parsed.symbol
+    if (parsed.symbol != "" && parsed.style.comma && !styles.contains(inputStyle))
+        styles[inputStyle] = parsed.style
     var a = canonicalAmount(parsed,names)
     val time = a.symbol == "m" || a.symbol == "h"
     if (time) {
@@ -144,19 +150,19 @@ fun posting(key: String, original: String, at: Int, input: String, marker: Strin
         var rawCost = if (fixed) rest(text,1) else text.clone()
         if (rawCost.startsWith("=")) rawCost = rest(rawCost,1).trim()
         if (rawCost == "") unsupported("lot without price")
-        val rate = preciseAnnotation(base,o)
+        val rate = preciseAnnotation(base,o,at)
         if (rate != null) {
             val style = priceStyle(styles,rate.symbol)
             cost = Amount(rate.symbol.clone(),applyRatio(a.n,rate.n,rate.basis),style)
         } else {
-            val b = amount(rawCost,defaultUnit,comma)
+            val b = styledAmount(rawCost,defaultUnit,comma,styles)
             val paid = if (fixed) (if (a.n < 0L) -b.n else b.n) else multiply(a.n,b.n)
             cost = Amount(b.symbol.clone(),paid,b.style)
         }
     }
     if (raw.contains(" @")) {
-        val rate = wideTrade(input,o)
-        if (rate == null) cost = tradeCost(raw,a,defaultUnit,comma)
+        val rate = wideTrade(input,o,at)
+        if (rate == null) cost = tradeCost(raw,a,defaultUnit,comma,styles,null,at)
         else if (wideLotReport(o)) {
             // Multiply at the written precision before entering the balance accumulator.
             val style = styles[rate.symbol] ?: unitStyle()
@@ -191,7 +197,7 @@ fun posting(key: String, original: String, at: Int, input: String, marker: Strin
 
 fun implicit(p: Posting, unit: String, n: Long, style: Style): Posting {
     return Posting(p.account.clone(),Amount(unit.clone(),n,style),Amount(unit.clone(),n,style),
-        p.note.clone(),"",p.marker.clone(),p.virtual,true,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.note.clone(),"",p.marker.clone(),p.virtual,true,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun splitMemo(raw: String): Int {
@@ -211,7 +217,7 @@ fun splitMemo(raw: String): Int {
 }
 
 fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String, comma: Boolean,
-                no: Int, names: MutableMap<String,String>, o: Options, conversions: MutableMap<String,Conversion>, inout history: MutableList<Prior>,
+                no: Int, names: MutableMap<String,String>, inout o: Options, conversions: MutableMap<String,Conversion>, inout history: MutableList<Prior>,
                 inout styles: MutableMap<String,Style>, inout issue: String, stock: Inventory, inout pool: LotPool): MutableList<Posting> {
     var posts: MutableList<Posting> = mutableListOf()
     var balances: MutableMap<String,Long> = mutableMapOf()
@@ -271,6 +277,8 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
         // A virtual cost can be the only currency declaration of its inferred offset.
         if (matching(o) && key.startsWith("[") && hasTrade(p.raw) && !styles.contains(p.weight.symbol))
             styles[p.weight.symbol.clone()] = priceStyle(styles,p.weight.symbol)
+        // Subsequent lots can be priced before this transaction balances.
+        if (!p.implied && p.units.style.comma) recordMark(p.units,p.line,styles,&o.commaFrom)
         record(t,p,o,&history)
         // An explicit zero can balance its group. A parenthesized posting cannot.
         if (!p.implied) {
@@ -432,6 +440,13 @@ fun allAmountsMissing(posts: MutableList<Posting>): Boolean {
 
 fun journalClock(o: Options): String = if (o.has("--now")) o.opt("--now") else "2030/06/15"
 
+// A later display style must not change the meaning of a written lot.
+fun recordMark(a: Amount, line: Int, styles: MutableMap<String,Style>, inout marks: MutableMap<String,Int>): Unit {
+    if (a.symbol == "" || marks.contains(a.symbol)) return
+    val mark = styles["\0input-style"+a.symbol] ?: unitStyle()
+    if (mark.comma) marks[a.symbol.clone()] = line
+}
+
 fun journal(text: String, inout o: Options): Book {
     var styles: MutableMap<String,Style> = mutableMapOf()
     var entries: MutableList<Entry> = mutableListOf()
@@ -513,7 +528,7 @@ fun journal(text: String, inout o: Options): Book {
                 body.add(lines[i].trim())
                 i = i+1
             }
-            val periodic = scheduleRule(line,first,body,defaultUnit,names,o,&styles)
+            val periodic = scheduleRule(line,first,body,defaultUnit,names,&o,&styles)
             if (!validGroups(periodic.posts,0,periodic.posts,styles,o,lines,Location(first,i),Location(0,0))) {
                 errors = errors+1
                 continue
@@ -556,14 +571,12 @@ fun journal(text: String, inout o: Options): Book {
         }
         if (line.startsWith("format ")) {
             val style = amount(rest(line,7),"",comma)
-            remember(&styles,style.symbol,style.style)
-            remember(&styles,"\0quote"+style.symbol,style.style)
+            declareStyle(style.symbol,style.style,&styles,&o,i)
             continue
         }
         if (line.startsWith("D ")) {
             val format = amount(rest(line,2),"",comma)
-            remember(&styles,format.symbol,format.style)
-            remember(&styles,"\0quote"+format.symbol,format.style)
+            declareStyle(format.symbol,format.style,&styles,&o,i)
             // D declares the display style just like a commodity format.
             // Keep each posting's exact quantity for accumulation and CSV.
             // A default time format does not replace the built-in conversion to seconds.
@@ -619,7 +632,7 @@ fun journal(text: String, inout o: Options): Book {
             i = i+1
         }
         if (!digit(chars[0])) {
-            declaration(line,content,comma,&names,&styles)
+            declaration(line,content,comma,&names,&styles,&o,i)
             if (line.startsWith("commodity ") && names.contains("default-commodity")) defaultUnit = get(names,"default-commodity")
             continue
         }
@@ -630,7 +643,7 @@ fun journal(text: String, inout o: Options): Book {
         val span = Location(no,i)
         val begin = history.size
         var issue = ""
-        var posts = transaction(t,content,defaultUnit,comma,no,names,o,conversions,&history,&styles,&issue,stock,&pool)
+        var posts = transaction(t,content,defaultUnit,comma,no,names,&o,conversions,&history,&styles,&issue,stock,&pool)
         if (o.has("--permissive")) {
             var amount = 0L
             val real = assignmentIndex(posts,false,styles,&amount)
@@ -756,6 +769,7 @@ fun journal(text: String, inout o: Options): Book {
         val finish = Stamp(now,0,"","","",i,false)
         charge(start,finish,o,names,&entries,&history)
     }
+    if (needsOrigin(o)) indexJournal(&entries,o,lines)
     // A posting may be filtered out or renamed for a report. Its journal
     // account still separates a single visible child from its parent.
     if (o.command == "bal" && !o.has("--flat")) {
@@ -775,7 +789,7 @@ fun journal(text: String, inout o: Options): Book {
     if (requested == "s") styles["\0converteds"] = unitStyle()
     if (requested == "h" || requested == "m") {
         val precision = if (requested == "h") 2 else 1
-        remember(&styles,requested,Style(precision,false,false,false,false))
+        remember(&styles,requested,Style(precision,false,false,'\0',false))
     }
     val values = commodityValues(names,&styles)
     if (!wantPrices(o)) return Book(entries,styles,prices,cycles,names,rewrites,lines,values,conversions)

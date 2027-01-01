@@ -100,8 +100,8 @@ fun conversionLine(raw: String, inout o: Options, inout prices: MutableList<Quot
                    inout conversions: MutableMap<String,Conversion>, inout scales: MutableMap<String,Int>): Unit {
     val text = before(raw,";").trim()
     if (!text.contains("=")) unsupported("commodity conversion")
-    val source = amount(before(text,"=").trim(),"",o.has("--decimal-comma"))
-    val target = amount(after(text,"=").trim(),"",o.has("--decimal-comma"))
+    val source = styledAmount(before(text,"=").trim(),"",o.has("--decimal-comma"),styles)
+    val target = styledAmount(after(text,"=").trim(),"",o.has("--decimal-comma"),styles)
     if (source.n <= 0L || target.n <= 0L || source.symbol == "" || target.symbol == "" ||
         source.symbol == target.symbol) unsupported("commodity conversion")
     if (unitLotReport(o)) {
@@ -163,7 +163,7 @@ fun reducePosting(p: Posting, conversions: MutableMap<String,Conversion>, o: Opt
     val a = reduceAmount(p.units,conversions,unitLotReport(o))
     val weight = if (cost) copyAmount(p.weight) else copyAmount(a)
     return Posting(p.account.clone(),a,weight,p.note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun reduceAmount(input: Amount, conversions: MutableMap<String,Conversion>, exact: Boolean): Amount {
@@ -198,7 +198,7 @@ fun priceLine(raw: String, o: Options, inout prices: MutableList<Quote>, inout s
     val quote = rest(s,source.byteLength()).trim()
     // A basket expression does not establish a single currency style.
     if (!wantPrices(o) && quote.startsWith("(")) return
-    val cost = amount(quote,"",o.has("--decimal-comma"))
+    val cost = styledAmount(quote,"",o.has("--decimal-comma"),styles)
     // A P directive supplies precision, not a posting's prefix or spacing.
     val key = "\0quote"+cost.symbol
     val old = priceStyle(styles,key)
@@ -315,7 +315,7 @@ fun inferredPrices(t: Transaction, posts: MutableList<Posting>, o: Options, inou
         val seq = prices.size
         // A transfer must not see a trade quote before its posting date.
         val day = if (projectedBalance(o)) postDate(t,p,o) else t.date.clone()
-        val rate = wideTrade(p.raw,o)
+        val rate = wideTrade(p.raw,o,p.line)
         if (rate != null) {
             // Ledger publishes the rate at the settlement commodity's
             // precision plus eight. Round once from the written digits.
@@ -395,7 +395,7 @@ fun normalizePrices(prices: MutableList<Quote>, names: MutableMap<String,String>
         ordered.add(Quote(q.day.clone(),q.clock.clone(),src,dst,q.rate,q.basis,q.precision,q.seq,q.explicit,q.directed))
     }
     for ((unit,precision) in digits) {
-        val prior = styles[unit] ?: Style(0,true,false,false,false)
+        val prior = styles[unit] ?: Style(0,true,false,'\0',false)
         if (!styles.contains(unit) || (prior.precision == 0 && !prior.prefix && prior.spaced && precision > 0 && !names.contains(code("format",unit)))) {
             styles[unit.clone()] = Style(precision,prior.prefix,prior.spaced,prior.grouped,prior.comma)
         }
@@ -403,7 +403,7 @@ fun normalizePrices(prices: MutableList<Quote>, names: MutableMap<String,String>
     // An inverse quote can introduce a currency seen only as a
     // price source. It has no declared digits or separator.
     for (q in ordered) {
-        if (!styles.contains(q.source)) styles[q.source.clone()] = Style(0,true,false,false,false)
+        if (!styles.contains(q.source)) styles[q.source.clone()] = Style(0,true,false,'\0',false)
     }
     // Gain registers take the last price written for the same pair and
     // timestamp. A trade can replace an earlier P directive or vice versa.
@@ -441,7 +441,7 @@ fun priceReportKey(q: Quote, o: Options): String {
 
 fun priceLineText(q: Quote, styles: MutableMap<String,Style>, o: Options): String {
     val key = q.target.clone()
-    val style = styles[key] ?: Style(q.precision,true,false,false,false)
+    val style = styles[key] ?: Style(q.precision,true,false,'\0',false)
     val rate = conversionPrice(1000000000L,q,true)
     val number = decimal(rate,style.precision,style.grouped,style.comma)
     val space = if (style.spaced) " " else ""

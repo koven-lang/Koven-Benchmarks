@@ -93,7 +93,7 @@ fun saleLeg(p: Posting, quantity: Long, suffix: String, cost: Long): Posting {
         } else raw = raw+marker+after(text," @").trim()
     }
     return Posting(p.account.clone(),units,weight,p.note.clone(),raw,p.marker.clone(),p.virtual,p.implied,
-        p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun sell(t: Transaction, p: Posting, stock: Inventory, inout pending: Inventory,

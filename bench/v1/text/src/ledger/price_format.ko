@@ -40,10 +40,10 @@ fun priceDigits(key: String, inout units: MutableMap<String,Style>): Unit {
         val symbol = if (leading) segment(a,prefix,left) else segment(a,right,suffix)
         if (symbol == "" || evalOperator(symbol) != "") continue
         val spaced = if (leading) left != quantity else right != i
-        val old = units[symbol] ?: Style(0,true,false,false,false)
+        val old = units[symbol] ?: Style(0,true,false,'\0',false)
         val digits = if (i-point > old.precision) i-point else old.precision
         if (digits > 4096) unsupported("price display precision")
-        units[symbol] = Style(digits,old.prefix && leading,old.spaced || spaced,false,false)
+        units[symbol] = Style(digits,old.prefix && leading,old.spaced || spaced,'\0',false)
     }
 }
 

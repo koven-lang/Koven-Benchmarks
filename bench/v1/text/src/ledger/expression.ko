@@ -390,8 +390,19 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     }
     if (s == "should_bold") {
         if (!env.contains("\0bold-if")) return flagValue(false)
+        // Only a lookup on the active evaluation path is recursive.
+        if (env.contains("\0active-bold")) {
+            if (env.contains("\0row-context")) {
+                val context = resolve(env,"\0row-context")
+                reportEvalError(context.text)
+            }
+            die("Expression recursion depth exceeded (257)")
+        }
         val condition = resolve(env,"\0bold-if")
-        return evalExpression(condition.text,&env,depth+1)
+        env["\0active-bold"] = flagValue(true)
+        val answer = evalExpression(condition.text,&env,depth+1)
+        val _ = env.remove("\0active-bold")
+        return answer
     }
     if (standardColor(s) != "") return text(s)
     val standalone = env.contains("\0eval")
@@ -564,11 +575,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (standalone && a[0] == '"' && digit(a[a.size-1])) return evalLiteral(s,false,&env)
     if (a[0] == '"' || a[0] == '\'') return text(literal(s))
     if (a[0] == '/' && s.endsWith("/")) return Value(5,cut(s,1,s.byteLength()-1),0L,unitStyle())
-    if (a[0] == '[' && s.endsWith("]")) {
-        val now = if (env.contains("today")) resolve(env,"today") else calendar("2030/06/15")
-        val range = dayRange(cut(s,1,s.byteLength()-1),now.text)
-        return calendar(range.start)
-    }
+    if (a[0] == '[' && s.endsWith("]")) return bracketedDate(s,env)
     if (a[0] == '{' && s.endsWith("}")) {
         val raw = cut(s,1,s.byteLength()-1)
         return if (standalone) evalLiteral(raw,true,&env) else valOf(amount(raw,"",false))
@@ -810,23 +817,56 @@ fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Va
         return stripEvalLot(x,env)
     if (name == "scrub" || name == "strip" || name == "unround" || name == "to_balance" || name == "to_amount") return dup(x)
     if (name == "has_tag" || name == "tagged" || name == "tag" || name == "meta") {
-        val note = resolve(env,"note")
-        return tagValue(note.text,x,y,name == "tag" || name == "meta",env.contains("\0fold"))
+        val note = resolve(env,if (env.contains("\0tags")) "\0tags" else "note")
+        return tagValue(note.text,x,y,name == "tag" || name == "meta",env)
     }
     unsupported("function "+name)
 }
 
-fun tagValue(note: String, key: Value, value: Value, lookup: Boolean, fold: Boolean): Value {
-    val re = reportMask(key.text,key.kind != 5,fold)
-    for (line in note.lines()) {
-        val k = before(line,":")
-        val v = after(line,":").trim()
-        if (accepts(re,k) || (line.startsWith(":") && accepts(re,line))) {
-            if (lookup) return text(v)
-            if (value.kind == 0) return flagValue(true)
-            val expected = reportMask(value.text,value.kind != 5,fold)
-            if (accepts(expected,v)) return flagValue(true)
+fun bracketedDate(s: String, env: MutableMap<String,Value>): Value {
+    val now = if (env.contains("today")) resolve(env,"today") else calendar("2030/06/15")
+    val range = dayRange(cut(s,1,s.byteLength()-1),now.text)
+    return calendar(range.start)
+}
+
+fun matchesTag(mask: ReportMask, name: String, literal: Boolean): Boolean {
+    if (name == "") return false
+    val source = if (mask.fold) foldMask(name) else name.clone()
+    return find(mask.pattern,source.toCharArray(),0,literal,false).start >= 0
+}
+
+fun tagValue(note: String, key: Value, value: Value, lookup: Boolean, env: MutableMap<String,Value>): Value {
+    val fold = env.contains("\0fold")
+    val literal = key.kind != 5
+    val re = reportMask(key.text,literal,fold)
+    for (row in note.lines()) {
+        if (!row.contains(":")) continue
+        var line = row.trim()
+        while (line.startsWith(";")) { line = rest(line,1).trim() }
+        var head = before(before(line," "),"\t")
+        while (head.byteLength() == 1) {
+            line = rest(line,1).trim()
+            head = before(before(line," "),"\t")
         }
+        // Only a leading Key: or Key:: owns the rest of the line.
+        // A date directive can precede a series of valueless :tags:.
+        if (head.startsWith(":") || !head.endsWith(":")) {
+            if (value.kind != 0) continue
+            for (word in split(replaceText(line,"\t"," ")," ")) {
+                if (!word.startsWith(":") || !word.endsWith(":")) continue
+                for (tag in split(word,":")) {
+                    if (matchesTag(re,tag,literal)) return if (lookup) nothing() else flagValue(true)
+                }
+            }
+            continue
+        }
+        if (!matchesTag(re,before(head,":"),literal)) continue
+        if (!lookup && value.kind == 0) return flagValue(true)
+        val raw = rest(line,head.byteLength()).trim()
+        val field = if (head.endsWith("::") && raw.startsWith("[") && raw.endsWith("]"))
+            bracketedDate(raw,env) else text(after(line,":").trim())
+        if (value.kind != 0 && !accepts(reportMask(value.text,value.kind != 5,fold),stringOf(field))) continue
+        return if (lookup) field else flagValue(true)
     }
     return if (lookup) nothing() else flagValue(false)
 }
@@ -886,6 +926,10 @@ fun bindingsAt(t: Transaction, p: Posting, o: Options, day: String): MutableMap<
     env["b"] = valOf(p.weight)
     env["d"] = calendar(day)
     env["commodity"] = Value(6,p.units.symbol.clone(),0L,unitStyle())
+    if (o.command == "reg") {
+        bindOrigin(p,&env)
+        bindCount(1,&env)
+    }
     env["beg_line"] = num(p.line.toLong()*1000000000L)
     env["end_line"] = num(p.line.toLong()*1000000000L)
     env["filename"] = text(o.path)

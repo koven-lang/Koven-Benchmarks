@@ -3,9 +3,9 @@ import koven.text.*
 import koven.time.systemNow
 import koven.algorithms.*
 
-class LastRow(var transaction: Int, var day: String, var payee: String)
-class OrderKey(val text: String, val n: Long, val sign: Int, val predicate: Boolean)
-class Order(val id: Int, val index: Int, val run: Int, val sequence: Int, val keys: MutableList<OrderKey>)
+class LastRow(var transaction: Int, var day: String, var payee: String, var tags: String, var context: String)
+class OrderKey(val text: String, val n: Long, val sign: Int, val predicate: Boolean, val numeric: Boolean)
+class Order(val id: Int, val index: Int, val run: Int, val sequence: Int, val keys: MutableList<OrderKey>, val contextLine: Int)
 
 fun ordering(x: Order, y: Order): Int {
     if (x.run != y.run) return x.run-y.run
@@ -34,8 +34,12 @@ fun compareOne(a: OrderKey, b: OrderKey): Int {
         die("Cannot compare a boolean to an integer")
     }
     val sign = a.sign
-    if (a.text < b.text) return -sign
-    if (a.text > b.text) return sign
+    // Ledger compares an uncommoditized number with a priced quantity
+    // by value. A null exchange key and an empty string are not numbers.
+    if (!a.numeric || !b.numeric || (a.text != "" && b.text != "")) {
+        if (a.text < b.text) return -sign
+        if (a.text > b.text) return sign
+    }
     if (a.n < b.n) return -sign
     if (a.n > b.n) return sign
     return 0
@@ -63,7 +67,7 @@ fun collectOrder(t: Transaction, posts: MutableList<Posting>, o: Options,
         if (!selected(t,p,o) || (p.units.n == 0L && !o.has("--empty") && !o.has("--amount"))) continue
         if (o.has("--exchange") && fixedHolding(p.raw) && p.weight.n == 0L &&
             !o.has("--empty") && !o.has("--amount")) continue
-        order.add(Order(t.id,index,0,order.size,mutableListOf()))
+        order.add(Order(t.id,index,0,order.size,mutableListOf(),0))
     }
 }
 
@@ -83,25 +87,45 @@ fun singleOrder(order: MutableList<Order>, i: Int, run: Int): Boolean =
 fun transactionSort(o: Options): String =
     if (o.has("--sort")) o.opt("--sort")+","+o.opt("--sort-xacts") else o.opt("--sort-xacts")
 
+// A local sort flushes when the first selected posting of the next
+// transaction arrives, before that transaction is itself sorted.
+fun nextLine(entries: MutableList<Entry>, order: MutableList<Order>, start: Int): Int {
+    var i = start+1
+    while (i < order.size && order[i].id == order[start].id) { i = i+1 }
+    if (i == order.size) return 0
+    return entries[order[i].id].posts[order[i].index].line
+}
+
+// A global sort and the final local group flush after input has ended.
+// Selection still uses the current posting's original bindings.
+fun bindSortContext(o: Options, context: String, inout env: MutableMap<String,Value>): Unit {
+    if (!o.has("--sort") && !o.has("--sort-xacts")) return
+    if (context == "") { val _ = env.remove("\0row-context") }
+    else env["\0row-context"] = text(context)
+}
+
 fun sortPostings(entries: MutableList<Entry>, book: Book, o: Options, within: Boolean, expr: String, inout order: MutableList<Order>): Unit {
     if (order.size < 2) return
     val sorts = expressions(expr)
     var sorted = true
+    var contextLine = 0
     var i = 0
     while (i < order.size) {
         val id = order[i].id
         val index = order[i].index
         val run = sortRun(order,i,within)
+        if (within && run == i && !o.has("--sort") && (o.has("--bold-if") || o.has("--amount")))
+            contextLine = nextLine(entries,order,i)
         val keys: MutableList<OrderKey> = if (within && singleOrder(order,i,run)) mutableListOf()
-                   else postingOrderKeys(entries[id].transaction,entries[id].posts[index],sorts,book,o)
-        order[i] = Order(id,index,run,i,keys)
+                   else postingOrderKeys(entries[id].transaction,entries[id].posts[index],sorts,book,o,contextLine)
+        order[i] = Order(id,index,run,i,keys,contextLine)
         if (i > run && ordering(order[i],order[i-1]) < 0) sorted = false
         i = i+1
     }
     if (!sorted) order.sortWith { x, y -> ordering(x,y) }
 }
 
-fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, book: Book, o: Options): MutableList<OrderKey> {
+fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, book: Book, o: Options, contextLine: Int): MutableList<OrderKey> {
     var keys: MutableList<OrderKey> = mutableListOf()
     for (part in sorts) {
         val raw = part.trim()
@@ -110,9 +134,9 @@ fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, boo
         // it belongs to the comparison's left operand.
         val sign = if (raw.startsWith("-") && scanExpression(raw.toCharArray(),"",false).at < 0) -1 else 1
         val term = if (sign == -1) rest(raw,1) else raw.clone()
-        if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign,false))
-        else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign,false))
-        else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign,false))
+        if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign,false,false))
+        else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign,false,false))
+        else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign,false,false))
         else {
             var env = bindings(t,p,o)
             // Sorting precedes running totals. Both posting getters fall
@@ -120,6 +144,7 @@ fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, boo
             env["total"] = resolve(env,"amount")
             env["O"] = resolve(env,"amount")
             if (o.has("--exchange")) env["display_amount"] = valOf(p.weight)
+            bindSortContext(o,if (contextLine == 0) "" else postingContext(o,contextLine,book.lines),&env)
             checkSortName(term,env,false)
             val v = evalExpression(term,&env,0)
             // An amount expression can scale the posting while retaining
@@ -135,9 +160,9 @@ fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, boo
                 if (converted.symbol == base.symbol && !target.contains(",") &&
                     !target.contains(":") && !target.contains("=") &&
                     canonicalName(book.names,"commodity",exchangeTarget(target)) != canonicalName(book.names,"commodity",base.symbol)) {
-                    keys.add(OrderKey("",0L,sign,false))
-                } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign,false))
-            } else keys.add(OrderKey(v.text.clone(),v.n,sign,v.kind == 4))
+                    keys.add(OrderKey("",0L,sign,false,false))
+                } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign,false,true))
+            } else keys.add(OrderKey(v.text.clone(),v.n,sign,v.kind == 4,v.kind == 1))
         }
     }
     return keys
@@ -159,7 +184,7 @@ fun advance(inout sums: MutableMap<String,Long>, inout units: MutableList<String
 // history used for rounding is independent of this output window.
 class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int, var count: Int, var started: Boolean,
                      var lot: String, var zeroLot: Boolean, var lotUnits: MutableList<String>, var annotated: Boolean,
-                     var title: String) {
+                     var title: String, var ordinal: Int, var quotes: Int) {
     // Empty groups have no heading or separator. Print at the first row
     // that has passed the display predicate and the transaction window.
     inout fun beginRow(): Unit {
@@ -184,17 +209,25 @@ class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int
 fun positionCost(p: Posting, o: Options): Amount {
     val raw = tradeText(p.raw)
     if (before(raw," @").contains(" {")) return costBasis(p,o)
-    if (hasTrade(p.raw)) return tradeCost(raw,p.units,"",o.has("--decimal-comma"))
+    if (hasTrade(p.raw)) return tradeCost(raw,p.units,"",o.has("--decimal-comma"),null,o.commaFrom,p.line)
     return copyAmount(p.units)
 }
 
 fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, o: Options, inout window: RegisterWindow,
                   inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>, inout last: LastRow): Unit {
+    // The last selected posting supplies metadata even if display
+    // hides it. Intermediate quotes must not replace that source.
+    if (t.header != "revaluation" && (o.has("--market") || o.has("--exchange"))) last.tags = p.note.clone()
     val switched = quoteSwitch(t,p)
     // Keep the holding for later prices even when its current value
     // is zero. A change of denomination still has a nonzero raw amount.
     if (!switched && (o.has("--exchange") || o.has("--market")) && p.weight.n == 0L &&
         p.units.symbol != p.weight.symbol && !o.has("--empty") && !o.has("--amount")) return
+    // A price adjustment belongs to its own synthetic account, and
+    // never advances the running index of the selected journal postings.
+    if (t.header == "revaluation") window.quotes = window.quotes+1
+    else window.ordinal = window.ordinal+1
+    val position = RegisterPosition(if (t.header == "revaluation") 0 else window.ordinal,window.quotes)
     var a = if (switched) Amount("",0L,unitStyle()) else unit(p,o)
     val totalAmount = o.opt("--amount") == "total"
     if (totalAmount) {
@@ -202,7 +235,8 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         val previous = sums[key] ?: 0L
         if (previous != 0L) a = Amount(a.symbol.clone(),previous,a.style)
     } else if (o.has("--amount")) {
-        var env = bindings(t,p,o)
+        var env = registerBindings(t,p,o,position,last)
+        env["\0amount-context"] = if (env.contains("\0row-context")) resolve(env,"\0row-context") else text("")
         val v = evalExpression(o.opt("--amount"),&env,0)
         if (v.kind != 1) unsupported("non-numeric amount")
         // Opening rows already carry the requested lot fields, with
@@ -356,7 +390,7 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     val checkBold = o.has("--bold-if") && !o.has("--format") && !o.has("--plot-total") && !o.has("--plot-amount")
     var bold = false
     if (o.has("--display") || o.has("--total") || checkBold) {
-        var env = bindings(t,p,o)
+        var env = registerBindings(t,p,o,position,last)
         val n = sums[code("",symbol)] ?: 0L
         env["total"] = if (switched && p.weight.n == 0L && sum == "0") valOf(p.weight)
             else if (switched) totalField("",sums,symbols,styles,o)
@@ -402,7 +436,7 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         val total = if (scaled && (symbols.size == 1 || scalar)) scaledTotal(symbol,running,scale)
             else if (cash && symbols.size == 1) paymentValue(symbol,running,scale,places)
             else if (scalar) paymentValue(symbol,running,fmt,places) else nothing()
-        printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed,rawMoney,rawSum,payment,total))
+        printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed,rawMoney,rawSum,payment,total,position,last))
     }
     else if (o.has("--plot-total") || o.has("--plot-amount")) {
         val total = if (o.has("--plot-total") && (!computed || registerExchange(o) || switched))
@@ -877,12 +911,12 @@ fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: Str
         var scratch: MutableMap<String,Long> = mutableMapOf()
         var units: MutableList<String> = mutableListOf()
         copyOpening(sums,symbols,&scratch,&units)
-        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"")
+        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0)
         if (aggregate) grouped(entries,book,o,&count,&scratch,&units)
         else registerPass(entries,order,book,o,&count,&scratch,&units)
         size = count.count
     }
-    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone())
+    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0)
     if (aggregate) grouped(entries,book,o,&window,&sums,&symbols)
     else registerPass(entries,order,book,o,&window,&sums,&symbols)
     return window.title == ""
@@ -975,7 +1009,7 @@ fun registerChanges(first: String, last: String, open: MutableMap<String,Long>, 
 fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: Book,
                  o: Options, inout window: RegisterWindow,
                  inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
-    var last = LastRow(-1,"","")
+    var last = LastRow(-1,"","","","")
     val quote = registerQuote(o)
     var change: MutableMap<String,Long> = mutableMapOf()
     var keys: MutableList<String> = mutableListOf()
@@ -992,6 +1026,10 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
         if (end && (!ordered || prior == "" || prior >= cutoff(o))) break
         val id = if (end) 0 else order[i].id
         val index = if (end) 0 else order[i].index
+        if (!end && o.has("--sort-xacts") && i == order[i].run) {
+            val line = order[i].contextLine
+            last.context = if (line == 0) "" else postingContext(o,line,book.lines)
+        }
         i = i+1
         if (registerGain(o) && entries[id].transaction.header == "revaluation") {
             if (index == 0) renderGain(entries[id],book.styles,o,&window,&sums,&symbols,&last)

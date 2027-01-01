@@ -11,7 +11,7 @@ fun budgeting(o: Options): Boolean = o.command == "budget" || o.has("--budget") 
 fun repeating(o: Options): Boolean = budgeting(o) || o.has("--forecast") || o.has("--forecast-while")
 
 fun scheduleRule(header: String, no: Int, body: MutableList<String>, defaultUnit: String,
-                 names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Schedule {
+                 names: MutableMap<String,String>, inout o: Options, inout styles: MutableMap<String,Style>): Schedule {
     var range: MutableMap<String,String> = mutableMapOf()
     val spec = rest(before(header,";"),1).trim()
     range["--period"] = if (spec == "") "monthly" else spec.clone()
@@ -30,7 +30,7 @@ fun scheduleRule(header: String, no: Int, body: MutableList<String>, defaultUnit
     var issue = ""
     var conversions: MutableMap<String,Conversion> = mutableMapOf()
     var pool = lotPool()
-    val posts = transaction(t,body,defaultUnit,o.has("--decimal-comma"),no,names,o,conversions,&history,&styles,&issue,inventory(),&pool)
+    val posts = transaction(t,body,defaultUnit,o.has("--decimal-comma"),no,names,&o,conversions,&history,&styles,&issue,inventory(),&pool)
     if (issue != "") die(issue)
     return Schedule(kind,step,get(range,"--begin"),get(range,"--end"),posts)
 }
@@ -54,7 +54,7 @@ fun postAs(p: Posting, account: String, reverse: Boolean): Posting {
     val amount = Amount(p.units.symbol.clone(),n,p.units.style)
     val cost = Amount(p.weight.symbol.clone(),m,p.weight.style)
     return Posting(account.clone(),amount,cost,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,
-        p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
+        p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun budgetActual(t: Transaction, posts: MutableList<Posting>, o: Options, plans: MutableMap<String,Boolean>,

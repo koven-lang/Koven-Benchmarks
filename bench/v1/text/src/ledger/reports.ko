@@ -36,7 +36,7 @@ fun noteDay(note: String, effective: Boolean): String {
 // Keep inherited dates separate from the note exposed by reports and tags.
 fun postingDay(p: Posting, auxiliary: Boolean): String {
     val ownDay = noteDay(p.note,auxiliary)
-    borrow val source = p.inheritedDates
+    borrow val source = p.origin
     if (ownDay != "" || source == null) return ownDay
     return if (auxiliary) source.auxiliary.clone() else source.primary.clone()
 }

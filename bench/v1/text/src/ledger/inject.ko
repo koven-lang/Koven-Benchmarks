@@ -38,11 +38,11 @@ fun injectedPosting(t: Transaction, p: Posting, local: Boolean, tag: String, raw
         remember(&styles,symbol,v.style)
         val units = Amount(symbol,v.n,v.style)
         return Posting(account,copyAmount(units),units,p.note.clone(),stringOf(v),
-            p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote,copyDates(p.inheritedDates))
+            p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote,copyOrigin(p.origin))
     }
     val a = posting(tag,tag,p.line,raw,p.marker,p.note,p.separateNote,"",o.has("--decimal-comma"),names,&styles,o)
     return Posting(account,copyAmount(a.units),copyAmount(a.weight),p.note.clone(),raw.clone(),
-        p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote,copyDates(p.inheritedDates))
+        p.marker.clone(),p.virtual,false,tag.clone(),p.line,true,p.separateNote,copyOrigin(p.origin))
 }
 
 fun injectionHeader(t: Transaction, p: Posting, id: Int, o: Options): Transaction {

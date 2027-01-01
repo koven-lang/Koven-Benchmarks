@@ -1,0 +1,85 @@
+package ledger
+import koven.text.*
+
+// A posting keeps its journal positions even after selecting, sorting or
+// projecting it. Different generated postings can share a source line.
+fun needsOrigin(o: Options): Boolean {
+    if (o.command != "reg") return false
+    if (o.has("--bold-if") || o.has("--amount") || readsNote(o)) return true
+    for ((key,v) in o.flags) {
+        if (v.contains("xact_id") || v.contains("account_id")) return true
+    }
+    return false
+}
+
+fun withDates(origin: PostingOrigin?, own primary: String, own auxiliary: String): PostingOrigin {
+    if (origin == null) return PostingOrigin(primary,auxiliary,0,0,"","",0)
+    return PostingOrigin(primary,auxiliary,origin.xact,origin.account,origin.context.clone(),origin.note.clone(),origin.costLine)
+}
+
+fun readsNote(o: Options): Boolean {
+    val fmt = o.opt("--format")
+    return fmt.contains("note") || fmt.contains("N")
+}
+
+// Keep the exact spaces after each semicolon for display. The journal's
+// normalized memo also contains transaction metadata used by filtering.
+fun sourceNote(p: Posting, lines: Array<String>): String {
+    if (p.line < 1 || p.line > lines.size || p.generated) return p.note.clone()
+    val raw = lines[p.line-1].trim()
+    val at = splitMemo(raw)
+    var note = if (at < 0) "" else rest(raw,at+1)
+    var i = p.line
+    while (i < lines.size && lines[i].trim().startsWith(";")) {
+        if (note != "") note = note+"\n"
+        note = note+rest(lines[i].trim(),1)
+        i = i+1
+    }
+    // Deferred notes from an automatic rule have no text at this line.
+    if (note == "") return p.note.clone()
+    return note
+}
+
+fun indexedOrigin(p: Posting, xact: Int, account: Int, own context: String, own note: String): PostingOrigin {
+    borrow val prior = p.origin
+    if (prior == null) return PostingOrigin("","",xact,account,context,note,0)
+    return PostingOrigin(prior.primary.clone(),prior.auxiliary.clone(),xact,account,context,note,prior.costLine)
+}
+
+fun assignPosition(inout p: Posting, position: Int, inout accounts: MutableMap<String,Int>, o: Options, lines: Array<String>): Unit {
+    val n = (accounts[p.account] ?: 0)+1
+    accounts[p.account.clone()] = n
+    val context = if (o.has("--bold-if") || o.has("--amount")) postingContext(o,p.line,lines) else ""
+    val note = if (readsNote(o)) sourceNote(p,lines) else ""
+    val info = indexedOrigin(p,position,n,context,note)
+    p.origin = info
+}
+
+fun indexEntry(inout entry: Entry, inout accounts: MutableMap<String,Int>, o: Options, lines: Array<String>): Unit {
+    var i = 0
+    while (i < entry.posts.size) {
+        assignPosition(&entry.posts[i],i+1,&accounts,o,lines)
+        i = i+1
+    }
+}
+
+fun indexJournal(inout entries: MutableList<Entry>, o: Options, lines: Array<String>): Unit {
+    var accounts: MutableMap<String,Int> = mutableMapOf()
+    var i = 0
+    while (i < entries.size) {
+        indexEntry(&entries[i],&accounts,o,lines)
+        i = i+1
+    }
+}
+
+fun bindCount(n: Int, inout env: MutableMap<String,Value>): Unit {
+    for (key in arrayOf("count","index","n","N")) { env[key.clone()] = num(n.toLong()*1000000000L) }
+}
+
+fun bindOrigin(p: Posting, inout env: MutableMap<String,Value>): Unit {
+    borrow val info = p.origin
+    if (info == null || info.xact == 0) return
+    env["xact_id"] = num(info.xact.toLong()*1000000000L)
+    env["account_id"] = num(info.account.toLong()*1000000000L)
+    if (info.context != "") env["\0row-context"] = text(info.context)
+}

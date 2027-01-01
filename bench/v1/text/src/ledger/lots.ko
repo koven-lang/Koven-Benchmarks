@@ -7,12 +7,27 @@ import koven.algorithms.*
 fun transferLot(p: Posting, source: Posting): Posting =
     lotOffset(p,source,source.units.n,source.weight.n,p.generated)
 
+// The balancing row owns its memo and position, but its copied
+// price was written on the source row, possibly before a decimal mark.
+fun costLine(p: Posting): Int {
+    borrow val info = p.origin
+    return if (info == null || info.costLine == 0) p.line else info.costLine
+}
+
+fun lotOrigin(p: Posting, source: Posting): PostingOrigin? {
+    if (!hasDetails(source.raw)) return copyOrigin(p.origin)
+    borrow val info = p.origin
+    val line = costLine(source)
+    if (info == null) return PostingOrigin("","",0,0,"","",line)
+    return PostingOrigin(info.primary.clone(),info.auxiliary.clone(),info.xact,info.account,info.context.clone(),info.note.clone(),line)
+}
+
 fun lotOffset(p: Posting, source: Posting, quantity: Long, weight: Long, generated: Boolean): Posting {
     val units = Amount(source.units.symbol.clone(),-quantity,source.units.style)
     val cost = Amount(source.weight.symbol.clone(),-weight,source.weight.style)
     val raw = if (hasDetails(source.raw)) source.raw.clone() else ""
     return Posting(p.account.clone(),units,cost,p.note.clone(),raw,p.marker.clone(),p.virtual,true,
-        p.original.clone(),p.line,generated,p.separateNote,copyDates(p.inheritedDates))
+        p.original.clone(),p.line,generated,p.separateNote,lotOrigin(p,source))
 }
 
 // Without a trade the balancing components are the original commodities,
@@ -134,7 +149,7 @@ fun showLots(o: Options): Boolean =
 
 // Lot quotes have their own precision. Only explicit quantities of the
 // price commodity establish a minimum scale, never the spelling of a cost.
-fun priceStyle(styles: MutableMap<String,Style>, key: String): Style = styles[key] ?: Style(0,true,false,false,false)
+fun priceStyle(styles: MutableMap<String,Style>, key: String): Style = styles[key] ?: Style(0,true,false,'\0',false)
 
 fun quoteAmount(a: Amount, o: Options): Amount {
     val key = a.symbol.clone()
@@ -142,15 +157,15 @@ fun quoteAmount(a: Amount, o: Options): Amount {
     return Amount(key,a.n,style)
 }
 
-fun settlementPrice(trade: String, o: Options): Amount {
+fun settlementPrice(trade: String, o: Options, line: Int): Amount {
     var text = before(after(trade," {"),"}").trim()
     if (text.startsWith("{")) text = rest(text,1).trim()
     if (text.startsWith("=")) text = rest(text,1).trim()
-    return amount(text,"",o.has("--decimal-comma"))
+    return writtenAmountAt(text,"",o,line)
 }
 
 fun tradeLotValue(p: Posting, trade: String, o: Options): Amount {
-    val price = settlementPrice(trade,o)
+    val price = settlementPrice(trade,o,p.line)
     val n = if (!trade.contains(" {{")) multiply(p.weight.n,price.n)
         else if (!trade.startsWith("@")) multiply(p.units.n,price.n)
         else if (p.weight.n < 0L) -price.n else price.n
@@ -191,7 +206,7 @@ fun settlementCost(p: Posting, o: Options): Amount {
     if (trade.contains(" {")) {
         var raw = before(after(trade," {"),"}").trim()
         if (raw.startsWith("{")) raw = rest(raw,1).trim()
-        if (raw != "" && amount(raw,"",o.has("--decimal-comma")).symbol == basis.symbol) return basis
+        if (raw != "" && writtenAmountAt(raw,"",o,p.line).symbol == basis.symbol) return basis
     }
     return copyAmount(p.weight)
 }
@@ -239,7 +254,7 @@ fun settlementStyle(posts: MutableList<Posting>, missing: Int, unit: String, n: 
 fun counterStyle(source: Posting, unit: String, n: Long, fallback: Style): Style {
     if (!hasTrade(source.raw) || source.weight.symbol != unit) return fallback
     val precision = if (n%1000000000L == 0L) 0 else source.weight.style.precision
-    return Style(precision,true,false,false,false)
+    return Style(precision,true,false,'\0',false)
 }
 
 fun registerStyle(p: Posting, o: Options): Style = lotStyleOr(o.lotStyles,p.units.symbol,p.units.style)
@@ -258,13 +273,13 @@ fun unitLotRate(cost: Long, units: Long, places: Int): Long {
 }
 
 // Typed prices are exact. Never use a truncated amount as a lookup key.
-fun preciseAnnotation(raw: String, o: Options): DecimalPrice? {
+fun preciseAnnotation(raw: String, o: Options, line: Int): DecimalPrice? {
     if (!wideLotReport(o) || !raw.contains(" {") || raw.contains(" {{")) return null
     val units = before(tradeText(raw)," @")
     var text = before(after(units," {"),"}").trim()
     if (text.startsWith("=")) text = rest(text,1).trim()
     if (text.byteLength() < 11 || text.startsWith("(")) return null
-    val price = decimalLiteral(text,"",o.has("--decimal-comma"))
+    val price = writtenLiteralAt(text,o,line)
     if (price.basis == 1000000000L || price.n < 0L || price.symbol == "") return null
     return price
 }
@@ -328,12 +343,12 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
         val unit = if (total) rest(body,1).trim() else body.clone()
         fixed = unit.startsWith("=")
         if (unit != "") {
-            val wide = if (explicit) preciseAnnotation(p.raw,o) else exactLot(p.raw,o)
+            val wide = if (explicit) preciseAnnotation(p.raw,o,costLine(p)) else exactLot(p.raw,o,costLine(p))
             var cost = Amount("",0L,unitStyle())
             // Dividing a commodity-free lot total by its quantity retains
             // the quantity's denomination. A bare unit price stays unitless.
             val unitDefault = if (explicit && total) p.units.symbol.clone() else ""
-            if (wide == null) cost = quoteAmount(amount(unit,unitDefault,o.has("--decimal-comma")),o)
+            if (wide == null) cost = quoteAmount(writtenAmountAt(unit,unitDefault,o,costLine(p)),o)
             else {
                 val style = priceStyle(o.lotStyles,wide.symbol)
                 if (explicit) {
@@ -379,7 +394,7 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
                 }
             }
             if (!total && o.largerUnits.contains(p.units.symbol) && p.units.n != 0L) {
-                val written = amount(before(before(before(before(raw," @")," {")," [")," ("),"",o.has("--decimal-comma"))
+                val written = writtenAmountAt(before(before(before(before(raw," @")," {")," [")," ("),"",o,p.line)
                 if (written.n != 0L && abs(written.n) != abs(p.units.n)) {
                     if (extra != "") unsupported("wide converted price")
                     n = exactUnitPrice(n,abs(written.n),abs(p.units.n))
