@@ -23,7 +23,7 @@ jobs:
       run:
         shell: bash
     env:
-      COMPILER_REV: d9f7e20e57932f2c7feab3e3c88f3b6407df5e8a
+      COMPILER_REV: 89e1a41450f4b8f1930df0631617004b4b1e56ea
       HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE_REV: ${{ github.event.pull_request.base.sha }}
       SOURCE_REV: ${{ github.sha }}
@@ -81,7 +81,7 @@ jobs:
       - name: File operands and partial writes
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh cat
-      - name: sbase sort keys and representative rows
+      - name: sbase sort keys and tsort stream order
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh sort
       - name: Kilo PTY sessions

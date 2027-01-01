@@ -67,7 +67,10 @@ cat)
     ;;
 sort)
     prepare_sbase
-    make -C "$up/sbase" CC=clang CFLAGS=-O2 sort
+    make -C "$up/sbase" CC=clang CFLAGS=-O2 sort tsort
+    "$CLI" build "$p/tsort.ko" -o "$WORK/tsort"
+    sha256sum "$up/sbase/tsort" "$WORK/tsort" > "$EVIDENCE/tsort.sha256"
+    python3 -B "$p/tsort_stream_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort.txt"
     clang -std=c11 -Wall -Wextra -Werror -I "$up/sbase" "$d/sort_representative.c" -o "$WORK/host-sort"
     "$CLI" build --project "$p/text/project.toml" --entry linesort.run -o "$WORK/sort"
     sha256sum "$up/sbase/sort" "$WORK/host-sort" "$WORK/sort" > "$EVIDENCE/sort.sha256"
@@ -78,7 +81,7 @@ sort)
 ledger)
     python3 -B "$p/ledger_ratio_checks.py" "$CLI" | tee "$EVIDENCE/arithmetic.txt"
     bash scripts/build_references.sh ledger
-    "$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$WORK/ledger"
+    "$CLI" build --project "$p/text/project.toml" --entry ledger.runLinux -o "$WORK/ledger"
     sha256sum "$WORK/ledger" >> "$EVIDENCE/ledger.sha256"
     args=("$WORK/ledger" "$up/bin/ledger" "$up/ledger")
     python3 -B "$p/ledger_price_checks.py" --totals "${args[@]}" "$EVIDENCE/ledger_totals.json"
@@ -89,6 +92,7 @@ ledger)
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"
+    python3 -B "$p/ledger_balance_sort.py" --register "${args[@]}" "$EVIDENCE/ledger_register.json"
     mkdir -p "$WORK/previous"
     "$CLI" build --project "$previous/text/project.toml" --entry ledger.run -o "$WORK/previous/ledger"
     python3 -B "$d/record_costs.py" "$p" "$up" "$WORK/previous" "$WORK" "$WORK/ledger-costs" --ledger-prices
