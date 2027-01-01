@@ -2,7 +2,7 @@
 from pathlib import Path
 from awk_input_checks import invoke
 from hashlib import sha256
-import json, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile
 
 SIZE = 67108865
 FIRST = b'one\ntwo\n'
@@ -34,6 +34,8 @@ def trial(exe, args, source, root):
             (work/'loop').symlink_to('loop')
             before = None
         p = subprocess.run([exe,*args],input=b'stdin\n',capture_output=True,cwd=work,timeout=8)
+        if args[1] == 'loop' and os.readlink(work/'loop') != 'loop':
+            raise ValueError("loop link changed after failed input")
         after = snapshot(path) if before else None
         if p.returncode < 0:
             raise ValueError((exe,args,p))
@@ -52,7 +54,7 @@ def run(ref, app, report):
                               or reference['before'] != reference['after']):
                 raise ValueError(reference)
             actual = trial(app, args, source, report.parent)
-            message = b'file is larger than maxBytes\n' if name == 'large' else b'file operation failed\n'
+            message = b'file is larger than maxBytes\n' if name == 'large' else b'too many levels of symbolic links\n'
             protected = (actual['exit'] == 1 and not actual['stdout'] and actual['stderr'] == message.hex()
                          and actual['before'] == actual['after'])
             rows.append(dict(args=args, source=source, reference=reference, candidate=actual, protected=protected))

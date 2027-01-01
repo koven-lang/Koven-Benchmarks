@@ -18,8 +18,16 @@ def trial(exe, kind, source, root, run=subprocess.run):
         out.write_bytes(b'old\n')
         target = work/'blocked'
         path = target.name
-        if kind == 'loop':
+        if kind in ('loop', 'loop-slash'):
             target.symlink_to(path)
+            if kind == 'loop-slash':
+                path += '/sub/'
+        elif kind in ('file-parent', 'missing-parent'):
+            # Both links look identical to a caller that only checks the
+            # visible parent. The failed sink knows which lookup failed.
+            if kind == 'file-parent':
+                (work/'parent').write_bytes(b'keep')
+            target.symlink_to('parent/child')
         elif kind == 'long':
             path = 'x'*300
         elif kind in ('readonly', 'link'):
@@ -38,6 +46,15 @@ def trial(exe, kind, source, root, run=subprocess.run):
         finally:
             if kind in ('dir', 'no-access', 'no-write'):
                 target.chmod(0o700)
+        if kind in ('file-parent', 'missing-parent'):
+            if os.readlink(target) != 'parent/child':
+                raise ValueError("link changed")
+            if kind == 'file-parent' and (work/'parent').read_bytes() != b'keep':
+                raise ValueError("parent changed")
+            if kind == 'missing-parent' and os.path.lexists(work/'parent'):
+                raise ValueError("unexpected output parent")
+        if kind in ('loop', 'loop-slash') and os.readlink(target) != target.name:
+            raise ValueError("loop link changed")
         if kind == 'link' and (not target.is_symlink() or os.readlink(target) != 'original'):
             raise ValueError('symbolic link replaced')
         if kind in ('readonly', 'link') and target.read_bytes() != b'prior\n':
@@ -67,7 +84,7 @@ def alias_reads(exe, alias, root):
 
 def run(ref, app, report):
     rows = []
-    cases = ['loop', 'long']
+    cases = ['loop', 'loop-slash', 'long', 'file-parent', 'missing-parent']
     if os.geteuid() != 0:
         cases += ['dir', 'no-access', 'no-write', 'readonly']
     else:
@@ -83,6 +100,8 @@ def run(ref, app, report):
             raise ValueError((kind,reference))
         protected = (candidate['exit'] == 1 and not candidate['stdout'] and bool(candidate['stderr'])
                      and candidate['out'] == reference['out'])
+        if kind in ('file-parent', 'missing-parent', 'loop-slash'):
+            protected = protected and candidate == reference
         rows.append(dict(kind=kind, test=test, reference=reference, candidate=candidate, protected=protected))
     for alias in ('link', 'd/../f', './f'):
         reference, candidate = [alias_reads(exe, alias, report.parent) for exe in (ref,app)]

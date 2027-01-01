@@ -1,7 +1,6 @@
 package goawk
 import koven.io.*
 import koven.text.*
-import pattern.segment
 
 // One open file description per literal AWK stream name. The first
 // redirection selects truncate or append until close, even for aliases.
@@ -54,25 +53,11 @@ fun runtimeUnsupported(vm: Machine, reason: String): Nothing {
     unsupported(reason)
 }
 
-// NotFound merges ENOTDIR and ENOENT. Resolve each prefix with stat
-// after the failed open, without reading a parent or normalizing "..".
+// A symlink can hide the failing component from a second path lookup.
 fun openReason(path: String, error: IoError, darwin: Boolean): String {
-    if (error.kind == IoErrorKind.NotFound) {
-        val a = path.toCharArray()
-        var end = a.size
-        while (end > 0) {
-            end = end-1
-            if (end == 0 || a[end] != '/') continue
-            val parent = File.metadata(segment(a,0,end))
-            if (parent is Ok) {
-                if (parent.success.kind != DirectoryEntryKind.Directory) return "not a directory"
-                break
-            }
-            if (parent.error.kind != IoErrorKind.NotFound) break
-        }
-        return "no such file or directory"
-    }
-    if (error.kind == IoErrorKind.Other) {
+    if (error.reason == IoErrorReason.NotADirectory) return "not a directory"
+    if (error.kind == IoErrorKind.NotFound) return "no such file or directory"
+    if (error.kind == IoErrorKind.Other && error.reason == IoErrorReason.Unspecified) {
         if (!darwin && path.endsWith("/")) return "is a directory"
         val entry = File.metadata(path)
         if (entry is Ok && entry.success.kind == DirectoryEntryKind.Directory) return "is a directory"
