@@ -94,6 +94,15 @@ def socket_eof(exe):
         return descriptor_input(exe, reader)
 
 
+def positioned_input(exe):
+    # Ignore the prefix at fd 0's inherited offset. The first 64 KiB read
+    # ends one byte into a three-byte separator between the two spellings.
+    with tempfile.TemporaryFile() as source:
+        source.write(b"ignored " + b" " * 65534 + b"A\xe2\x80\x80a")
+        source.seek(len(b"ignored "))
+        return descriptor_input(exe, source)
+
+
 def open_pipe(exe, data):
     # Do not send EOF until the scanner has had time to report its error.
     with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -222,6 +231,7 @@ def check(args):
         for name, probe, expected in (
             ("write-only pipe", write_only, (1, b"", b"read /dev/stdin: bad file descriptor\n")),
             ("readable socket EOF", socket_eof, (0, b"", b"")),
+            ("file offset and split separator", positioned_input, (0, b"a 2\n", b"")),
         ):
             if probe(ref) != expected:
                 raise ValueError(("unexpected Go descriptor result", name))
