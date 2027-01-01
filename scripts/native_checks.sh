@@ -118,7 +118,8 @@ ledger)
     python3 -B "$p/ledger_price_checks.py" --amounts "${args[@]}" "$EVIDENCE/ledger_amounts.json"
     python3 -B "$p/ledger_price_checks.py" --range "${args[@]}" "$EVIDENCE/ledger_range.json"
     python3 -B "$p/ledger_price_checks.py" --lot-limits "${args[@]}" "$EVIDENCE/ledger_lot_limits.json"
-    for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory ledger_cash_checks ledger_balance_sort; do
+    for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory ledger_cash_checks ledger_balance_sort \
+                ledger_market_checks ledger_plot_checks; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"
@@ -210,7 +211,8 @@ jq)
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
     ref="$up/bin/jq"
     sha256sum "$ref" "$WORK/jq" > "$EVIDENCE/jq.sha256"
-    for check in jq_atom_checks jq_line_checks jq_loop_checks jq_parameter_checks jq_error_checks jq_literals jq_diagnostics; do
+    for check in jq_atom_checks jq_line_checks jq_loop_checks jq_parameter_checks \
+                 jq_consumer_checks jq_interpolation_checks jq_demand_checks jq_error_checks jq_literals jq_diagnostics; do
         python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
     done
     python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"
