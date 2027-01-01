@@ -112,18 +112,15 @@ fun dispatch(listener: TcpListener, tasks: MutableList<Sender<Request>>, replies
                     if (accepted == limit) event("Shutting down.")
                 }
                 is Err -> {
-                    val reason = connection.error
-                    if (!timeout(reason)) exitProcess(3)
+                    if (!timeout(connection.error)) exitProcess(3)
                 }
             }
         }
         var pending = false
         var i = 0
         while (i < peers.size) {
-            var peer = peers.removeAt(0)
-            peer.poll(tasks)
-            if (!peer.submitted) pending = true
-            peers.add(peer)
+            peers[i].poll(tasks)
+            if (!peers[i].submitted) pending = true
             i = i+1
         }
         // No tryReceive. A FIFO marker bounds draining while accept/read still need a turn.
