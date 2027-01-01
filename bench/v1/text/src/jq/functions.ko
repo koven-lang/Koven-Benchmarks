@@ -46,38 +46,6 @@ fun destructure(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, env: I
     syntaxError("Invalid destructuring pattern")
 }
 
-fun fold(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var out = empty()
-    val starts = eval(t,arg(n,0),&p,x,env)
-    if (halted(p) || starts.size == 0) return empty()
-    // Only emitted values can trigger an update. Failed aggregates may
-    // leave a provisional value behind when evaluated directly.
-    val values = generatedValues(t,n.a,&p,x,env)
-    // A failed update precedes any later error from the input stream.
-    val pending = suspendPending(&p)
-    for (init in starts) {
-        var acc = init
-        for (v in values) {
-            val local = destructure(t,n.b,&p,v,env)
-            val updated = eval(t,arg(n,1),&p,acc,local)
-            if (updated.size == 0) acc = 0
-            for (z in updated) {
-                acc = z
-                if (n.kind == "foreach") {
-                    if (argc(n) == 3) append(&out,eval(t,arg(n,2),&p,z,local))
-                    else out.add(z)
-                }
-            }
-            if (halted(p)) break
-        }
-        if (!halted(p)) restorePending(&p,pending)
-        if (halted(p)) break
-        // Commit this result only after its entire source has succeeded.
-        if (n.kind == "reduce") out.add(acc)
-    }
-    return out
-}
-
 fun bindBody(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, value: Int, env: Int): MutableList<Int> {
     if (kindAt(t,n.b) != "alt") {
         val local = destructure(t,n.b,&p,value,env)
@@ -126,54 +94,21 @@ fun binding(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
         val local = p.bind(env,signature(n.name,argc(n)),-1,id,env)
         return eval(t,n.b,&p,x,local)
     }
-    if (n.kind == "reduce" || n.kind == "foreach") return fold(t,n,&p,x,env)
     unsupported(n.kind)
-}
-
-fun valueParameter(t: MutableList<Node>, def: Int): Boolean =
-    nameAt(t,argAt(t,def,0)).startsWith("$")
-
-// def f($x) evaluates its argument on entry for $x. The bare x/0
-// remains a closure that runs against its invocation site's input.
-fun captureParameter(t: MutableList<Node>, inout p: Pool, slot: Int, def: Int, i: Int,
-                     code: Int, env: Int): Int {
-    val filter = parameterFilter(nameAt(t,argAt(t,def,i)))
-    return p.bind(slot,filter,-2,code,env)
-}
-
-fun scopes(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, slot: Int): MutableList<Int> {
-    var result = one(slot)
-    val def = p.function(slot)
-    var i = 0
-    while (i < argc(n)) {
-        val param = nameAt(t,argAt(t,def,i))
-        val code = arg(n,i)
-        var next = empty()
-        if (param.startsWith("$")) {
-            val vals = eval(t,code,&p,x,env)
-            for (local in result) {
-                val filter = captureParameter(t,&p,local,def,i,code,env)
-                for (v in vals) { next.add(p.bind(filter,param.clone(),v,-1,-1)) }
-            }
-        } else {
-            for (local in result) { next.add(p.bind(local,signature(param,0),-2,code,env)) }
-        }
-        result = next
-        i = i+1
-    }
-    return result
 }
 
 fun call(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
     var slot = p.lookup(env,signature(n.name,argc(n)))
     if (slot >= 0 && p.value(slot) == -3) slot = p.closure(slot)
-    // A single value parameter consumes inputs between body invocations.
-    // Use the same producer as raw output, without rejecting NUL strings.
-    // produce also resolves shadowing before dispatching first or limit.
-    val bounded = (n.name == "limit" && argc(n) == 2) || (n.name == "first" && argc(n) == 1)
-    if (bounded || (slot < 0 && argc(n) == 1 && argumentStream(n.name)) ||
-        (slot >= 0 && p.value(slot) != -2 && argc(n) == 1 &&
-        valueParameter(t,p.function(slot)))) {
+    // A value argument can interleave later arguments and the body with
+    // each input. Use the same producer for eager consumers and raw output.
+    val bounded = ((n.name == "limit" || n.name == "nth") && argc(n) == 2) ||
+        ((n.name == "first" || n.name == "last") && argc(n) == 1) || quantifier(n.name)
+    if (n.name == "fromstream" || n.name == "truncate_stream" || n.name == "walk" ||
+        n.name == "JOIN" || n.name == "INDEX" || n.name == "pick" ||
+        keyedOrder(n.name) || bounded || looping(n.name) || n.name == "repeat" || n.name == "range" ||
+        operandCall(n.name,argc(n)) || (slot < 0 && argc(n) == 1 && argumentStream(n.name)) ||
+        (slot >= 0 && p.value(slot) != -2 && argc(n) > 0)) {
         return generatedValues(t,id,&p,x,env)
     }
     if (slot < 0) return builtin(t,n,&p,x,env)
@@ -182,9 +117,5 @@ fun call(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int
         val captured = p.closure(slot)
         return eval(t,code,&p,x,captured)
     }
-    var out = empty()
-    for (local in scopes(t,n,&p,x,env,slot)) {
-        append(&out,eval(t,left(t,code),&p,x,local))
-    }
-    return out
+    return eval(t,left(t,code),&p,x,slot)
 }

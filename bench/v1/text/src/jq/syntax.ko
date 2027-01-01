@@ -105,7 +105,18 @@ fun textNode(inout p: Parser, format: String): Int {
             parts.add(item)
         }
     }
+    if (p.issue != "") return 0
     if (parts.size == 1) return parts[0]
+    // format/1 can be a lexical generator. Use an ordinary pipeline so
+    // its output, errors and cancellation follow the same rules.
+    val chars = format.toCharArray()
+    val spec = p.atom("str",segment(chars,1,chars.size))
+    val render = p.many("call","format",-1,-1,one(spec))
+    var i = 1
+    while (i < parts.size) {
+        parts[i] = p.add("op","|",parts[i],render,-1)
+        i = i+2
+    }
     return p.many("format",format.clone(),-1,-1,parts)
 }
 
@@ -296,10 +307,19 @@ fun subscript(inout p: Parser, base: Int): Int {
         var end = -1
         if (p.peek() != "]") end = expr(&p,1)
         p.expect("]")
-        return p.add("slice","",base,key,end)
-    }
-    p.expect("]")
-    return p.add("index","",base,key,-1)
+        // jq slice keys are objects. Let the ordinary field producer
+        // suspend each bound and restart the end for each start.
+        if (key < 0) key = p.atom("const","null")
+        if (end < 0) end = p.atom("const","null")
+        val startName = p.atom("str","start")
+        val endName = p.atom("str","end")
+        val bounds = p.many("object","",-1,-1,mutableListOf(startName,key,endName,end))
+        key = bounds
+    } else p.expect("]")
+    // Only an adjacent ? belongs to this subscript. (expr)? still wraps
+    // the entire expression, including its key and base producers.
+    val mode = if (p.eat("?")) "?" else ""
+    return p.add("index",mode,base,key,-1)
 }
 
 fun expr(inout p: Parser, minimum: Int): Int {

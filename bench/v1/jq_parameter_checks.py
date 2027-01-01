@@ -37,29 +37,101 @@ def cases():
     yield 'def format($s): s; format("text")', '"text"'
 
 
+def streams():
+    pair = 'def f($a;$b): [$a,$b]; '
+    # Later arguments restart for each earlier value and share stdin with the body.
+    yield pair + 'f(1,2;input),[inputs]', '[1,1]\n[2,2]\n[3,4,5]'
+    yield pair + 'f(1,2;input,input),[inputs]', '[1,1]\n[1,2]\n[2,3]\n[2,4]\n[5]'
+    yield pair + 'f(input,input;input),[inputs]', '[1,2]\n[3,4]\n[5]'
+    yield pair + 'f(1,2;inputs),[inputs]', '[1,1]\n[1,2]\n[1,3]\n[1,4]\n[1,5]\n[]'
+    yield pair + 'f(false,null;input),[inputs]', '[false,1]\n[null,2]\n[3,4,5]'
+    yield pair + 'f(1,2;limit(2;inputs)),[inputs]', '[1,1]\n[1,2]\n[2,3]\n[2,4]\n[5]'
+    yield pair + 'f(1,2;0,1)', '[1,0]\n[1,1]\n[2,0]\n[2,1]'
+    yield pair + 'f(empty;input),[inputs]', '[1,2,3,4,5]'
+    yield pair + 'f(input,input;empty),[inputs]', '[3,4,5]'
+    yield 'def f($a;$b;$c): [$a,$b,$c]; f(1,2;input;input),[inputs]', '[1,1,2]\n[2,3,4]\n[5]'
+    yield 'def f($a;$b): [$a,$b,input]; f(1,2;input),[inputs]', '[1,1,2]\n[2,3,4]\n[5]'
+    yield 'def f($a;$b): [$a,$b,input]; f(input,input;0),[inputs]', '[1,0,2]\n[3,0,4]\n[5]'
+    yield pair + '[f(1,2;input)], [inputs]', '[[1,1],[2,2]]\n[3,4,5]'
+    yield pair + 'last(f(1,2;input)),[inputs]', '[2,2]\n[3,4,5]'
+    # A consumer can stop an earlier parameter, a later one or the body.
+    yield pair + 'first(f(inputs;input)),[inputs]', '[1,2]\n[3,4,5]'
+    yield pair + 'first(f(1,2;inputs)),[inputs]', '[1,1]\n[2,3,4,5]'
+    yield pair + 'limit(2;f(inputs;input)),[inputs]', '[1,2]\n[3,4]\n[5]'
+    yield pair + 'IN([2,2];f(1,2;input)),[inputs]', 'true\n[3,4,5]'
+    yield pair + 'first(f(1,error("late");input)),[inputs]', '[1,1]\n[2,3,4,5]'
+    yield pair + 'first(f(1;input,error("late"))),[inputs]', '[1,1]\n[2,3,4,5]'
+    yield pair + 'isempty(f(inputs;input)),[inputs]', 'false\n[3,4,5]'
+    yield pair + 'nth(1;f(1,2;input)),[inputs]', '[2,2]\n[3,4,5]'
+    # A producer's try cannot catch failures from a later argument or the body.
+    yield pair + '(try f(1,error("late");input) catch .),[inputs]', '[1,1]\n"late"\n[2,3,4,5]'
+    yield pair + '(try f(1,2;input,error("late")) catch .),[inputs]', '[1,1]\n"late"\n[2,3,4,5]'
+    yield pair + '(try f(try 1 catch 9;error("b")) catch .),[inputs]', '"b"\n[1,2,3,4,5]'
+    yield 'def f($a;$b): error("body"); try f(try 1;try 2) catch .', '"body"'
+    yield pair + 'f(1,2;try error("b") catch input),[inputs]', '[1,1]\n[2,2]\n[3,4,5]'
+    # Bare filters re-evaluate in the caller's lexical environment on the current dot.
+    yield 'def f($a;g;$b): [$a,g,$b]; f(1,2;input;input),[inputs]', '[1,2,1]\n[2,4,3]\n[5]'
+    yield 'def f($a;$b): [$a,b,$b]; f(1,2;input),[inputs]', '[1,2,1]\n[2,4,3]\n[5]'
+    yield 'def f($a;$b): 7 | [a,b,$a,$b]; 9 | f(.,2;.)', '[7,2,7,9,9]\n[7,2,7,2,9]'
+    yield 'def f($a;$b): 7 as $a | [$a,b,$b]; 9 as $a | f(1,2;$a)', '[7,9,9]\n[7,9,9]'
+    yield 'def f(g;$a): [g,$a]; f(input;1,2), [inputs]', '[1,1]\n[2,2]\n[3,4,5]'
+    yield 'def g($x;$y): [$x,$y]; def f(a;b): g(a;b); f(1,2;input),[inputs]', '[1,1]\n[2,2]\n[3,4,5]'
+    yield 'def f($a;$b): def g: [$a,$b]; g; f(1,2;input),[inputs]', '[1,1]\n[2,2]\n[3,4,5]'
+    yield pair + '(label $l | f(1,break $l;input)),[inputs]', '[1,1]\n[2,3,4,5]'
+    yield 'def f($a;$b): .[$b]; path(f(1,2;input)),[inputs]', '[1]\n[2]\n[3,4,5]'
+    yield 'def f($a;$b): .[$b]; path(f(input,input;input)),[inputs]', '[2]\n[4]\n[5]'
+    yield 'def f($a;$b): .[input]; path(f(1,2;input)),[inputs]', '[2]\n[4]\n[5]'
+    # Even with one result per parameter a wide call must stay off the native stack.
+    params = ';'.join('$x'+str(i) for i in range(512))
+    args = ';'.join(['1']*512)
+    yield f'def f({params}): $x511; first(f({args}))', '1'
+    yield 'def f($a;$b): [$a,$b]; (f(1,2;input) | . + [input]),[inputs]', '[1,1,2]\n[2,3,4]\n[5]'
+
+
+def failing_streams():
+    # Errors retain the output already produced and suppress later reads.
+    pair = 'def f($a;$b): [$a,$b]; '
+    yield pair + 'f(1,error("x");input)', '[1,1]'
+    yield pair + 'f(1,2;input,error("x"))', '[1,1]'
+    yield 'def f($a;$b): [$a,$b],error("body"); f(input,input;input)', '[1,2]'
+    yield pair + 'f(error("early");input)', ''
+
+
+def checks():
+    for expr, expected in cases():
+        yield 'lexical', expr, expected, 0
+    for expr, expected in streams():
+        yield 'streams', expr, expected, 0
+    for expr, expected in failing_streams():
+        yield 'streams', expr, expected, 5
+
+
 def check(ref, app, report):
     binaries = [digest(exe) for exe in (ref, app)]
     if binaries[0] == binaries[1]:
         raise ValueError('expected distinct binaries')
     data = b'1\n2\n3\n4\n5\n'
     rows = []
-    for expr, expected in cases():
+    for group, expr, expected, status in checks():
         for flags in (['-nc'], ['-nce', '--raw-output0']):
             args = [*flags, expr]
             a, b = [run(exe, 'jq', report.parent, args, data) for exe in (ref, app)]
-            if a[0] or a[2] or (len(flags) == 1 and a[1] != (expected+'\n').encode()):
+            output = (expected+'\n').encode() if expected else b''
+            if a[0] != status or bool(a[2]) != bool(status) or (len(flags) == 1 and a[1] != output):
                 raise ValueError(('unexpected reference', args, a))
             if a != b:
                 print(args, a, b)
-            rows.append(dict(args=args, exact=a == b, codes=[a[0], b[0]],
+            rows.append(dict(group=group, args=args, exact=a == b, codes=[a[0], b[0]],
                              stdout=[r[1].hex() for r in (a, b)],
                              stderr=[r[2].decode() for r in (a, b)]))
-    if len(rows) != 48 or len({tuple(r['args']) for r in rows}) != 48:
-        raise ValueError('incomplete lexical parameter checks')
+    for group, size in (('lexical', 48), ('streams', 88)):
+        results = [r for r in rows if r['group'] == group]
+        if len(results) != size or len({tuple(r['args']) for r in results}) != size:
+            raise ValueError(('incomplete parameter checks', group))
+        print('jq parameters', group, sum(r['exact'] for r in results), '/', size)
     if binaries != [digest(exe) for exe in (ref, app)]:
         raise ValueError('changed binary')
     report.write_text(json.dumps(dict(binaries=binaries, stdin=data.decode(), cases=rows), indent=2)+'\n')
-    print('jq lexical parameters', sum(r['exact'] for r in rows), '/', len(rows))
     return int(not all(r['exact'] for r in rows))
 
 

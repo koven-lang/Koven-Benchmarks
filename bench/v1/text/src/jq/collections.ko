@@ -60,7 +60,7 @@ fun mapValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): M
     val walk = n.name == "walk"
     val pairs = n.name == "with_entries"
     val all = n.name == "map" || pairs
-    if (walk && p.kind(x) < 5) return eval(t,f,&p,x,env)
+    if (walk && p.kind(x) < 5) return one(x)
     val base = if (pairs) entries(&p,x) else x
     val obj = p.kind(base) == 6 && !all
     var data = empty()
@@ -68,7 +68,11 @@ fun mapValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): M
     val values = iterate(&p,base)
     var i = 0
     for (value in values) {
-        val children = if (walk) mapValues(t,n,&p,value,env) else eval(t,f,&p,value,env)
+        // map_values is an update. Use only the first replacement.
+        val baseValue = if (walk) first(mapValues(t,n,&p,value,env)) else value
+        if (halted(p)) return empty()
+        val children = if (all || (walk && !obj)) generatedValues(t,f,&p,baseValue,env)
+                       else take(t,f,&p,baseValue,env,1)
         if (halted(p)) return empty()
         if (all || (walk && !obj)) append(&data,children)
         else if (children.size > 0) {
@@ -78,34 +82,32 @@ fun mapValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): M
         i = i+1
     }
     val result = if (obj) p.obj(names,data) else p.array(data)
-    if (walk) return eval(t,f,&p,result,env)
     if (pairs) return one(transform(&p,"from_entries",result))
     return one(result)
 }
 
-// Materialize each sort key once. A key may itself be a multi-value stream.
-fun order(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    val name = n.name.clone()
-    val extreme = name.startsWith("min") || name.startsWith("max")
-    val direct = name == "sort" || name == "min" || name == "max"
-    if (direct && p.kind(x) != 5) {
+fun keyedOrder(name: String): Boolean =
+    name == "sort_by" || name == "group_by" || name == "unique_by" || name == "min_by" || name == "max_by"
+
+fun order(name: String, inout p: Pool, x: Int): MutableList<Int> {
+    if (name != "unique" && p.kind(x) != 5) {
         val label = describe(p,x)
-        if (extreme) return one(p.fail(label+" and "+label+" cannot be iterated over"))
+        if (name != "sort") return one(p.fail(label+" and "+label+" cannot be iterated over"))
         return one(p.fail(label+" cannot be sorted, as it is not an array"))
     }
-    // The _by functions evaluate map([f]) before checking the input
-    // type. A failing key takes priority over the object type error.
     val data = iterate(&p,x)
     if (halted(p)) return empty()
+    if (p.kind(x) == 5) return orderResult(name,&p,x,data)
     var keys = empty()
-    for (v in data) {
-        if (direct || (name == "unique" && p.kind(x) == 5)) keys.add(v)
-        else {
-            val items = if (name == "unique") one(v) else eval(t,arg(n,0),&p,v,env)
-            if (halted(p)) return empty()
-            keys.add(p.array(items))
-        }
-    }
+    for (v in data) { keys.add(p.array(one(v))) }
+    return orderResult(name,&p,x,keys)
+}
+
+// The _by functions evaluate map([f]) before checking the input type.
+// A failing key takes priority over the object type error.
+fun orderResult(name: String, inout p: Pool, x: Int, own keys: MutableList<Int>): MutableList<Int> {
+    val extreme = name.startsWith("min") || name.startsWith("max")
+    val data = p.list(x)
     if (p.kind(x) != 5) {
         val grouped = p.array(keys)
         val prefix = describe(p,x)+" and "+describe(p,grouped)

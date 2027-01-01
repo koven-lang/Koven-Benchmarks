@@ -21,42 +21,110 @@ fun recurseStream(inout p: Pool, v: Int, prefix: Int, inout out: MutableList<Int
     out.add(p.array(one(path)))
 }
 
-fun fileStream(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var out = empty()
-    if (n.name == "tostream") {
-        val prefix = p.array(empty())
-        recurseStream(&p,x,prefix,&out)
-        return out
+// Keep the table or accumulator alive while its row stream is suspended.
+// JOIN/2 collects rows per table. JOIN/3 and JOIN/4 emit completed rows.
+fun tableStream(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+                inout out: Emission): Unit {
+    val count = arity(t,id)
+    val start = out.values.size
+    if (nameAt(t,id) == "INDEX") {
+        val at = out.pending.size
+        receive(&out,Receiver(id,env,start,next,false))
+        if (count == 1) emitValues(iterate(&p,x),at,&out)
+        else schedule(&out,argAt(t,id,0),x,env,at)
+        return
     }
-    if (argc(n) != 1) syntaxError("Expected a stream")
-    val records = eval(t,arg(n,0),&p,x,env)
-    var root = 0
-    for (event in records) {
-        if (p.kind(event) != 5 || p.size(event) < 1) return one(p.fail("Invalid stream"))
-        val path = p.at(event,0)
-        if (p.kind(path) != 5) return one(p.fail("Invalid path in stream"))
-        val pair = p.size(event) == 2
-        if (n.name == "truncate_stream") {
-            if (p.size(path) > integer(p,x)) {
-                val key = slice(&p,path,x,0)
-                if (key < 0) return empty()
-                var row = one(key)
-                if (pair) row.add(p.at(event,1))
-                out.add(p.array(row))
-            }
+    val at = out.pending.size
+    receive(&out,Receiver(id,env,x,next,false))
+    schedule(&out,argAt(t,id,0),x,env,at)
+}
+
+fun tableValue(t: MutableList<Node>, inout p: Pool, r: Receiver, v: Int, inout out: Emission): Unit {
+    val id = r.node
+    val count = arity(t,id)
+    if (nameAt(t,id) == "INDEX") {
+        if (r.secondOperand) {
+            out.values.add(v)
+            out.values.add(r.source)
         } else {
-            if (pair) {
-                val value = p.at(event,1)
-                root = setPath(&p,root,path,0,value)
-                if (root < 0) return empty()
-            }
-            if ((pair && p.size(path) == 0) || (!pair && p.size(path) == 1)) {
-                out.add(root)
-                root = 0
-            }
+            val at = out.pending.size
+            receive(&out,Receiver(id,r.env,v,r.next,true))
+            schedule(&out,argAt(t,id,count-1),v,r.env,at)
         }
+        return
     }
-    return out
+    if (!r.secondOperand) {
+        var tail = r.next
+        if (count == 2) {
+            tail = out.pending.size
+            val start = out.values.size
+            receive(&out,Receiver(-7,-1,start,r.next,false))
+        }
+        val at = out.pending.size
+        receive(&out,Receiver(id,r.env,v,tail,true))
+        if (count == 2) emitValues(iterate(&p,r.source),at,&out)
+        else schedule(&out,argAt(t,id,1),r.source,r.env,at)
+        return
+    }
+    var tail = r.next
+    if (count == 4) {
+        tail = out.pending.size
+        receive(&out,Receiver(-8,r.env,argAt(t,id,3),r.next,false))
+    }
+    val at = out.pending.size
+    val start = out.values.size
+    receive(&out,Receiver(-7,r.source,start,tail,false))
+    out.values.add(v)
+    schedule(&out,argAt(t,id,if (count == 2) 1 else 2),v,r.env,at)
+}
+
+fun finishIndex(inout p: Pool, inout out: Emission, r: Receiver, active: Boolean): Unit {
+    var names: MutableList<String> = mutableListOf()
+    var items = empty()
+    var i = r.source
+    while (active && i < out.values.size) {
+        put(&names,&items,stringOf(p,out.values[i]),out.values[i+1])
+        i = i+2
+    }
+    while (out.values.size > r.source) {
+        val item = out.values.removeLast()
+    }
+    if (active) out.work.add(Task.Value(p.obj(names,items),r.next))
+}
+
+fun streamEvent(t: MutableList<Node>, inout p: Pool, r: Receiver, next: Int, event: Int,
+                inout out: Emission): Unit {
+    if (p.kind(event) != 5 || p.size(event) < 1) {
+        val err = p.fail("Invalid stream")
+        return
+    }
+    val path = p.at(event,0)
+    if (p.kind(path) != 5) {
+        val err = p.fail("Invalid path in stream")
+        return
+    }
+    val pair = p.size(event) == 2
+    if (nameAt(t,r.node) == "truncate_stream") {
+        if (p.size(path) > integer(p,r.source)) {
+            val key = slice(&p,path,r.source,0)
+            if (key < 0) return
+            var row = one(key)
+            if (pair) row.add(p.at(event,1))
+            out.work.add(Task.Value(p.array(row),r.next))
+        }
+    } else {
+        var root = r.source
+        if (pair) {
+            val value = p.at(event,1)
+            root = setPath(&p,root,path,0,value)
+            if (root < 0) return
+        }
+        if ((pair && p.size(path) == 0) || (!pair && p.size(path) == 1)) {
+            out.work.add(Task.Value(root,r.next))
+            root = 0
+        }
+        out.pending[next] = Receiver(r.node,r.env,root,r.next,false)
+    }
 }
 
 fun product(inout p: Pool, x: Int, repeat: Int): MutableList<Int> {
@@ -93,53 +161,16 @@ fun tableFilter(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
         }
         return out
     }
-    if (n.name == "INDEX" && (count == 1 || count == 2)) {
-        val rows = if (count == 1) iterate(&p,x) else eval(t,arg(n,0),&p,x,env)
-        var names: MutableList<String> = mutableListOf()
-        var items = empty()
-        for (row in rows) {
-            for (v in eval(t,arg(n,count-1),&p,row,env)) {
-                put(&names,&items,stringOf(p,v),row)
-            }
-        }
-        // INDEX is a reduction. Its object is provisional until both
-        // the row stream and every key filter have finished.
-        if (halted(p)) return empty()
-        return one(p.obj(names,items))
-    }
-    if (n.name == "JOIN" && count >= 2 && count <= 4) {
-        var out = empty()
-        for (table in eval(t,arg(n,0),&p,x,env)) {
-            val rows = if (count == 2) iterate(&p,x) else eval(t,arg(n,1),&p,x,env)
-            val key = arg(n,if (count == 2) 1 else 2)
-            for (row in rows) {
-                // A JOIN row is one array. Only JOIN/2 also collects
-                // every row into a single outer array.
-                val keys = eval(t,key,&p,row,env)
-                if (halted(p)) break
-                var fields = one(row)
-                for (v in keys) {
-                    val match = index(&p,table,v)
-                    if (match < 0) break
-                    fields.add(match)
-                }
-                if (halted(p)) break
-                val pair = p.array(fields)
-                if (count == 4) append(&out,eval(t,arg(n,3),&p,pair,env))
-                else out.add(pair)
-                if (halted(p)) break
-            }
-        }
-        if (count == 2) {
-            if (halted(p)) return empty()
-            return one(p.array(out))
-        }
-        return out
-    }
     syntaxError("Invalid filter arity")
 }
 
 fun consume(inout p: Pool): Int {
+    // An actual read at EOF closes the current source. The first EOF
+    // retains its location; a later read has no active input file.
+    if (p.cursor >= p.data.size) {
+        if (p.cursor <= p.data.size+1) p.cursor = p.cursor+1
+        return -1
+    }
     val item = p.data[p.cursor]
     p.cursor = p.cursor+1
     if (item < 0) p.error = -item
@@ -158,13 +189,13 @@ fun inputEvent(inout p: Pool, name: String, x: Int): MutableList<Int> {
         return one(x)
     }
     var out = empty()
-    while (p.cursor < p.data.size) {
+    while (true) {
         val item = consume(&p)
-        if (item < 0) return out
+        if (item < 0) break
         out.add(item)
         if (name == "input") return out
     }
-    if (name == "input") return one(p.fail("break"))
+    if (name == "input" && !halted(p)) return one(p.fail("break"))
     return out
 }
 

@@ -399,7 +399,7 @@ fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
         once = false
         // Deliver prefixes before a late exception, including through pipes.
         // Only --raw-output0 rejects a NUL in a terminal string.
-        var out = Emission(mutableListOf(),empty(),false,-1,-1,nulDelimited,mutableListOf())
+        var out = emission(nulDelimited)
         p.steps = 0
         if (filter.literal >= 0) deliver(syntax.nodes,&p,filter.literal,-1,&out)
         else generate(syntax.nodes,filter.code,&p,x,filter.env,-1,&out)
