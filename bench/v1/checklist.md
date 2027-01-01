@@ -35,18 +35,18 @@
 
 ### 02 数据结构
 
-- [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)在 macOS ARM64 上原有六处差异均已消除。继续核对原生 Linux 和非阻塞管道读错。
+- [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)在 macOS ARM64 上原有六处差异均已消除。非阻塞管道 0/5，继续核对原生 Linux 和读错。
 - [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。同进程对照证实已确认记录的单字节损坏可得到完全相同的镜像。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。继续检查旧段回收、孤立短记录和物理断电。
 
 ### 03 POSIX
 
-- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[环境与文件描述符](coverage.md#标准输入和环境变量直读)在 macOS 上直接 52/52、命令 244/244。继续核对整页偏移、Unicode 列宽和跨块分词。
+- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[环境与文件描述符](coverage.md#标准输入和环境变量直读)在 macOS 上直接 52/52、命令 244/244。[流式统计](coverage.md#wc-分块统计)另验 21 个边界和一个超长单词。继续核对整页偏移、Unicode 列宽和文件名列表上限。
 - [ ] [cat](cat_checks.py)　基础 104/104、[严格路径](coverage.md#cat-路径前缀) 72/72、[大文件与部分写入](cat_large.py) 7/7。分块读取已覆盖 64 MiB 以上的管道和文件。继续核对非阻塞读错、循环链接和超长目标的诊断。
 
 ### 04 线程
 
 - [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。下一步分离写线程与分词、复制的成本。
-- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。继续检查硬链接身份和并行压缩、解压。
+- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。[本机输入身份保护](coverage.md#pigz-强制覆盖) 30 项。继续核对 Linux 描述符、并行压缩与解压。
 
 ### 05 文本
 

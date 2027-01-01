@@ -23,7 +23,7 @@ jobs:
       run:
         shell: bash
     env:
-      COMPILER_REV: 89e1a41450f4b8f1930df0631617004b4b1e56ea
+      COMPILER_REV: fb12552772fa9b7086e59a1642cf4e7c0244fe5a
       HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
       BASE_REV: ${{ github.event.pull_request.base.sha }}
       SOURCE_REV: ${{ github.sha }}
