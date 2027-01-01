@@ -68,14 +68,15 @@ fun segments(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Mu
     while (i < argc(n)) {
         val pieces = eval(t,arg(n,i),&p,x,env)
         var next = empty()
-        for (prefix in streams) {
-            for (piece in pieces) {
+        // jq varies the leftmost interpolation first.
+        for (piece in pieces) {
+            for (prefix in streams) {
                 val value = if (i%2 == 0) piece else formatValue(&p,n.name,piece)
                 if (value < 0) return empty()
                 next.add(p.str(p.text(prefix)+p.text(value)))
             }
         }
-        streams = transfer(next)
+        streams = next
         i = i+1
     }
     return streams

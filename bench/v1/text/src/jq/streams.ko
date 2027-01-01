@@ -75,7 +75,7 @@ fun product(inout p: Pool, x: Int, repeat: Int): MutableList<Int> {
                 j = j+1
             }
         }
-        rows = transfer(next)
+        rows = next
         i = i+1
     }
     return rows

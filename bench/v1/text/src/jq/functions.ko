@@ -148,7 +148,7 @@ fun scopes(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, slot:
         } else {
             for (local in result) { next.add(p.bind(local,signature(param,0),-2,code,env)) }
         }
-        result = transfer(next)
+        result = next
         i = i+1
     }
     return result

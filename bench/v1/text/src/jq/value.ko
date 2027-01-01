@@ -196,7 +196,3 @@ fun compareJson(p: Pool, x: Int, y: Int, ordering: Boolean): Int {
     }
     return p.size(x)-p.size(y)
 }
-
-// The direct loop-carried assignment fails V1 lowering (loop_list.ko).
-// Move the previous temporary through an explicit ownership boundary.
-fun transfer(own values: MutableList<Int>): MutableList<Int> = values
