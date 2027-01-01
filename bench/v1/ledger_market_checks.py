@@ -190,6 +190,136 @@ def cases(repo):
         ):
             yield f"zero/{order}/{label}", journal, [*flags, *options, "-J", "Stock"], golden
 
+    # A zero-priced posting changes the holding but leaves the last
+    # displayed total intact, even when --empty prints that posting.
+    # Only the next nonzero posting reconciles the intervening changes.
+    rewind = back.replace("ABC $4", "ABC $0")
+    cash = plain.replace("01/01", "01/02").replace("2 ABC", "$1")
+    initial_zero = dated + plain.replace("01/01", "01/02") + "P 2024/01/02 ABC $2\nP 2024/01/03 ABC $0\n"
+    for name, journal, flags, golden in (
+        ("end", rewind, [], b"2024-01-03 4\n2030-06-15 8\n"),
+        ("empty", rewind, ["--empty"], b"2024-01-03 4\n2024-01-02 0\n2030-06-15 8\n"),
+        ("next", rewind + next_buy, [], b"2024-01-03 4\n2024-01-04 8\n2024-01-04 12\n"),
+        ("cash", rewind + cash, [], b"2024-01-03 4\n2024-01-02 0\n2024-01-02 1\n2024-01-03 9\n"),
+        ("initial", initial_zero, [], b"2024-01-02 8\n2024-01-03 0\n"),
+    ):
+        for mode in ([], ["-j"], ["-J"]):
+            yield (f"rewind/{name}/{''.join(mode) or 'plain'}", journal,
+                   ["-V", "--depth", "1", "--sort", "account", *flags, *mode, "Stock"],
+                   golden if mode == ["-J"] else None)
+
+    # With both valuation expressions, the deferred quote updates the
+    # balance. Only the net adjustment belongs to the final transaction.
+    journal = ("2024/01/03 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+               "2024/01/02 Buy 1\n    Stock:B    1 ABC\n    Bank\n\n"
+               "2024/01/04 Buy 2\n    Stock:C    1 ABC\n    Bank\n\n"
+               "P 2024/01/02 ABC $0\nP 2024/01/03 ABC $2\n")
+    for label, window in (("all", []), ("tail", ["--tail", "1"])):
+        for mode in ([], ["-j"], ["-J"]):
+            prefix = b"" if window else b"2024-01-03 2\n"
+            expected = b"2024-01-04 4\n2024-01-04 6\n" if mode == ["-J"] else b"2024-01-04 2\n" * 2
+            yield (f"rewind/exchange/{label}/{''.join(mode) or 'plain'}", journal,
+                   ["-V", "--sort", "account", "--exchange", "$", *window, *mode, "Stock"],
+                   prefix + expected if mode else None)
+
+    # A sub-cent conversion can contribute to the exact balance without
+    # providing a previous display total or triggering an adjustment.
+    tiny_start = journal.replace("ABC $2", "ABC $0.001").replace("Stock:C    1 ABC", "Stock:C    $1.00")
+    tiny_end = journal.replace("Stock:C    1 ABC", "Stock:C    0.001 ABC")
+    for name, source, options, total in (
+        ("start", tiny_start, [], b"2024-01-04 1.002\n"),
+        ("end", tiny_end, ["--empty"], b"2024-01-04 4.002\n"),
+    ):
+        for label, window in (("all", []), ("tail", ["--tail", "1"])):
+            prefix = b"2024-01-03 2\n2024-01-02 0\n" if options and not window else b""
+            for mode in ([], ["-j"], ["-J"]):
+                yield (f"rewind/tiny-{name}/{label}/{''.join(mode) or 'plain'}", source,
+                       ["-V", "--sort", "account", *options, *window, *mode, "Stock"],
+                       prefix + total if mode == ["-J"] else None)
+
+    # The adjustment uses rounded(total) - rounded(posting), leaving
+    # the unrounded balance available for the next posting and quote.
+    tiny = journal.replace("Stock:B    1 ABC", "Stock:B    0.001 ABC").replace("ABC $2", "ABC $2.00")
+    same_day = tiny.replace("01/04", "01/02").replace("$2.00", "$3.00").replace("$0", "$2.00")
+    precise = b"2024-01-03 3\n2024-01-02 2\n2024-01-02 4.002\n2024-01-03 6.003\n"
+    # A hidden zero still changes the valuation date. Crossing the
+    # first quote again must restore a revaluation, not a purchase.
+    zero_cash = ("2024/01/03 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                 "2024/01/02 Buy 1\n    Stock:B    $0.00\n    Bank\n\nP 2024/01/03 ABC $0.001\n")
+    for name, source, flags, golden in (
+        ("tiny", tiny, [], b"2024-01-03 2\n2024-01-04 4.002\n"),
+        ("tail", tiny, ["--tail", "1"], b"2024-01-04 4.002\n"),
+        ("same", same_day, [], precise),
+        ("unround", same_day, ["--unround"], precise),
+        ("cash", zero_cash, [], b"2024-01-03 0.001\n"),
+        ("exchange", zero_cash, ["--exchange", "$"], b"2024-01-03 0.001\n"),
+        ("zero", zero_cash.replace("$0.00\n", "0 ABC\n").replace("$0.001", "$2.00"), [],
+         b"2024-01-03 2\n2024-01-03 2\n"),
+    ):
+        for mode in ([], ["-j"], ["-J"]):
+            yield (f"rewind/precision/{name}/{''.join(mode) or 'plain'}", source,
+                   ["-V", "--sort", "account", *flags, *mode, "Stock"], golden if mode == ["-J"] else None)
+
+    # With --unround a native cash posting preserves the precision of
+    # the repriced balance. A converted posting still uses its display scale.
+    cash = ("commodity $\n    format $1.00\n\n"
+            "2024/01/03 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+            "2024/01/02 Buy 1\n    Stock:B    0 ABC\n    Bank\n\n"
+            "2024/01/02 Buy 2\n    Stock:C    $1.00\n    Bank\n\n"
+            "P 2024/01/01 ABC $2.00\nP 2024/01/02 ABC $0.001\nP 2024/01/03 ABC $2.00\n")
+    for name, source, options, value in (
+        ("cash", cash, ["--unround"], "0.001"),
+        ("zero", cash.replace("0 ABC", "$0.00"), ["--unround"], "0.001"),
+        ("rounded", cash, [], "0"),
+    ):
+        for mode in ([], ["-j"], ["-J"]):
+            expected = f"2024-01-03 2\n2024-01-02 {value}\n2024-01-02 1.001\n2024-01-03 3\n"
+            yield (f"rewind/native/{name}/{''.join(mode) or 'plain'}", source,
+                   ["-V", "--sort", "account", *options, *mode, "Stock"],
+                   expected.encode() if mode == ["-J"] else None)
+
+    # Consecutive revaluations separated by a hidden zero still count as
+    # distinct transactions when the next batch of quotes starts.
+    hidden = journal.replace("Stock:B    1 ABC", "Stock:B    0 ABC")
+    hidden = hidden.split("P 2024/")[0].replace("01/04", "01/03")
+    batches = hidden.replace("Stock:C    1 ABC", "Stock:C    0 ABC") + "P 2024/01/03 ABC $2.00\nP 2024/01/04 ABC $1.00\n"
+    end = hidden + "P 2024/01/02 ABC $2.00\nP 2024/01/03 ABC $0\nP 2024/01/04 ABC $3.00\n"
+    small = ("2024/01/01 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+             "2024/01/03 Buy 1\n    Stock:B    0 ABC\n    Bank\n\n"
+             "2024/01/02 Buy 2\n    Stock:C    $1.00\n    Bank\n\n"
+             "P 2024/01/02 ABC $0\nP 2024/01/03 ABC $0.001\nP 2024/01/04 ABC $2.00\n")
+    delta = b"2024-01-01 1\n2024-01-02 0\n2024-01-02 1\n2024-01-04 3\n"
+    for name, source, flags, golden in (
+        ("head", batches, ["--head", "2"], b"2024-01-03 2\n2024-01-03 2\n"),
+        ("tail", batches, ["--tail", "1"], b"2024-01-04 1\n"),
+        ("end", end, ["--tail", "1"], b"2030-06-15 6\n"),
+        ("delta", small, [], delta),
+        ("exchange", small, ["--exchange", "$"], delta),
+        ("cash", small, ["--unround"], b"2024-01-01 1\n2024-01-02 0\n2024-01-02 1\n2024-01-03 1.001\n2024-01-04 3\n"),
+    ):
+        for mode in ([], ["-j"], ["-J"]):
+            yield (f"rewind/hidden/{name}/{''.join(mode) or 'plain'}", source,
+                   ["-V", "--sort", "account", *flags, *mode, "Stock"], golden if mode == ["-J"] else None)
+
+    # Cancelling the native cash leaves either a converted balance
+    # (commodity precision) or zero (exact negated cash under --unround).
+    stock = "2024/01/03 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+    deposit = "2024/01/03 Buy 1\n    Stock:B    $1.00\n    Bank\n\n"
+    debit = "2024/01/02 Buy 2\n    Stock:C    $-1.00\n    Bank\n\n"
+    for name, low, high, golden in (
+        ("zero", "0", "0.001", b"2024-01-03 1.001\n2024-01-02 1\n2024-01-02 0\n2030-06-15 2\n"),
+        ("held", "2.00", "2.001", b"2024-01-03 2.001\n2024-01-03 3.001\n2024-01-02 2\n"),
+    ):
+        prices = f"P 2024/01/02 ABC ${low}\nP 2024/01/03 ABC ${high}\nP 2024/01/04 ABC $2.00\n"
+        for label, flags in (("exact", ["--unround"]), ("rounded", [])):
+            for mode in ([], ["-j"], ["-J"]):
+                yield (f"rewind/cancel/{name}/{label}/{''.join(mode) or 'plain'}", stock + deposit + debit + prices,
+                       ["-V", "--sort", "account", *flags, *mode, "Stock"],
+                       golden if flags and mode == ["-J"] else None)
+        for flag, mode in (("--tail", "-j"), ("--head", "-J")):
+            yield (f"rewind/cancel/{name}/{flag}", stock + deposit + debit + prices,
+                   ["-V", "--sort", "account", "--unround", flag, "2", mode, "Stock"], None)
+
 
 def check(candidate, upstream, repo, output):
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
@@ -218,7 +348,7 @@ def check(candidate, upstream, repo, output):
     # Bind replay to the ordered sources, invocations and upstream output.
     inventory = [(k, r["source"], r["args"], r["reference"]) for k, r in rows.items()]
     identity = digest(json.dumps(inventory).encode())
-    if identity != "b3d4dcf0307853e4b71fb974db03fc25643ef6834b775833321261d084d91bde":
+    if identity != "0a2c8f0ae14cc243cb5e97ad21ddad7ebff80b00ec09d2d6f498729f1eb66bee":
         raise ValueError(("market cases or reference changed", len(rows), identity))
     output.write_text(json.dumps(dict(binaries=binaries, inventory=identity, cases=rows), indent=2) + "\n")
     passed = sum(row["match"] for row in rows.values())
