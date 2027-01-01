@@ -233,16 +233,17 @@ python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/ti
 ## GoAWK 文件输出与 cron 字段
 
 以普通用户运行。文件用例只在临时目录内比较，刻意制造写入失败和软链别名。
-`awk_stream_checks.py` 要求转接后与上游完全相同，并检查原生各组的已知匹配下限。
+`awk_stream_checks.py` 分别要求原生和文件转接的 375 个结果与上游完全相同。
 原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
 
 ```sh
 entry=goawk.run
 if test "$(uname -s)" = Darwin; then entry=goawk.runDarwin; fi
 "$CLI" build --project "$p/text/project.toml" --entry "$entry" -o "$work/goawk"
-for group in output_checks output_guards abort_checks stream_checks; do
+for group in output_checks output_guards input_checks file_guards abort_checks stream_checks; do
     python3 -B "$p/awk_$group.py" "$UP/bin/goawk" "$work/goawk" "$work/$group.json"
 done
+python3 -B "$p/awk_fifo_checks.py" "$p" "$UP/bin/goawk" "$work/goawk" "$work/fifo.json"
 "$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$work/cron"
 python3 -B "$p/cron_field_checks.py" "$UP/bin/cronexpr" "$work/cron" "$work/cron.json"
 ```
@@ -261,16 +262,16 @@ python3 -B "$d/partition_costs.py" "$REFERENCE" "$PREVIOUS" "$CURRENT" "$work/pa
 
 ## 实时字节与长输入
 
-上方 `clox/run.sh` 同时构建文本、录制与实时转接入口。[转接](clox/byte_stream.py)只做传输。
-[同输入回放](clox/recording.py)保留原生差异，[生命周期检查](clox/lifetime.py)核对实时提示符、跨包字节与存活值。
+上方 `clox/run.sh` 同时构建直接读取字节的实时入口和从文件读取的录制入口。
+[同输入回放](clox/recording.py)要求两者分别与 clox 一致，[生命周期检查](clox/lifetime.py)核对实时提示符、跨包字节与存活值。
 xsv 的 [文件差分](xsv/file_cases.py)同时报告上游逐字节一致数和预置文件保护数。
 [分块与分区](xsv/chunk_cases.py)单独检查首个文件写入超限后的其余输出。文件大小限制只作用于测试子进程。
 
-以下命令分别演示实时转接和复跑 countwords。`UP` 包含 countwords 检出目录和 `bin/countwords`。
-最后一条是严格对照，当前已知差异会令其退出 1，详见[边界记录](../v1/coverage.md#countwords-词长与描述符)。
+以下命令分别演示原生实时输入和复跑 countwords。`UP` 包含 countwords 检出目录和 `bin/countwords`。
+最后一条检查开放管道、文件偏移和峰值内存，详见[边界记录](../v1/coverage.md#countwords-词长与描述符)。
 
 ```sh
-printf 'print 7;' | python3 -B "$d/clox/byte_stream.py" "$work/clox/bin/stream"
+printf 'print 7;' | "$work/clox/bin/candidate"
 "$CLI" build --project "$p/text/project.toml" --entry countwords.run -o "$work/countwords"
 python3 -B "$p/countwords_checks.py" "$work/countwords" "$UP" --corpus
 python3 -B "$p/countwords_checks.py" "$work/countwords" "$UP" --limits --memory
