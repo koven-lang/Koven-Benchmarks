@@ -66,6 +66,7 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
     var result = ""
     var longest = width
     val gain = registerGain(o)
+    val valued = account == "" && registerQuote(o) && !o.has("--unround")
     val gross = account.startsWith("\0\0debit") || account.startsWith("\0\0credit")
     for (symbol in units) {
         val value = if (adjusted != "" && symbol == adjusted) prior else reportAmount(account,symbol,sums,o)
@@ -79,7 +80,7 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
             val scaled = scaledPayment(styles,symbol)
             if (!scaled && offset < 0 && !o.has("--unround") && !reportTruth(paymentValue(symbol,n,priceStyle(o.lotStyles,symbol),offset))) continue
             val shown = if (scaled || offset != 0) n else if (adjusted != symbol && unroundedRegister(o) && amountFor(sums,nativeKey(symbol)) == 0L) quoteChange(n,style.precision)
-                else if (o.command == "reg" && (sums.contains(displayKey(symbol)) || multiExchange(o))) quoteChange(n,style.precision)
+                else if (valued || (o.command == "reg" && (sums.contains(displayKey(symbol)) || multiExchange(o)))) quoteChange(n,style.precision)
                 else if (gain && amountFor(sums,code("\0gain",symbol)) != 0L) n
                 else if (gain && !o.has("--unround")) quoteChange(n,style.precision)
                 else if (!styles.contains("\0lotScale"+symbol) && symbol != "" && !o.has("--unround") && styles.contains(symbol) && !single) rounded(n,style.precision) else n
@@ -87,7 +88,7 @@ fun totalLines(sums: MutableMap<String,Long>, units: MutableList<String>, styles
             // occupies no display line. An entirely empty total prints 0.
             val isolated = o.settlements.contains(symbol) && n == amountFor(sums,nativeKey(symbol))
             if (shown == 0L && o.settlements.contains(symbol) && (!isolated || adjusted != "")) continue
-            if (shown == 0L && (gain || (o.command == "bal" && o.has("--dc")) || multiExchange(o))) continue
+            if (shown == 0L && (valued || gain || (o.command == "bal" && o.has("--dc")) || multiExchange(o))) continue
             if (result != "") result = result+"\n"
             // Costs alone do not declare a commodity's display precision,
             // even when several of them contribute to the same balance.

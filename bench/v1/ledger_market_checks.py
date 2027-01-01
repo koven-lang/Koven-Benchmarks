@@ -412,6 +412,69 @@ def cases(repo):
             yield (f"fx/field/{kind}/{name}", source, ["--no-revalued", "-X", "$", "--price", *view, "Stock"],
                    b"" if empty else None)
 
+    # A converted amount can cancel native cash while a second currency
+    # remains. Reversing the date can reveal a hidden fraction.
+    for name, first, last, day, price in (
+        ("net", "3 EUR", "$-1.00", 2, "$0"),
+        ("visible", "3 EUR", "$-1.00", 2, "$0.006"),
+        ("subcent", "$-1.00", "3 EUR", 3, "$0.001"),
+        ("negative", "$-1.00", "3 EUR", 3, "$-0.005"),
+        ("half", "$1.00", "$-1.00", 3, "$0.005"),
+        ("offset", "$-1.00", "$1.00", 2, "$1.005"),
+        ("opposite", "$-1.00", "$1.00", 2, "$1.001"),
+        ("mixed", "3 EUR", "$-1.00", 3, "$1.001"),
+        ("mixed-reverse", "3 EUR", "$-1.00", 2, "$1.001"),
+        ("double", "1 ABC", "2 ABC", 2, "$0.0051"),
+        ("sale", "1 ABC", "$1.00", 2, "$-1.001"),
+    ):
+        source = (f"2024/01/03 Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                  "2024/01/03 Buy 1\n    Stock:B    1 ABC\n    Bank\n\n"
+                  f"2024/01/{day:02} Buy 2\n    Stock:C    {last}\n    Bank\n\n"
+                  f"P 2024/01/02 ABC $1\nP 2024/01/03 ABC {price}\nP 2024/01/04 ABC $2.00\n")
+        for mode, opts in (("exact", ["--unround"]), ("display", [])):
+            for view in ([], ["-j"], ["-J"]):
+                yield (f"net/{name}/{mode}/{''.join(view) or 'plain'}", source,
+                       ["-V", "--sort", "account", *opts, *view, "Stock"], None)
+
+    # An open position has two currencies without an explicit cost. A
+    # first quote switches units, including when revaluations are hidden.
+    for start, finish in ((1, 2), (2, 1)):
+        for leg in ("$1.00", "1 ABC"):
+            source = (f"2024/01/{start:02} Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                      f"2024/01/{finish:02} Buy 1\n    Stock:B    {leg}\n    Bank\n\n"
+                      "P 2024/01/02 ABC $3.00\n")
+            for option, flags in (("market", ["-V"]), ("target", ["-X", "$"])):
+                for key, view in (("amount", ["--plopen", "-j"]), ("total", ["-J"]), ("exact", ["--unround", "-J"])):
+                    golden = b"2024-01-01 0\n" if key == "amount" and start == 1 and leg == "$1.00" else None
+                    yield (f"switch/{start}/{leg}/{option}/{key}", source,
+                           ["--no-revalued", *flags, *view, "Stock"], golden)
+
+    # Reverse across the first quote, then close the unpriced position.
+    # A fraction hidden before the first visible row is already in that
+    # row's total. Hiding the same fraction later creates an adjustment.
+    for name, first, second, day, end, prices in (
+        ("close", "1 ABC", "-1 ABC", 1, 3, "P 2024/01/02 ABC $3.00\n"),
+        ("early", "1 ABC", "1 EUR", 2, 2, "P 2024/01/01 ABC $1.00\nP 2024/01/02 ABC $0.005\n"),
+        ("late", "1 EUR", "1 ABC", 2, 2, "P 2024/01/01 ABC $1.00\nP 2024/01/02 ABC $0.005\n"),
+    ):
+        source = (f"2024/01/02 Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                  f"2024/01/{day:02} Buy 1\n    Stock:B    {second}\n    Bank\n\n"
+                  f"2024/01/{end:02} Buy 2\n    Stock:C    2 EUR\n    Bank\n\n" + prices)
+        for view in (["-J"], ["-j"], ["--unround", "-J"], ["--unround", "-j"],
+                     ["--no-revalued", "-J"], ["--no-revalued", "--unround", "-J"]):
+            yield (f"first/{name}/{'/'.join(view)}", source, ["-V", "--sort", "account", *view, "Stock"], None)
+
+    # Cross the first quote twice. Undoing the conversion must restore
+    # the original units and reverse the price in the same adjustment.
+    for amount in ("$-3.00", "1 EUR"):
+        source = ("2024/01/01 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                  f"2024/01/02 Buy 1\n    Stock:B    {amount}\n    Bank\n\n"
+                  "2024/01/01 Buy 2\n    Stock:C    2 EUR\n    Bank\n\nP 2024/01/02 ABC $3.00\n")
+        for mode, opts in (("exact", ["--unround"]), ("display", [])):
+            for view in ([], ["-j"], ["-J"]):
+                yield (f"return/{amount}/{mode}/{''.join(view) or 'plain'}", source,
+                       ["-V", "--sort", "account", *opts, *view, "Stock"], None)
+
 
 def check(candidate, upstream, repo, output):
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
@@ -440,7 +503,7 @@ def check(candidate, upstream, repo, output):
     # Bind replay to the ordered sources, invocations and upstream output.
     inventory = [(k, r["source"], r["args"], r["reference"]) for k, r in rows.items()]
     identity = digest(json.dumps(inventory).encode())
-    if identity != "84ff9eed35ac5ccadcf00620fb9ef854ec2a7189b815234e20656c0f9766d5c8":
+    if identity != "29f45fb2f57e2c34fb7391819af7f2fb98855b86c253289aa5dc1224b60bcc1b":
         raise ValueError(("market cases or reference changed", len(rows), identity))
     output.write_text(json.dumps(dict(binaries=binaries, inventory=identity, cases=rows), indent=2) + "\n")
     passed = sum(row["match"] for row in rows.values())

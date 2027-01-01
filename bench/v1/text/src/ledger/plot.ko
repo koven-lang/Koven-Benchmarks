@@ -106,3 +106,12 @@ fun plotNumber(value: Value): String {
 fun plotPoint(day: String, number: String): Unit {
     println(shortDate(day,"%Y-%m-%d")+" "+number)
 }
+
+// Adding converted holdings to a native currency keeps a component even
+// when their sum is zero. A multi-component balance has no scalar quantity.
+fun nettedCurrency(sums: MutableMap<String,Long>, symbols: MutableList<String>): Boolean {
+    for (symbol in symbols) {
+        if (amountFor(sums,code("",symbol)) == 0L && amountFor(sums,nativeKey(symbol)) != 0L) return true
+    }
+    return false
+}
