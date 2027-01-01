@@ -127,10 +127,17 @@ fun decodeInput(a: Array<UByte>, encoding: String): String {
     return s
 }
 
-fun inputText(a: Array<UByte>, o: Config, inout initial: Int): String {
+fun inputText(a: Array<UByte>, o: Config, inout initial: Int, inout firstRows: Int): String {
     // Detect the decoder's initial block after decompression, before
     // decoding removes a BOM or replaces invalid UTF-8 bytes.
-    if (o.has("stop-on-nonmatch")) initial = fileProbeBytes(a,o)
+    if (o.has("stop-on-nonmatch")) {
+        initial = fileProbeBytes(a,o)
+        if (initial > 0) {
+            for (i in 0..<3) {
+                if (a[i] == 10u) firstRows = firstRows+1
+            }
+        }
+    }
     val limit = o.num("max-bytes",67108864)
     val encoding = o.get("encoding","auto")
     if (limit >= a.size) return decodeInput(a,encoding)
@@ -175,7 +182,7 @@ fun binaryInfo(s: String, o: Config, recursive: Boolean, mmap: Boolean, pats: Mu
     var i = 0
     while (i < a.size && a[i].toInt() != 0) { i = i+1 }
     val skip = recursive && !o.has("binary")
-    if (mmap && i >= 65536) {
+    if (mmap && i >= 65536 && (o.has("multiline") || o.has("json"))) {
         var start = 0
         var j = 0
         while (j < a.size) {
@@ -206,16 +213,16 @@ fun binaryMessage(name: String, bin: Binary): Unit {
     output(prefix + reason + " (found \"\\0\" byte around offset ${bin.offset})\n")
 }
 
-fun inputFile(a: Array<UByte>, path: String, o: Config, inout initial: Int): String {
+fun inputFile(a: Array<UByte>, path: String, o: Config, inout initial: Int, inout firstRows: Int): String {
     if (o.has("search-zip") && (path.endsWith(".Z") || (a.size >= 2 && unit16(a,0,false) == 8093))) {
         val data = unlzw(a)
-        return inputText(data,o,&initial)
+        return inputText(data,o,&initial,&firstRows)
     }
     if (o.has("search-zip") && (path.endsWith(".gz") || (a.size >= 2 && unit16(a,0,false) == 8075))) {
         val data = gunzip(a)
-        return inputText(data,o,&initial)
+        return inputText(data,o,&initial,&firstRows)
     }
-    return inputText(a,o,&initial)
+    return inputText(a,o,&initial,&firstRows)
 }
 
 fun beforeBinary(text: String, stop: Int): String {

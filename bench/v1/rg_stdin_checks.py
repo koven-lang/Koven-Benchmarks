@@ -84,6 +84,52 @@ def file_cases():
         for flags in ('-m1 -A1', '--passthru', '-c'):
             yield f'--stop-on-nonmatch --stats -v {flags} x {path}', b'x\nz\ny\0', 0
     yield '--stop-on-nonmatch --stats -v -n x -', b'pre\nx\nz\ny\0' + b'z'*9000, 4
+    # Binary context is offered before an inverted match. A rejected
+    # context row still contributes to the searched group's byte count.
+    for target in ('--no-mmap x input', 'x -'):
+        for payload in (b'x\ny\0' + b'y'*8188 + b'\n', b'xxx\ny\0' + b'z\n'*4300,
+                     b'xxx\ny\0' + b'y'*65535 + b'\n', b'x\ny\n' + b'x'*9000 + b'\0'):
+            yield f'--stop-on-nonmatch --stats -v -B1 {target}', payload, 0
+    # A positive row ends the first inverted group only inside its
+    # own block. Keep the shared position and binary notice in sync.
+    for flags in ('-v', '-v -A1', '-v -B1', '-v -m1'):
+        for head in (b'y\nx\n', b'yyy\nx\n'):
+            yield f'--stop-on-nonmatch --stats {flags} x -', head + b'x'*9000 + b'\0', 0
+    yield '--stop-on-nonmatch --stats -v x -', b'y\nx\0' + b'y'*9000 + b'\n', 0
+    # The next complete row in the same block still receives pending
+    # after-context, without a separator. Numbering distinguishes them.
+    yield '--stop-on-nonmatch --stats -v -n -A1 x -', b'yyy\nx\nxx\n', 0
+    yield '--stop-on-nonmatch --stats -v -n -A1 x -', b'yyy\nx\ny\n', 0
+    # Slice search detects the initial binary byte before offering
+    # records. The choice is automatic only for at most ten files.
+    for flags in ('--mmap', '--no-mmap', '--mmap --no-mmap', '--no-mmap --mmap',
+                  '-E utf-8', '--mmap -E utf-8', '-E none', '--no-mmap -E none'):
+        yield f'--stop-on-nonmatch --stats {flags} -m1 x input', b'xx\nx\n\0y\n', 0
+    for count in (10, 11):
+        yield '--stop-on-nonmatch --stats -m1 x ' + ' '.join(['input']*count), b'\0x\ny\n', 0
+    for encoding in ('utf-8-sig', 'utf-16-le', 'utf-16-be'):
+        bom = '\ufeff' if encoding.startswith('utf-16') else ''
+        yield '--stop-on-nonmatch --stats --mmap -m1 x input', (bom + '\0x\ny\n').encode(encoding), 0
+    # Absolute anchors force a line-at-a-time search. A line anchor
+    # keeps the fast inverted group, even for the same matching row.
+    for pattern in (r'\Ax', r'x\z', '(?-m)^x', '^x$'):
+        yield f'--stop-on-nonmatch --stats -v -n {pattern} -', b'yyy\nx\ny\n', 0
+    # After the initial binary probe, test only selected records and
+    # their context. A hit beyond -m1 must not retroactively suppress output.
+    yield '--stop-on-nonmatch -B1 x input', b'y'*65535+b'\n\0y\nx\n', 0
+    yield '--stop-on-nonmatch -v x input', b'x'*65535+b'\n\0y\n', 0
+    yield '--stop-on-nonmatch -m1 x input', b'x\nx\n'+b'z'*65536+b'\0x\n', 0
+    yield '--stop-on-nonmatch -A1 x input', b'y'*65535+b'\nx\n\0y\n', 0
+    yield '--stop-on-nonmatch --stats -m1 -z x input', b'xx\nx\n\0y\n', 0
+    # Do not rewrite literal anchors inside a class, including a POSIX
+    # sub-class or a leading literal closing bracket.
+    yield '-n (?-m)[[:digit:]$] -', b'$\nz\n7\n', 0
+    yield '-n (?-m)[]^] -', b'^\nA\n', 0
+    yield '--stop-on-nonmatch --stats -m1 -z x input.gz', gzip.compress(b'xx\nx\n\0y\n', mtime=0), 0
+    yield '--stop-on-nonmatch --stats -v -m1 x input', b'y\nx', 0
+    # A skipped gap can require a separator just before a binary notice.
+    for tail in (b'\0x\nx\n', b'x\n\0y\n', b'x\n\0y\nx\n'):
+        yield '--stop-on-nonmatch --stats -n -v -A1 x input', b'x\n'+b'z'*65533+b'\n'+tail, 0
     # A binary inverted group cannot extend into the next decoder
     # block. A complete probe row frees space unless context retains it.
     for flags in ('', '-m1', '-A1'):
@@ -415,8 +461,8 @@ def check(candidate, reference, root):
             pipes += 1
         else:
             print('pipe', args, repr(prefix)[:120], last, want, got)
-    print('rg stdin controls', controls, '/ 2 files', files, '/ 346 pipes', pipes, '/ 116')
-    return int(controls != 2 or files != 346 or pipes != 116)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 394 pipes', pipes, '/ 116')
+    return int(controls != 2 or files != 394 or pipes != 116)
 
 
 if __name__ == '__main__':

@@ -111,6 +111,10 @@ fun grepRegex(source: String, skip: Int, raw: Boolean, allowNul: Boolean): Strin
     }
 }
 
+fun leadingFlag(text: String): Boolean =
+    text.startsWith("(?i)") || text.startsWith("(?-i)") || text.startsWith("(?-u)") || text.startsWith("(?s)") ||
+    text.startsWith("(?m)") || text.startsWith("(?-m)")
+
 fun grepPattern(source: String, o: Config, ignore: Boolean, literal: Boolean): Regex {
     var fold = ignore
     var raw = o.has("no-unicode")
@@ -118,7 +122,7 @@ fun grepPattern(source: String, o: Config, ignore: Boolean, literal: Boolean): R
     var lines = o.has("multiline")
     var text = source.clone()
     if (!literal) {
-        while (text.startsWith("(?i)") || text.startsWith("(?-i)") || text.startsWith("(?-u)") || text.startsWith("(?s)") || text.startsWith("(?m)") || text.startsWith("(?-m)")) {
+        while (leadingFlag(text)) {
             if (text.startsWith("(?-u)")) raw = true
             if (text.startsWith("(?-m)")) lines = false
             if (text.startsWith("(?m)")) lines = true

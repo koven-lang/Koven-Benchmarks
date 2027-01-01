@@ -50,7 +50,7 @@ fun readList(path: String): Result<String,IoError> {
 }
 
 enum class SearchInput {
-    Bytes(data: Array<UByte>, binaryRow: Int),
+    Bytes(data: Array<UByte>, binaryRow: Int, invertEnd: Int),
     Quiet(found: Boolean)
 }
 
@@ -81,13 +81,33 @@ fun stdinMatches(data: MutableList<UByte>, start: Int, stop: Int, utf8: Boolean,
     return spans(line,pats,o).size != 0
 }
 
+// The fast inverted matcher needs a line terminator. An absolute
+// anchor, unlike a normal ^ or $, requires individual records.
+fun absoluteAnchor(o: Config, pats: MutableList<Regex>): Boolean {
+    var index = 0
+    for (p in pats) {
+        var absolute = false
+        var text = o.patterns[index].clone()
+        while (leadingFlag(text)) {
+            if (text.startsWith("(?-m)")) absolute = true
+            if (text.startsWith("(?m)")) absolute = false
+            text = cut(text,if (text.startsWith("(?-")) 5 else 4,text.byteLength())
+        }
+        index = index+1
+        for (op in p.code) {
+            if ((op.kind == 2 || op.kind == 3) && (absolute || p.source[op.a] == '\\')) return true
+        }
+    }
+    return false
+}
+
 // Inspect complete records only, retaining the original bytes for scan()
 // to render matches, context and offsets. Whole-input transforms keep
 // their original EOF path. Never rescan a partial line on a short read.
 fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Boolean): Result<SearchInput,IoError> {
-    if (path != "-") return Ok(SearchInput.Bytes(File.readBytes(o.get("file:" + path,path),67108864)?,-1))
+    if (path != "-") return Ok(SearchInput.Bytes(File.readBytes(o.get("file:" + path,path),67108864)?,-1,-1))
     // Still run the printer on an empty input for counts and file lists.
-    if (o.num("max-bytes",-1) == 0) return Ok(SearchInput.Bytes(Array<UByte>(0) { i -> 0u },-1))
+    if (o.num("max-bytes",-1) == 0) return Ok(SearchInput.Bytes(Array<UByte>(0) { i -> 0u },-1,-1))
     var binaryRow = -1
     val without = o.has("files-without-match")
     val brief = o.has("quiet") || o.has("files-with-matches")
@@ -116,6 +136,8 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
         (!o.has("stats") || (stop && !brief))
     val unlimited = left < 0 && convert && stopOnBinary && !stop
     val binaryStats = stop && convert && stopOnBinary && o.has("stats")
+    val fastInvert = binaryStats && invert && !pass && !absoluteAnchor(o,pats)
+    var invertEnd = -1
     var early = (left > 0 || unlimited || stopAtGap || binaryStats) && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
         (!pass || stopAtGap) && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
     var complete = 0
@@ -156,6 +178,9 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
             if (plain.start > start) start = plain.start
             base = start
         } else if (plain.enabled && plain.nul >= 0 && plain.nul < blockEnd && binaryRow < 0) binaryRow = complete
+        // Only the first inverted group consumes a positive row as
+        // lookahead, and only if that row is complete in this block.
+        var grouping = fastInvert && !stopPending
         val prior = complete
         var matched = trailing > 0 || pass
         while (pos < blockEnd) {
@@ -191,13 +216,17 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
                 trailing = after
                 // The slow matcher tests exhaustion on its next record.
                 if (stopAtGap && !first && (pass || stopPending)) trailing = 1
-                stopPending = stopAtGap
+                stopPending = stopAtGap || fastInvert
+            } else if (stopPending && grouping) {
+                grouping = false
+                if (trailing > 0) trailing = trailing-1
             } else if (stopPending) {
                 left = 0
                 trailing = 0
             } else if (trailing > 0) trailing = trailing-1
             if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) break
         }
+        if (fastInvert && stopPending && invertEnd < 0) invertEnd = complete
         if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) {
             // A NUL after the hit matters only in the same decoder block.
             // Do not expose unread buffered bytes to binaryInfo or scan.
@@ -205,7 +234,7 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
                 while (pos < blockEnd && data[pos] != 0u) { pos = pos+1 }
                 if (pos < blockEnd) binaryRow = prior
             }
-            return Ok(SearchInput.Bytes(Array<UByte>(blockEnd) { i -> data[i] },binaryRow))
+            return Ok(SearchInput.Bytes(Array<UByte>(blockEnd) { i -> data[i] },binaryRow,invertEnd))
         }
         // Later untranscoded reads retain partial records and context.
         if (!utf8) {
@@ -220,5 +249,5 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
         val found = start < data.size && (stdinMatches(data,start,data.size,utf8,raw,o,pats) != invert)
         return Ok(SearchInput.Quiet(found))
     }
-    return Ok(SearchInput.Bytes(Array<UByte>(data.size) { i -> data[i] },binaryRow))
+    return Ok(SearchInput.Bytes(Array<UByte>(data.size) { i -> data[i] },binaryRow,invertEnd))
 }

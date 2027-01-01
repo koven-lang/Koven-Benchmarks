@@ -265,13 +265,14 @@ fun invertedBlockEnd(offsets: Array<Int>, first: Int, start: Int, probe: Int,
 // The fast inverted search advances through the next positive row
 // before offering the first inverted hit to the printer. Account for
 // complete rows in this decoder block without counting additional hits.
-fun invertedGroupEnd(lines: Array<String>, first: Int, start: Int, limit: Int,
+fun invertedGroupEnd(lines: Array<String>, first: Int, start: Int, limit: Int, includeTail: Boolean,
                      o: Config, pats: MutableList<Regex>): Int {
     var i = first+1
     var offset = start
-    while (i+1 < lines.size) {
+    // A slice exposes even its final unterminated record.
+    while (i+1 < lines.size || (includeTail && i < lines.size)) {
         val raw = lines[i].clone()
-        val end = offset+byteSize(raw)+1
+        val end = offset+byteSize(raw)+(if (i+1 < lines.size) 1 else 0)
         if (end > limit) break
         offset = end
         val line = if (o.has("crlf") && raw.endsWith("\r")) cut(raw,0,raw.byteLength()-1) else raw
@@ -281,7 +282,7 @@ fun invertedGroupEnd(lines: Array<String>, first: Int, start: Int, limit: Int,
     return offset
 }
 
-fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Config, pats: MutableList<Regex>, bin: Binary, binaryRow: Int, probe: Int): Outcome {
+fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Config, pats: MutableList<Regex>, bin: Binary, binaryRow: Int, probe: Int, streamEnd: Int, mapped: Boolean): Outcome {
     if (o.has("multiline") || o.has("json")) {
         if (bin.skip && bin.stop == 0) return Outcome(false,0,0,0,0L)
         if (bin.skip) {
@@ -307,7 +308,8 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
     val max = o.num("max-count",2147483647)
     val delim = if (o.has("null-data")) "\0" else "\n"
     val crlf = o.has("crlf") && !o.has("null-data")
-    if (bin.skip && (bin.stop == 0 || counts || without)) return Outcome(false,0,0,0,0L)
+    val late = mapped && bin.offset >= 65536
+    if (!late && bin.skip && (bin.stop == 0 || counts || without)) return Outcome(false,0,0,0,0L)
     val split = text.split(delim)
     val lines = when (split) {
         is Ok -> split.success
@@ -319,7 +321,10 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
     var matches = 0
     var total = 0
     var emitted = -1
-    var binarySeen = bin.offset >= 0 && (!stop || binaryRow < 0)
+    val invertEnd = if (mapped && stop && invert && !pass && !absoluteAnchor(o,pats)) end else streamEnd
+    var grouping = invertEnd > 0
+    var detected = if (late) -1 else bin.offset
+    var binarySeen = detected >= 0 && (!stop || (binaryRow < 0 && (mapped || bin.stop == 0)))
     var last = -1
     var i = 0
     var offset = 0
@@ -328,7 +333,7 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         offsets[i] = offset
         val raw = lines[i].clone()
         val n = byteSize(raw)
-        val suppress = bin.offset >= 0 && (if (binaryRow >= 0) i >= binaryRow else offset+n+1 > bin.stop)
+        var suppress = detected >= 0 && (if (binaryRow >= 0) i >= binaryRow else offset+n+1 > bin.stop)
         if (suppress) binarySeen = true
         if (suppress && (bin.skip || (matches > 0 && !counts && !stats && (!context || binaryRow < 0 || i <= last)))) break
         val paired = crlf && i+1 < lines.size && raw.endsWith("\r")
@@ -338,10 +343,57 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         // Matches inside the final after-context still count, but cannot
         // start a new window. Passthru and stop-on-nonmatch cap selection.
         val selected = (matches < max || (!pass && !stop)) && ((hits.size != 0) != invert)
-        if (selected) {
+        // The row ending the first inverted group is already consumed.
+        // Only trailing context at the end of the block can print it.
+        val gap = grouping && i < invertEnd && hits.size > 0 && matches > 0
+        if (gap) {
+            grouping = false
+            if (i+1 < invertEnd) {
+                // The slow matcher still owes the next context row.
+                if (i <= last) last = i+1
+                offset = offset+n+1
+                i = i+1
+                continue
+            }
+        }
+        var visibleEnd = i
+        // Beyond the initial 64 KiB a slice checks only rows actually
+        // offered to the sink. Include context and inverted selections,
+        // and never inspect a match beyond the requested stopping point.
+        if (late && detected < 0 && (selected || i <= last || pass)) {
+            var row = if (selected && before < i) i-before else if (selected) 0 else i
+            if (row <= emitted) row = emitted+1
+            while (row <= i) {
+                if (lines[row].contains("\0")) {
+                    val bytes = asBytes(lines[row])
+                    var pos = 0
+                    while (pos < bytes.size && bytes[pos] != 0u) { pos = pos+1 }
+                    detected = offsets[row]+pos
+                    suppress = true
+                    binarySeen = true
+                    break
+                }
+                row = row+1
+            }
+            if (suppress) {
+                // When walking a directory, the summary sink drops a
+                // binary file, but retains the work already counted.
+                if (bin.skip && !standard) return Outcome(without,matches,total,detected,0L)
+                if (row < i) visibleEnd = row
+                if (bin.skip && row == i) {
+                    offset = detected
+                    break
+                }
+            }
+        }
+        // A binary before-context record rejects the whole inverted
+        // group. The matcher has already advanced, but the printer has
+        // not counted a hit, even with statistics enabled.
+        val blocked = visibleEnd < i || (!late && selected && suppress && standard && stop && invert && !pass && before > 0 && i > emitted+1)
+        if (selected && !blocked) {
             // The standard printer stops at the first binary context
             // record, before the following match can be reported.
-            if (suppress && i > 0 && (before > 0 || emitted >= 0) && standard && !stats && !(stop && pass)) {
+            if (!late && suppress && i > 0 && (before > 0 || emitted >= 0) && standard && !stats && !(stop && pass)) {
                 if (emitted >= 0 && i-before > emitted+1 && !o.has("no-context-separator"))
                     output(separator(o.get("context-separator","--")) + terminator(o))
                 break
@@ -351,26 +403,33 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
             // printer counts only actual pattern spans, which are absent.
             total = total+(if (invert && !standard) 1 else hits.size)
             if (matches <= max) last = if (after > end-i) end else i+after
-            if ((quiet || list) && !stats) break
+            if ((quiet || list) && !stats && !(late && bin.skip && without)) break
         }
         val printRow = standard && (selected || i <= last || pass)
-        if (printRow && !suppress) {
+        // Before-context preceding a newly detected binary match
+        // has already been delivered by the slice searcher.
+        val priorContext = late && selected && i > emitted+1 && (before > 0 || (context && emitted >= 0))
+        if (printRow && (!suppress || priorContext)) {
             if (emitted == -1) {
                 if (previous) fileSeparator(o,context && !pass,false)
                 if (show && o.has("heading")) output(paint(name,"path",o) + (if (o.has("null")) "\0" else terminator(o)))
             }
             var from = if (selected && before < i) i-before else if (selected) 0 else i
             if (from <= emitted) from = emitted+1
-            if (context && emitted >= 0 && from > emitted+1 && !o.has("no-context-separator")) output(separator(o.get("context-separator","--")) + terminator(o))
-            while (from < i) {
+            if (context && selected && emitted >= 0 && from > emitted+1 && !o.has("no-context-separator")) output(separator(o.get("context-separator","--")) + terminator(o))
+            while (from < visibleEnd) {
                 val prev = lines[from].clone()
                 val pair = crlf && prev.endsWith("\r")
                 val body = if (pair) cut(prev,0,prev.byteLength()-1) else prev.clone()
                 rawOutput(display(o,pats,name,body,from+1,offsets[from],hits,true,if (pair) "\r\n" else delim.clone()),o)
                 from = from+1
             }
-            rawOutput(display(o,pats,name,line,i+1,offset,hits,!selected,eol),o)
+            if (!suppress) rawOutput(display(o,pats,name,line,i+1,offset,hits,!selected,eol),o)
             emitted = i
+        }
+        if (visibleEnd < i) {
+            if (!invert && !pass && matches == 0) offset = 0
+            break
         }
         // A hit past -m is unselected too. Emit it as context, if
         // requested, before stopping on this first unselected row.
@@ -378,19 +437,23 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         // The standard printer also stops at the first binary match
         // or context record, even when collecting statistics.
         if (stop && suppress && printRow) {
-            if (stats && invert && !pass && selected && matches == 1) {
+            if (stats && invert && !pass && selected && matches == (if (blocked) 0 else 1)) {
                 val limit = invertedBlockEnd(offsets,i,offset,probe,before,context,o)
-                offset = invertedGroupEnd(lines,i,offset,limit,o,pats)
+                offset = invertedGroupEnd(lines,i,offset,limit,mapped,o,pats)
             }
             break
         }
-        if (!selected && matches > 0 && stop) break
+        if (grouping && i < invertEnd && selected && matches == max && after == 0) {
+            offset = invertedGroupEnd(lines,i,offset,2147483647,mapped,o,pats)
+            break
+        }
+        if (!selected && matches > 0 && stop && !gap) break
         i = i+1
     }
     val found = matches > 0
     if (found && binarySeen && standard) {
         if (previous && emitted == -1) fileSeparator(o,context && !pass,true)
-        binaryMessage(name,bin)
+        binaryMessage(name,Binary(detected,bin.stop,bin.skip))
     }
     if (list && !quiet && found != without) output(filename + (if (o.has("null")) "\0" else terminator(o)))
     if (!list && !quiet && counts && (found || o.has("include-zero"))) {
@@ -398,10 +461,39 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         if (show) output(name + (if (o.has("null")) "\0" else ":"))
         output("${n}" + terminator(o))
     }
+    // The slice searcher reports at most the first detected binary
+    // byte, even when the matcher has read beyond that position.
+    if (mapped && detected >= 0 && detected < offset) offset = detected
     return Outcome(found != without,matches,total,if (offset > text.byteLength()) text.byteLength() else offset,0L)
 }
 
-public fun run(args: Array<String>): Result<Unit, IoError> {
+public fun run(args: Array<String>): Result<Unit, IoError> = runSearch(args,false)
+public fun runLinux(args: Array<String>): Result<Unit, IoError> = runSearch(args,true)
+
+// The reference disables memory maps on macOS. Linux prefers a slice
+// for up to ten explicit regular files. Reproduce the search behaviour
+// using the bytes already read, without mapping a mutable file.
+fun preferSlice(o: Config, linux: Boolean): Boolean {
+    if (!linux || o.has("no-mmap") || o.has("search-zip")) return false
+    if (o.has("mmap")) return true
+    if (o.paths.size > 10) return false
+    for (path in o.paths) {
+        if (path == "-") return false
+        val info = File.metadata(path)
+        if (info is Err || info.success.kind != DirectoryEntryKind.File) return false
+    }
+    return true
+}
+
+fun sliceInput(o: Config, data: Array<UByte>): Boolean {
+    val encoding = o.get("encoding","auto")
+    if (encoding == "none") return true
+    if (encoding != "auto") return false
+    val first = if (data.size < 2) 0 else unit16(data,0,false)
+    return first != 65534 && first != 65279 && !(first == 61371 && data.size >= 3 && data[2] == 191u)
+}
+
+fun runSearch(args: Array<String>, linux: Boolean): Result<Unit, IoError> {
     val o = options(args)
     val pats = compileAll(o)
     if (!o.has("files") && o.num("max-count",-1) == 0) exitProcess(1)
@@ -412,7 +504,7 @@ public fun run(args: Array<String>): Result<Unit, IoError> {
     }
     if (o.get("pre","") != "" && o.get("host-index","") == "") fatal("preprocessor requires the process relay")
     val show = !o.has("no-filename") && (o.has("with-filename") || o.has("vimgrep") || targets.recursive || o.paths.size > 1)
-    return visit(o,pats,targets.files,show)
+    return visit(o,pats,targets.files,show,preferSlice(o,linux))
 }
 
 // Keep offsets in raw bytes for a byte expression, including a leading (?-u).
@@ -423,7 +515,7 @@ fun needsByteText(pats: MutableList<Regex>): Boolean {
     return false
 }
 
-fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show: Boolean): Result<Unit,IoError> {
+fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show: Boolean, slices: Boolean): Result<Unit,IoError> {
     var found = false
     val mark = markNow()
     var matched = 0
@@ -463,25 +555,24 @@ fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show:
                     }
                     is SearchInput.Bytes -> {
                         var initial = -1
-                        val decoded = inputFile(input.data,path,o,&initial)
+                        var firstRows = 0
+                        val decoded = inputFile(input.data,path,o,&initial,&firstRows)
                         val dataText = if (raw) asByteText(asBytes(decoded)) else decoded
-                        val bin = binaryInfo(dataText,o,!source.explicit,path != "-" && o.has("mmap"),pats)
-                        val text = if (bin.offset >= 0 && !bin.skip) convertNul(dataText) else dataText.clone()
+                        val mapped = slices && path != "-" && !o.flags.contains("file:" + path) && sliceInput(o,input.data)
+                        val bin = binaryInfo(dataText,o,!source.explicit,mapped,pats)
+                        val text = if (!mapped && bin.offset >= 0 && !bin.skip) convertNul(dataText) else dataText.clone()
                         var binaryRow = input.binaryRow
                         var probe = -1
-                        if (bin.offset >= 0 && !bin.skip && o.has("stop-on-nonmatch")) {
+                        if (!mapped && bin.offset >= 0 && !bin.skip && o.has("stop-on-nonmatch")) {
                             // Whole-stdin and -z paths can still expose the first
                             // three bytes separately. Never count a stripped BOM.
-                            if (path != "-" && !o.has("search-zip")) probe = initial
+                            if (path != "-") probe = initial
                             else if (bin.offset < initial) probe = initial
                             if (bin.stop == 0 && probe >= 0 && bin.offset >= probe) {
-                                binaryRow = 0
-                                for (i in 0..<(if (probe > 0) 3 else 0)) {
-                                    if (input.data[i] == 10u) binaryRow = binaryRow+1
-                                }
+                                binaryRow = firstRows
                             }
                         }
-                        scan(text,name,show,found,o,pats,bin,binaryRow,probe)
+                        scan(text,name,show,found,o,pats,bin,binaryRow,probe,input.invertEnd,mapped)
                     }
                 }
                 searched = searched+1
