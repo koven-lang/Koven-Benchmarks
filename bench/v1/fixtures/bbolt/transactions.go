@@ -57,12 +57,43 @@ func snapshot(db *bolt.DB) {
 	must(reader.Rollback())
 }
 
+// Alternate bucket deletion and recreation. Copy physical bytes between
+// completed writes. Tx.CopyFile synthesizes a fresh pair of meta pages,
+// whereas this test checks the two different committed generations.
+func generations(db *bolt.DB) {
+	for i := 2; i <= 11; i++ {
+		must(db.Update(func(tx *bolt.Tx) error {
+			if tx.ID() != i {
+				panic("unexpected transaction id")
+			}
+			state := "new"
+			if i%2 == 0 {
+				state = "old"
+			}
+			update(tx, state)
+			b := tx.Bucket([]byte("records"))
+			if state == "old" {
+				must(b.Delete([]byte("pending")))
+			}
+			return b.Put([]byte("state"), []byte(strconv.Itoa(i)))
+		}))
+		data, err := os.ReadFile(db.Path())
+		must(err)
+		must(os.WriteFile(fmt.Sprintf("tx-%d.db", i), data, 0600))
+	}
+}
+
 func main() {
 	size, err := strconv.Atoi(os.Args[1])
 	must(err)
 	mode := os.Args[2]
 	db, err := bolt.Open(mode+".db", 0600, &bolt.Options{PageSize: size, InitialMmapSize: 2 << 20})
 	must(err)
+	if mode == "generations" {
+		generations(db)
+		must(db.Close())
+		return
+	}
 	if mode == "snapshot" {
 		snapshot(db)
 		must(db.Close())

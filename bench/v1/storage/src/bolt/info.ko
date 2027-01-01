@@ -245,7 +245,9 @@ public fun info(args: Array<String>): Result<Unit, IoError> {
     }
     val data = File.readBytes(pos[0],67108864)?
     if (output != "") checkDestination(output,data,true)
-    val db = catalog(data)
+    val db = catalog(data,true)
+    // Dump is a raw 16-byte line printer. Never cross a partial page.
+    if (cmd == "dump" && db.size%16 != 0) fail("page size is not a multiple of 16")
     if (cmd == "info") println("Page Size: ${db.size}")
     else if (cmd == "keys" || cmd == "get" || cmd == "buckets") lookup(data,db,cmd,pos,mode,form,&raw)
     else if (cmd == "page" || cmd == "dump") pageArgs(data,db,cmd,pos,mode,all)
