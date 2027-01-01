@@ -373,18 +373,25 @@ fun basicLot(t: Transaction, p: Posting, o: Options): Lot {
             }
             val digits = if (widePrice && !explicit) pricePrecision(p,cost.style,o) else cost.style.precision
             val divisor = if (total) abs(p.units.n) else 1000000000L
-            val rate = if (!explicit && wide == null && widePrice && cost.symbol != "")
-                largeTradeRate(cost.n,divisor,digits+6+p.units.style.precision) else ""
-            if (rate != "" && oversizedRate(rate)) {
+            // Market plots need the full lot key even without --lots.
+            // A written total may fit while its unit price does not.
+            val plotTotal = total && o.has("--plot-total") && marketRegister(o)
+            val places = digits+6+p.units.style.precision
+            val rate = if (wide == null && (plotTotal || (!explicit && widePrice && cost.symbol != "")))
+                largeTradeRate(cost.n,divisor,places) else ""
+            // unitLotRate rounds to billionths. Check that rounding directly
+            // from the total, keeping the full rate for the lot identity.
+            val overflow = rate != "" && if (!widePrice && places > 9)
+                oversizedRate(unsignedRate(largeTradeRate(cost.n,divisor,9))) else oversizedRate(unsignedRate(rate))
+            if (overflow) {
                 if (matching(o) || o.has("--average-lot-prices") || o.smallerUnits.contains(cost.symbol) ||
                     o.largerUnits.contains(p.units.symbol) || pricedTime(p,o)) unsupported("wide converted price")
                 val value = writtenPrice(cost.symbol,rate,1,averageDigits(p,o),reportPriceStyle(cost.symbol,cost.style,o))
-                if (day == "") day = postDate(t,p,o)
+                if (!explicit && day == "") day = postDate(t,p,o)
                 return largeLot(p.units.symbol,value,rate,fixed,day,tag,o)
             }
             var n = cost.n
             if (total && p.units.n != 0L) {
-                val places = digits+6+p.units.style.precision
                 // The exact quotient can overflow before rounding back into range.
                 if (rate != "" && places <= 9) n = amount(rate,"",false).n
                 else if (places > 9 && widePrice) {

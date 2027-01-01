@@ -51,7 +51,10 @@ fun oversizedRate(raw: String): Boolean {
 // A valid settlement can yield a per-unit price outside the signed
 // billionths range, either by division or by a carry at display precision.
 fun largeTradeRate(cost: Long, divisor: Long, places: Int): String {
-    if (divisor == 0L || cost/divisor < 9223372036854775807L/1000000000L) return ""
+    if (divisor == 0L) return ""
+    val whole = cost/divisor
+    val limit = 9223372036854775807L/1000000000L
+    if (whole > -limit && whole < limit) return ""
     return weightedRatio(cost,1L,0L,1L,divisor,places) ?: unsupported("trade price precision")
 }
 

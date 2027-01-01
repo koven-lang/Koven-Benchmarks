@@ -430,6 +430,12 @@ fun printEntry(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<S
             if (amount.startsWith("=")) raw = "= "+rest(amount,1).trim()
         }
         if (pair && i == 2) raw = ""
+        // The escapes used to keep lot separators inside a commodity
+        // are internal to the reader. Restore the quoted name at output.
+        if (raw.contains(" \\") && raw.contains("\"")) {
+            val label = quoted(p.units.symbol)
+            raw = replaceText(raw,protectCommodity(label),label)
+        }
         // Deferred automation notes already include the space after ';'.
         // The print layout wraps by account width, independent of the price.
         val line = draftLine(account,raw,"")

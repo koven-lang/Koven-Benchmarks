@@ -1,6 +1,7 @@
 package ledger
 import numbers.weightedRatio
 import koven.text.*
+import koven.math.*
 
 fun accountPlot(o: Options): Boolean =
     o.command == "bal" && !o.has("--format") && (o.has("--plot-amount") || o.has("--plot-total"))
@@ -114,4 +115,84 @@ fun nettedCurrency(sums: MutableMap<String,Long>, symbols: MutableList<String>):
         if (amountFor(sums,code("",symbol)) == 0L && amountFor(sums,nativeKey(symbol)) != 0L) return true
     }
     return false
+}
+
+fun plotZero(lots: MutableMap<String,BigDecimal>, key: String): Boolean {
+    borrow val amount = lots.requireValue(key)
+    return amount.signum() == 0
+}
+
+// A mixed register balance keeps zero components. Repricing or stripping
+// annotations rebuilds it, dropping zeros before distinct lots are merged.
+// A single lot can exceed the amount range before another cancels it.
+// Only exact zero tests are needed here, including after conversion.
+class PlotComponents(var lots: MutableMap<String,BigDecimal>, var annotated: Boolean, var date: String, var priced: Boolean) {
+    inout fun retains(t: Transaction, p: Posting, day: String, book: Book, o: Options, adjustment: Boolean): Boolean {
+        val tagged = hasDetails(p.raw) || hasTrade(p.raw)
+        // A fixed lot keeps its own identity but already contributes
+        // to the settlement currency when annotations are stripped.
+        val fixed = tagged && fixedHolding(p.raw)
+        val symbol = if (fixed) p.weight.symbol.clone() else p.units.symbol.clone()
+        if (!adjustment && p.units.n != 0L) {
+            val lot = if (tagged) before(postingSymbol(t,p,o,true),"\n") else symbol.clone()
+            val key = if (fixed) code(symbol,"\0fixed\0"+lot) else lot
+            val fresh = !this.lots.contains(key)
+            addCost(&this.lots,key,BigDecimal.fromLong(if (fixed) p.weight.n else p.units.n))
+            // A single amount closed before mixing leaves no balance entry.
+            if (this.lots.size == 1 && plotZero(this.lots,key)) {
+                this.lots = mutableMapOf()
+                this.annotated = false
+                this.date = ""
+            } else {
+                if (tagged) this.annotated = true
+                if (fresh && day == this.date && !this.priced)
+                    this.priced = valuation(quantity(0L,symbol,book.styles),day,book,o).symbol != symbol
+            }
+        }
+        if (this.lots.size < 2) return false
+        // A change of date invalidates the previous price lookup. On the
+        // same date only a newly introduced commodity can change the result.
+        if (day != this.date) {
+            this.date = day.clone()
+            this.priced = false
+            for ((key,n) in this.lots) {
+                val unit = before(key,"\0")
+                if (valuation(quantity(0L,unit,book.styles),day,book,o).symbol != unit) {
+                    this.priced = true
+                    break
+                }
+            }
+        }
+        if (this.priced) return false
+        if (!this.annotated && !(adjustment && tagged))
+            return !adjustment || this.lots.size > 2 || !this.lots.contains(symbol) || !plotZero(this.lots,symbol)
+        // Valuation merges fixed lots and cash into their settlement
+        // currency. A second merge drops a net zero only when an
+        // annotation still remains to be stripped.
+        var valued: MutableMap<String,BigDecimal> = mutableMapOf()
+        var strip = adjustment && tagged && !fixed
+        for ((key,n) in this.lots) {
+            if (n.signum() == 0) continue
+            if (after(key,"\0").startsWith("\0fixed\0")) addCost(&valued,before(key,"\0"),n)
+            else {
+                if (key.contains("\0")) strip = true
+                addCost(&valued,key,n)
+            }
+        }
+        var first = ""
+        var own = BigDecimal.fromLong(0L)
+        for ((key,n) in valued) {
+            if (strip && n.signum() == 0) continue
+            val unit = before(key,"\0")
+            // The adjustment subtracts the posting after stripping. A
+            // currency reopened from offsetting lots drops out as well.
+            if (adjustment && unit == symbol) {
+                own = exactCost(own.add(n))
+                continue
+            }
+            if (first != "" && first != unit) return true
+            first = unit
+        }
+        return first != "" && own.signum() != 0
+    }
 }

@@ -475,6 +475,110 @@ def cases(repo):
                 yield (f"return/{amount}/{mode}/{''.join(view) or 'plain'}", source,
                        ["-V", "--sort", "account", *opts, *view, "Stock"], None)
 
+    # A sale before the first quote leaves a zero component in a
+    # mixed balance. Moving back to the quote rebuilds the balance.
+    for amount in ("$-3.00", "1 EUR"):
+        closed = ("2024/01/01 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                  f"2024/01/02 Buy 1\n    Stock:B    {amount}\n    Bank\n\n"
+                  "2024/01/01 Buy 2\n    Stock:C    -1 ABC\n    Bank\n\nP 2024/01/02 ABC $3.00\n")
+        later = closed + "\n2024/01/02 Buy 3\n    Stock:D    $1.00\n    Bank\n"
+        for name, journal, opts in (("sale", closed, []), ("silent", closed, ["--no-revalued"]),
+                                    ("later", later, ["--unround"])):
+            golden = b"2024-01-01 1\n2024-01-02 3\n2024-01-02 0\n2024-01-01 0\n2024-01-01 0\n"
+            yield (f"closed/{amount}/{name}", journal, ["-V", "--sort", "account", *opts, "-J", "Stock"],
+                   golden if amount == "$-3.00" and name == "sale" else None)
+
+    # The adjustment subtracts the current posting from the new balance.
+    # Reopening the closed currency removes its zero component on that row.
+    for leg in ("1 ABC", "1 EUR"):
+        source = ("2024/01/01 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                  "2024/01/02 Buy 1\n    Stock:B    1 EUR\n    Bank\n\n"
+                  "2024/01/02 Buy 2\n    Stock:C    -1 EUR\n    Bank\n\n"
+                  f"2024/01/01 Buy 3\n    Stock:D    {leg}\n    Bank\n\nP 2024/01/02 ABC $3.00\n")
+        for mode, opts in (("exact", ["--unround"]), ("display", [])):
+            yield (f"closed/adjustment/{leg}/{mode}", source,
+                   ["-V", "--sort", "account", *opts, "-J", "Stock"], None)
+
+    # Only distinct lots that cancel after stripping keep a zero component.
+    for name, first, middle, last in (
+        ("tag", "1 ABC", "1 EUR (foo)", "-1 ABC"),
+        ("same", "1 ABC (foo)", "1 EUR", "-1 ABC (foo)"),
+        ("distinct", "1 ABC (foo)", "1 EUR", "-1 ABC"),
+        ("price", "1 ABC", "1 EUR @ $3.00", "-1 ABC"),
+        ("fixed", "1 ABC {=$3.00}", "$2.00", "-1 ABC"),
+    ):
+        source = (f"2024/01/01 Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                  f"2024/01/02 Buy 1\n    Stock:B    {middle}\n    Bank\n\n"
+                  f"2024/01/01 Buy 2\n    Stock:C    {last}\n    Bank\n\n")
+        yield (f"closed/lot/{name}", source, ["-V", "--sort", "account", "-J", "Stock"], None)
+
+    # A single currency closed before mixing is absent from the adjustment.
+    source = ("2024/01/01 Buy 0\n    Stock:A    1 DEF\n    Bank\n\n"
+              "2024/01/01 Buy 1\n    Stock:B    -1 DEF\n    Bank\n\n"
+              "2024/01/01 Buy 2\n    Stock:C    1 ABC\n    Bank\n\n"
+              "2024/01/02 Buy 3\n    Stock:D    1 EUR\n    Bank\n\n"
+              "2024/01/02 Buy 4\n    Stock:E    -1 EUR\n    Bank\n\n"
+              "2024/01/01 Buy 5\n    Stock:F    1 EUR\n    Bank\n\nP 2024/01/02 ABC $3.00\n")
+    yield ("closed/previous", source, ["-V", "--sort", "account", "-J", "Stock"], None)
+    symbol = ('2024/01/01 Buy 0\n    Stock:A    1 "closed-component"\n    Bank\n\n'
+              '2024/01/01 Buy 1\n    Stock:B    2 "closed-component"\n    Bank\n\n')
+    yield ("closed/symbol", symbol, ["-J", "Stock"], b"2024-01-01 1\n2024-01-01 3\n")
+
+    # Fixed lots merge at valuation. A remaining tag then strips the
+    # resulting zero, while an unannotated amount keeps both currencies.
+    for name, sale, tail in (("plain", "-2 DEF {=3 EUR}", "7 XYZ"),
+                             ("tag", "-2 DEF {=3 EUR}", "7 XYZ (two)"),
+                             ("date", "-3 ABC {=2 EUR}", "7 XYZ [2024/01/02]"),
+                             ("price", "-2 DEF {=3 EUR}", "7 XYZ {$2.00}"),
+                             ("same", "-2 ABC {=3 EUR}", "7 XYZ (two)")):
+        source = ("2024/01/01 Buy 0\n    Stock:A    2 ABC {=3 EUR}\n    Bank\n\n"
+                  f"2024/01/01 Buy 1\n    Stock:B    {sale}\n    Bank\n\n"
+                  f"2024/01/01 Buy 2\n    Stock:C    {tail}\n    Bank\n\n")
+        for mode in (["--sort", "account"], ["--no-revalued"]):
+            yield (f"closed/merge/{name}/{mode[0]}", source, ["-V", "-J", *mode, "Stock"], None)
+
+    # Brackets in a quoted name are not a lot date. An escaped quote
+    # does not terminate that name or hide a following real annotation.
+    for name, leg in (("suffix", '2 "Fund [USD]"'), ("prefix", '"Fund [USD]" 2'),
+                      ("tag", '2 "Fund [USD]" (foo)'), ("escape", r'2 "Fund \"A\" [USD]"')):
+        source = f"2024/01/01 Buy 0\n    Stock:A    {leg}\n    Bank\n\n"
+        for mode in (["--sort", "account"], ["--no-revalued"]):
+            yield (f"closed/quote/{name}/{mode[0]}", source, ["-V", "-J", *mode, "Stock"], b"2024-01-01 2\n")
+
+    # A user tag can have the same spelling as a fixation marker.
+    source = ("2024/01/01 Buy 0\n    Stock:A    1 ABC (fixed)\n    Bank\n\n"
+              "2024/01/01 Buy 1\n    Stock:B    -1 ABC\n    Bank\n\n"
+              "2024/01/01 Buy 2\n    Stock:C    7 DEF (x)\n    Bank\n\n")
+    yield ("closed/lot/literal-tag", source, ["-V", "-J", "--sort", "account", "Stock"], None)
+
+    # The reported quantity fits even when an implied unit price or an
+    # individual lot subtotal is larger than a signed billionths amount.
+    tiny = "2024/01/01 Buy 0\n    Stock:A    0.000000001 ABC {{=12 EUR}}\n    Bank\n\n"
+    large = ("2024/01/01 Buy 0\n    Stock:A    6000000000 ABC (foo)\n    Bank\n\n"
+             "2024/01/01 Buy 1\n    Stock:B    -6000000000 ABC (bar)\n    Bank\n\n"
+             "2024/01/01 Buy 2\n    Stock:C    6000000000 ABC (foo)\n    Bank\n\n")
+    for mode in (["--sort", "account"], ["--no-revalued"]):
+        yield (f"closed/range/price/{mode[0]}", tiny, ["-V", "-J", *mode, "Stock"], b"2024-01-01 12\n")
+        for label, amount, value in (
+            ("negative-fixed", "ABC {{=-12 EUR}}", "-12"),
+            ("negative", "ABC {{-12 EUR}}", "0.000000001"),
+            ("unitless", "{{12}}", "0.000000001"),
+        ):
+            source = tiny.replace("ABC {{=12 EUR}}", amount)
+            yield (f"closed/range/{label}/{mode[0]}", source, ["-V", "-J", *mode, "Stock"],
+                   f"2024-01-01 {value}\n".encode())
+        # A quotient can fit after truncation and overflow after rounding.
+        for label, qty, cost in (
+            ("carry", "0.999999999", "9223372027.631403771"),
+            ("below-half", "0.999999996", "9223371999.961287660"),
+        ):
+            for sign in ("", "-"):
+                source = tiny.replace("0.000000001", qty).replace("=12", sign + cost)
+                yield (f"closed/range/{label}/{sign or '+'}/{mode[0]}", source, ["-V", "-J", *mode, "Stock"],
+                       f"2024-01-01 {qty}\n".encode())
+        yield (f"closed/range/lot/{mode[0]}", large, ["-V", "-J", *mode, "Stock"],
+               b"2024-01-01 6000000000\n2024-01-01 0\n2024-01-01 6000000000\n")
+
 
 def check(candidate, upstream, repo, output):
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
@@ -503,7 +607,7 @@ def check(candidate, upstream, repo, output):
     # Bind replay to the ordered sources, invocations and upstream output.
     inventory = [(k, r["source"], r["args"], r["reference"]) for k, r in rows.items()]
     identity = digest(json.dumps(inventory).encode())
-    if identity != "29f45fb2f57e2c34fb7391819af7f2fb98855b86c253289aa5dc1224b60bcc1b":
+    if identity != "afc41ff17448bac73d5f2c663b2134e0a5232a1f27c42630cc89044c9bde415d":
         raise ValueError(("market cases or reference changed", len(rows), identity))
     output.write_text(json.dumps(dict(binaries=binaries, inventory=identity, cases=rows), indent=2) + "\n")
     passed = sum(row["match"] for row in rows.values())

@@ -469,7 +469,8 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         // Plot quantities as numbers, without scaling a rounded payment
         // back into billionths. A rounding carry can exceed Long there.
         val number = if (o.has("--plot-total")) {
-            if (registerQuote(o) && nettedCurrency(sums,symbols)) "0"
+            if (t.header != "revaluation" && amountFor(sums,"\0\0closed-component") != 0L) "0"
+            else if (registerQuote(o) && nettedCurrency(sums,symbols)) "0"
             else if (!computed || registerExchange(o) || switched) plotQuantity(sums,symbols,styles,o)
             else decimal(running,0,false,false)
         } else if (second != "") "0"
@@ -816,7 +817,8 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
                                  nothing(),nothing(),RegisterPosition(1,0),last))
     } else if (o.has("--format")) printText(formatted(o.opt("--format"),t,row,o,money,sum))
     else if (o.has("--plot-amount") || o.has("--plot-total")) {
-        val n = if (o.has("--plot-total")) plotQuantity(sums,symbols,styles,o)
+        val n = if (o.has("--plot-total") && account == "<Adjustment>" && amountFor(sums,"\0\0closed-component") != 0L) "0"
+                else if (o.has("--plot-total")) plotQuantity(sums,symbols,styles,o)
                 else plotQuantity(change,keys,styles,o)
         plotPoint(day,n)
     } else {
@@ -1110,6 +1112,7 @@ fun rememberDisplay(unit: String, exact: Boolean, sums: MutableMap<String,Long>,
 fun rewindBalance(p: Posting, styles: MutableMap<String,Style>, o: Options, inout change: MutableMap<String,Long>,
                   inout sums: MutableMap<String,Long>, symbols: MutableList<String>): MutableMap<String,Long> {
     var result: MutableMap<String,Long> = mutableMapOf()
+    if (o.has("--plot-total")) result["\0\0closed-component"] = amountFor(sums,"\0\0closed-component")
     for (symbol in symbols) {
         val key = code("",symbol)
         val style = styles[symbol] ?: unitStyle()
@@ -1151,6 +1154,8 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
     var open: MutableMap<String,Long> = mutableMapOf()
     var prior = ""
     var priced = false
+    var components = PlotComponents(mutableMapOf(),false,"",false)
+    val plotMarket = (ordered || silent) && o.has("--plot-total") && marketRegister(o) && !o.has("--plopen")
     var rewind: MutableMap<String,Long> = mutableMapOf()
     var i = 0
     while (i <= order.size) {
@@ -1270,6 +1275,12 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                         if (quoteChange(amountFor(correction,code("",unit)),style.precision) != 0L) show = true
                     }
                 }
+                // Subtracting the posting from the new balance removes its
+                // own zero component, but leaves any other closed currency.
+                if (plotMarket) {
+                    val retained = components.retains(entries[id].transaction,entries[id].posts[index],day,book,o,true)
+                    sums["\0\0closed-component"] = if (retained) 1L else 0L
+                }
                 adjustLots(entries[id].transaction,show,correction,units,book.styles,o,&window,&sums,&symbols,&last)
             } else if (prior != "" && prior != day) {
                 val deferred = zeroQuoted(open,sums,prior,day,book,o)
@@ -1345,6 +1356,10 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                 keys = mutableListOf()
             }
             if (quoted) continue
+        }
+        if (plotMarket) {
+            val retained = components.retains(entries[id].transaction,entries[id].posts[index],prior,book,o,false)
+            sums["\0\0closed-component"] = if (retained) 1L else 0L
         }
         passEntry(entries[id],index,book,o,&window,&sums,&symbols,&last)
     }

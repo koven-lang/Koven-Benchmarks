@@ -119,6 +119,23 @@ fun seconds(a: Amount): Amount {
     return Amount("s",a.n*scale,unitStyle())
 }
 
+// A commodity name can contain the separators used by the lot reader.
+// Protect those inside the quoted name only. readLiteral decodes the
+// escapes, while any following date, price, or tag remains visible.
+fun protectCommodity(raw: String): String {
+    if (!raw.contains("\"") || (!hasDetails(raw) && !hasTrade(raw) && !raw.contains(" ="))) return raw.clone()
+    val prefix = before(raw,"\"")
+    if (hasDetails(prefix) || hasTrade(prefix) || prefix.contains(" =")) return raw.clone()
+    val chars = raw.toCharArray()
+    val start = prefix.toCharArray().size
+    val end = evalLiteralEnd("",chars,start)
+    var name = segment(chars,start,end)
+    for (mark in arrayOf("[","{","(","@","=")) {
+        name = replaceText(name," "+mark," \\"+mark)
+    }
+    return prefix+name+segment(chars,end,chars.size)
+}
+
 fun posting(key: String, original: String, at: Int, input: String, marker: String, note: String, separate: Boolean, defaultUnit: String, comma: Boolean,
             names: MutableMap<String,String>, inout styles: MutableMap<String,Style>, o: Options): Posting {
     val raw = tradeText(input)
@@ -258,7 +275,7 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
         val key = if (sep >= 0) cut(line,0,sep) else line.clone()
         val written = if (sep >= 0) rest(line,sep).trim() else ""
         // A fixed exchange price is not a separate balance assertion.
-        val value = fixedTradeText(written)
+        val value = fixedTradeText(protectCommodity(written))
         var note = if (comment < 0) "" else rest(raw,comment+1).trim()
         var n = at-no
         while (n < lines.size && lines[n].startsWith(";")) {
