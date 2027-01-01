@@ -1,5 +1,6 @@
 package ledger
 import koven.text.*
+import koven.algorithms.*
 
 // A posting keeps its journal positions even after selecting, sorting or
 // projecting it. Different generated postings can share a source line.
@@ -45,22 +46,95 @@ fun sourceNote(p: Posting, lines: Array<String>): String {
     return if (remaining == "") note else note+"\n"+remaining
 }
 
-// Transaction notes, like posting notes, preserve whitespace after ';'.
-fun headerNote(lines: Array<String>, first: Int, last: Int): String {
-    var note = after(lines[first-1],";")
-    var i = first
-    while (i < last && lines[i].trim().startsWith(";")) {
-        if (note != "") note = note+"\n"
-        note = note+rest(lines[i].trim(),1)
+// Only a tab or two spaces separate a payee from an inline note.
+// A semicolon in the transaction code has already been consumed.
+fun headerSeparator(payee: String): Int {
+    if (!payee.contains(";")) return -1
+    val bytes = payee.toBytes()
+    var spaces = 0
+    var i = 0
+    while (i < bytes.size) {
+        val c = bytes[i].toInt()
+        if (c == 32) spaces = spaces+1
+        else if (c == 9) spaces = 2
+        else if (c == 59 && spaces >= 2) return i
+        else spaces = 0
         i = i+1
     }
-    return note
+    return -1
 }
 
-fun parentNoteFields(note: String, inout env: MutableMap<String,Value>): Unit {
-    val separator = if (note.byteLength() > 15) "\n    ;" else "  ;"
-    env["parent.note"] = text(note)
-    env["parent.comment"] = text(if (note == "") "" else separator+replaceText(note,"\n","\n    ;"))
+// An explicit empty note still has a position in the printed journal.
+class HeaderNote(val raw: String, val present: Boolean, val separate: Boolean, val metadata: String)
+
+// The journal prepends defaults for lookup. Only tags not explicitly
+// supplied by the note are printed separately, after its original text.
+fun printedDefaults(tags: String, raw: String): String {
+    if (tags == "") return ""
+    val explicit = tagFields(raw)
+    var active: MutableMap<String,String> = mutableMapOf()
+    var keys: MutableList<String> = mutableListOf()
+    for (tag in tags.lines()) {
+        // A packed flag list shares neither values nor overrides between keys.
+        val packed = tag.startsWith(":") && tag.endsWith(":")
+        val parts = if (packed) split(tag,":") else mutableListOf(tag.clone())
+        for (part in parts) {
+            val name = before(part,":").trim()
+            if (name == "") continue
+            val key = lower(name)
+            if (explicit.contains(key)) continue
+            if (!active.contains(key)) keys.add(key.clone())
+            active[key] = if (part.contains(":")) part.clone() else ":"+name+":"
+        }
+    }
+    keys.sort()
+    var result = ""
+    for (key in keys) { result = result+"\n    ; "+get(active,key) }
+    return result
+}
+
+fun headerNote(t: Transaction, at: Int, entries: MutableList<String>, tags: String, draft: Boolean,
+               inout notes: MutableMap<Int,HeaderNote>): Unit {
+    var present = at >= 0
+    var note = if (present) rest(t.header,at+1) else ""
+    for (entry in entries) {
+        if (!entry.startsWith(";")) break
+        if (present) note = note+"\n"
+        note = note+rest(entry,1)
+        present = true
+    }
+    if (present || tags != "") {
+        // Reparsed drafts may have inline notes followed by metadata lines.
+        val separate = if (draft) at < 0 else entries.size > 0 && entries[0].startsWith(";")
+        val metadata = printedDefaults(tags,note)
+        notes[t.id] = HeaderNote(note,present,separate,metadata)
+    }
+}
+
+// Count every byte before folding runs of empty continuation lines.
+fun headerComment(note: String, separate: Boolean): String {
+    var comment = if (separate) "\n    ;" else "  ;"
+    var first = true
+    for (line in note.lines()) {
+        if (!first && line != "") comment = comment+"\n    ;"
+        comment = comment+line
+        first = false
+    }
+    return comment
+}
+
+fun printedHeaderNote(t: Transaction, o: Options): String {
+    if (t.header != "projected" && o.parentNotes.contains(t.id)) {
+        borrow val note = o.parentNotes.requireValue(t.id)
+        if (!note.present || (o.command == "xact" && note.raw.trim().startsWith("UUID:"))) return note.metadata.clone()
+        return headerComment(note.raw,note.separate)+note.metadata
+    }
+    return if (t.note == "") "" else "\n    ; "+replaceText(t.note,"\n","\n    ; ")
+}
+
+fun parentNoteFields(note: HeaderNote, inout env: MutableMap<String,Value>): Unit {
+    env["parent.note"] = text(note.raw)
+    env["parent.comment"] = text(if (note.present) headerComment(note.raw,note.raw.byteLength() > 15) else "")
 }
 
 fun parentFields(t: Transaction, o: Options, inout env: MutableMap<String,Value>): Unit {

@@ -30,12 +30,15 @@ fun date(raw: String, year: String): String {
     return parts[0]+"/"+two(integer(parts[1]))+"/"+two(integer(parts[2]))
 }
 
-fun header(line: String, id: Int, year: String, entries: MutableList<String>, names: MutableMap<String,String>, o: Options): Transaction {
-    val head = before(line,";").trim()
-    val whenText = inputDay(before(head," "),o)
+// Both tabs and spaces end the leading date or directive.
+fun journalToken(line: String): String = before(before(line," "),"\t")
+
+fun header(line: String, id: Int, year: String, entries: MutableList<String>, names: MutableMap<String,String>, o: Options, inout inlineAt: Int): Transaction {
+    val token = journalToken(line)
+    val whenText = inputDay(token,o)
     val day = date(before(whenText,"="),year)
     val aux = if (whenText.contains("=")) date(after(whenText,"="),year) else day.clone()
-    var payee = after(head," ").trim()
+    var payee = rest(line,token.byteLength()).trim()
     var marker = ""
     if (payee.startsWith("*") || payee.startsWith("!")) {
         marker = cut(payee,0,1)
@@ -46,7 +49,10 @@ fun header(line: String, id: Int, year: String, entries: MutableList<String>, na
         label = before(rest(payee,1),")")
         payee = after(payee,")").trim()
     }
-    var note = after(line,";").trim()
+    val at = headerSeparator(payee)
+    if (at >= 0) inlineAt = line.byteLength()-payee.byteLength()+at
+    var note = if (at < 0) "" else rest(payee,at+1).trim()
+    if (at >= 0) payee = cut(payee,0,at).trim()
     for (entry in entries) {
         if (!entry.startsWith(";")) break
         val text = rest(entry,1).trim()
@@ -513,7 +519,7 @@ fun journal(text: String, inout o: Options): Book {
         if ((line.startsWith("account-rewrite") || line.startsWith("payee-rewrite") || line.startsWith("--")) &&
             rewriteLine(line,i,o,&rewrites)) continue
         if (line.startsWith("--") && localSetting(before(before(line," "),"="))) continue
-        val directive = before(before(line," "),"\t")
+        val directive = journalToken(line)
         if (expressionDirective(directive)) {
             if (!journalExpression(directive,rest(line,directive.byteLength()).trim(),i,&o)) errors = errors+1
             continue
@@ -654,9 +660,8 @@ fun journal(text: String, inout o: Options): Book {
         }
         val applied = get(names,"year")
         val y = if (applied == "") year.clone() else applied.clone()
-        val t = header(line,entries.size,y,content,names,o)
-        if (o.opt("--format").contains("parent.") && t.note != "")
-            o.parentNotes[t.id] = headerNote(lines,no,i)
+        var inlineAt = -1
+        val t = header(line,entries.size,y,content,names,o,&inlineAt)
         val uuid = tagValue(t.note,"UUID")
         val span = Location(no,i)
         val begin = history.size
@@ -781,6 +786,10 @@ fun journal(text: String, inout o: Options): Book {
             }
         }
         if (matching(o)) stock.commit(t,posts,o)
+        // Ignored transactions leave their id available to the next clock
+        // entry, which has no journal header of its own.
+        if (o.command == "print" || o.command == "xact" || o.command == "script" || o.opt("--format").contains("parent."))
+            headerNote(t,inlineAt,content,get(names,"tag"),false,&o.parentNotes)
         entries.add(Entry(t,posts))
     }
     for ((line,flag) in pool.inherited) { o.inheritedLots[line] = flag }

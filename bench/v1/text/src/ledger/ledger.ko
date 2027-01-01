@@ -81,7 +81,7 @@ class Options(val command: String, val path: String, var flags: MutableMap<Strin
               var actualLots: MutableMap<String,String>, var namedRates: MutableMap<Int,LotRate>, var pairRates: MutableMap<Int,PairRate>,
               var inheritedLots: MutableMap<Int,Boolean>, var lotValues: MutableMap<String,String>, var lotQuotes: MutableMap<String,String>,
               var largerUnits: MutableMap<String,Conversion>, var smallerUnits: MutableMap<String,Conversion>,
-              var commaFrom: MutableMap<String,Int>, var parentNotes: MutableMap<Int,String>) {
+              var commaFrom: MutableMap<String,Int>, var parentNotes: MutableMap<Int,HeaderNote>) {
     inout fun prepare(names: MutableMap<String,String>, entries: MutableList<Entry>, inout styles: MutableMap<String,Style>): Unit {
         var known = collectLotStyles(entries,styles,wideLotReport(this))
         // A declared precision overrides extra digits on unrelated postings.
@@ -121,7 +121,10 @@ class Options(val command: String, val path: String, var flags: MutableMap<Strin
         if (this.parentNotes.contains(id)) {
             borrow val note = this.parentNotes.requireValue(id)
             parentNoteFields(note,&env)
-        } else parentNoteFields("",&env)
+        } else {
+            env["parent.note"] = text("")
+            env["parent.comment"] = text("")
+        }
     }
     borrow fun opt(k: String): String = get(this.flags,k)
     borrow fun has(k: String): Boolean = this.opt(k) != ""
@@ -560,7 +563,7 @@ fun report(args: Array<String>, gnu: Boolean): Result<Unit,IoError> {
     if (o.has("--verify")) verify(book.entries)
     if (o.command == "convert") return convertFile(book,o)
     if (o.command == "source") return stdout.flush()
-    if (o.command == "script") return draftScript(&book,o)
+    if (o.command == "script") return draftScript(&book,&o)
     if (o.command == "xact" || o.command == "template") {
         var stock = draftStock(book.entries,o)
         draft(&book,&o,&stock)

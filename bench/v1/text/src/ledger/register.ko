@@ -361,10 +361,7 @@ fun printEntry(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<S
     if (t.header.startsWith("i ")) {
         title = shortDate(t.date,fmt)+" "+marker(t.marker)+"("+t.code+") "+t.payee
         if (t.note != "") title = title+"  ;"+t.note
-    } else if (t.note != "") {
-        val joiner = if (!t.header.contains(";")) "\n    ; " else if (after(t.header,";").startsWith(" ")) "  ; " else "  ;"
-        title = title+joiner+replaceText(t.note,"\n","\n    ; ")
-    }
+    } else title = title+printedHeaderNote(t,o)
     println(title)
     var cancelled = false
     val pair = posts.size == 2 && canElide(posts[0],posts[1])

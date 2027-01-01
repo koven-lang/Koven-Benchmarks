@@ -96,6 +96,7 @@ ledger)
     python3 -B "$p/ledger_balance_sort.py" --register "${args[@]}" "$EVIDENCE/ledger_register.json"
     python3 -B "$p/ledger_context_checks.py" --prices "$up/bin/ledger" "$WORK/ledger" "$EVIDENCE/ledger_quotes.json"
     python3 -B "$p/ledger_item_checks.py" "${args[@]}" "$EVIDENCE/ledger_items.json"
+    python3 -B "$p/ledger_parent_note_checks.py" "$WORK/ledger" "$up/bin/ledger" "$EVIDENCE/ledger_parent_notes.json"
     mkdir -p "$WORK/previous"
     "$CLI" build --project "$previous/text/project.toml" --entry ledger.run -o "$WORK/previous/ledger"
     python3 -B "$d/record_costs.py" "$p" "$up" "$WORK/previous" "$WORK" "$WORK/ledger-costs" --ledger-prices
