@@ -113,9 +113,7 @@ fun index(db: Catalog, s: String): Int {
     return id
 }
 
-fun pageItem(a: Array<UByte>, db: Catalog, args: MutableList<String>, mode: String, key: Boolean, value: Boolean, inout raw: MutableList<UByte>): Unit {
-    if (key && value) fail("the --key-only or --value-only flag may be set, but not both")
-    val p = page(a,db,index(db,args[1]))
+fun pageItem(a: Array<UByte>, p: Page, args: MutableList<String>, mode: String, key: Boolean, value: Boolean, inout raw: MutableList<UByte>): Unit {
     val i = number(args[2])
     val n = count(a,p)
     if (i >= n) fail("leafPageElement: expected item index less than ${n}, but got ${i}")
@@ -141,7 +139,7 @@ fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String
         val rawLimit = num(a,56,8)
         while (id < rawLimit && id < db.limit) {
             if (id > 0) pageLine(separator)
-            id = id+printPage(a,db,id,mode)
+            id = id+printPage(a,db,id,id*db.size,mode)
         }
         return
     }
@@ -149,32 +147,37 @@ fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String
     i = 0
     for (id in ids) {
         if (i > 0) pageLine(separator)
-        if (cmd == "dump") dump(a,db,id)
+        if (cmd == "dump") dump(a,db,id,id*db.size)
         else {
-            val consumed = printPage(a,db,id,mode)
+            val consumed = printPage(a,db,id,id*db.size,mode)
         }
         i = i+1
     }
 }
 
 // FileSource has no seek. Discard the gap in bounded chunks and handle
-// short reads both there and inside the 80-byte metadata header.
-fun readMeta(source: FileSource, gap: Int): Result<Array<UByte>,IoError> {
+// short reads both there and inside a header or page.
+fun readHeader(source: FileSource, gap: Long, width: Int): Result<Array<UByte>,IoError> {
     var skip = gap
-    while (skip > 0) {
-        val chunk = source.read(if (skip > 65536) 65536 else skip)?
+    while (skip > 0L) {
+        val chunk = source.read(if (skip > 65536L) 65536 else skip.toInt())?
         if (chunk == null) invalid()
-        skip = skip-chunk.size
+        skip = skip-chunk.size.toLong()
     }
-    var header = Array<UByte>(80) { i -> 0u }
-    var n = 0
-    while (n < header.size) {
-        val chunk = source.read(header.size-n)?
+    return readMore(source,arrayOf<UByte>(),width)
+}
+
+fun readMore(source: FileSource, start: Array<UByte>, width: Int): Result<Array<UByte>,IoError> {
+    var bytes = Array<UByte>(width) { i -> 0u }
+    transfer(start,0,start.size,&bytes,0)
+    var n = start.size
+    while (n < width) {
+        val chunk = source.read(if (width-n > 65536) 65536 else width-n)?
         if (chunk == null) invalid()
-        transfer(chunk,0,chunk.size,&header,n)
+        transfer(chunk,0,chunk.size,&bytes,n)
         n = n+chunk.size
     }
-    return Ok(header)
+    return Ok(bytes)
 }
 
 // A descriptor or a symlink to it may start after byte zero. Keep the
@@ -190,18 +193,53 @@ fun regularSnapshot(path: String): Boolean {
     return descriptors is Ok && !descriptors.success
 }
 
-fun infoSize(path: String): Result<Int,IoError> {
-    val source = File.source(path)?
+// Preserve the original order: validate the destination and catalog
+// before page options, and the options before parsing the page number.
+fun validatePageOptions(cmd: String, size: Int, key: Boolean, value: Boolean): Unit {
+    if (cmd == "dump" && size%16 != 0) fail("page size is not a multiple of 16")
+    if (key && value) fail("the --key-only or --value-only flag may be set, but not both")
+}
+
+// Once both meta pages have been read, skip to the selected page on
+// the same handle. Dump prints one physical page, including overflow tails.
+fun readPage(source: FileSource, db: Catalog, id: Int, dump: Boolean): Result<Array<UByte>,IoError> {
+    val header = readHeader(source,(id-2).toLong()*db.size.toLong(),16)?
+    val extra = if (dump || little(header,0,8) != id.toULong()) 0 else num(header,12,4)
+    // Bound the single logical page independently of the file size.
+    if (extra >= db.limit-id || extra >= 67108864/db.size) invalid()
+    return readMore(source,header,(extra+1)*db.size)
+}
+
+fun readSnapshot(cmd: String, pos: MutableList<String>, mode: String, key: Boolean, value: Boolean, inout raw: MutableList<UByte>): Result<Unit,IoError> {
+    val source = File.source(pos[0])?
     val meta = source.metadata()?
     val length = meta.size ?: invalid()
-    val first = readMeta(source,0)?
+    var first = readHeader(source,0L,80)?
     var size = firstSize(first,true,length)
     var offset = first.size
     while (size <= 16777216 && size.toLong() <= length/2L) {
-        val second = readMeta(source,size-offset)?
-        val db = selectCatalog(first,second,0,size,length)
-        if (db != null) return Ok(db.size)
-        offset = size+second.size
+        // info needs only headers. A page query may print either meta
+        // page in full, including bytes before a fallback size probe.
+        val second = if (cmd == "info") readHeader(source,(size-offset).toLong(),80)? else readMore(source,first,2*size)?
+        val db = selectCatalog(first,second,if (cmd == "info") 0 else size,size,length)
+        if (db != null) {
+            if (cmd == "info") {
+                println("Page Size: ${size}")
+                return stdout.flush()
+            }
+            validatePageOptions(cmd,size,key,value)
+            val id = index(db,pos[1])
+            val data = if (id < 2) second else readPage(source,db,id,cmd == "dump")?
+            val at = if (id < 2) id*size else 0
+            if (cmd == "dump") dump(data,db,id,at)
+            else if (cmd == "page-item") pageItem(data,pageAt(data,db,id,at),pos,mode,key,value,&raw)
+            else {
+                val consumed = printPage(data,db,id,at,mode)
+            }
+            return stdout.flush()
+        }
+        if (cmd == "info") offset = size+second.size
+        else first = second
         size = size*2
     }
     invalid()
@@ -292,20 +330,17 @@ public fun info(args: Array<String>): Result<Unit, IoError> {
         if (output == pos[0] || mode != "bytes") fail("invalid byte destination")
         mode = "raw-file"
     }
-    if (cmd == "info" && regularSnapshot(pos[0])) {
-        val size = infoSize(pos[0])?
-        println("Page Size: ${size}")
-        return stdout.flush()
-    }
+    val single = cmd == "page-item" || ((cmd == "page" || cmd == "dump") && !all && pos.size == 2 && pos[1] != "")
+    if ((cmd == "info" || single) && output == "" && regularSnapshot(pos[0]))
+        return readSnapshot(cmd,pos,mode,key,value,&raw)
     val data = File.readBytes(pos[0],67108864)?
     if (output != "") checkDestination(output,data,true)
     val db = catalog(data,true)
-    // Dump is a raw 16-byte line printer. Never cross a partial page.
-    if (cmd == "dump" && db.size%16 != 0) fail("page size is not a multiple of 16")
+    validatePageOptions(cmd,db.size,key,value)
     if (cmd == "info") println("Page Size: ${db.size}")
     else if (cmd == "keys" || cmd == "get" || cmd == "buckets") lookup(data,db,cmd,pos,mode,form,&raw)
     else if (cmd == "page" || cmd == "dump") pageArgs(data,db,cmd,pos,mode,all)
-    else if (cmd == "page-item") pageItem(data,db,pos,mode,key,value,&raw)
+    else if (cmd == "page-item") pageItem(data,page(data,db,index(db,pos[1])),pos,mode,key,value,&raw)
     else if (cmd == "inspect" || cmd == "check" || cmd == "pages" || cmd == "stats") {
         val prefix = if (pos.size > 1) pos[1].clone() else ""
         examine(data,db,cmd,prefix,from)

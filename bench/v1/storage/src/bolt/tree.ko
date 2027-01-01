@@ -89,9 +89,13 @@ fun checkedCatalog(a: Array<UByte>, at: Int, size: Int, length: Long, active: In
 
 fun page(a: Array<UByte>, db: Catalog, id: Int): Page {
     if (id < 0 || id >= db.limit) invalid()
-    val pos = id*db.size
+    return pageAt(a,db,id,id*db.size)
+}
+
+fun pageAt(a: Array<UByte>, db: Catalog, id: Int, pos: Int): Page {
     val extra = num(a,pos+12,4)
     if (extra >= db.limit-id || little(a,pos,8) != id.toULong()) invalid()
+    if (extra >= (a.size-pos)/db.size) invalid()
     return Page(pos,pos+(extra+1)*db.size,false)
 }
 

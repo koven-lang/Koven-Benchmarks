@@ -157,14 +157,13 @@ fun meta(a: Array<UByte>, at: Int): Unit {
     pageLine("Checksum:   "+hexNumber(little(a,at+72,8),16))
 }
 
-fun printPage(a: Array<UByte>, db: Catalog, id: Int, mode: String): Int {
-    val at = id*db.size
+fun printPage(a: Array<UByte>, db: Catalog, id: Int, at: Int, mode: String): Int {
     val real = little(a,at,8)
     if (real != id.toULong()) {
         pageLine("Printing page ${id} failed: error: invalid value due to unexpected Page id: ${real} != ${id}. Continuing...")
         return 1
     }
-    val p = page(a,db,id)
+    val p = pageAt(a,db,id,at)
     val typ = kind(a,p)
     val extra = num(a,at+12,4)
     pageLine("Page ID:    ${id}")
@@ -216,17 +215,17 @@ fun sameLine(a: Array<UByte>, pos: Int): Boolean {
     return true
 }
 
-fun dump(a: Array<UByte>, db: Catalog, id: Int): Unit {
-    val at = id*db.size
+fun dump(a: Array<UByte>, db: Catalog, id: Int, at: Int): Unit {
+    val address = id.toULong()*db.size.toULong()
     var pos = at
     var skipped = false
     while (pos < at+db.size) {
         if (pos > at && pos+16 < at+db.size && sameLine(a,pos)) {
-            if (!skipped) println(hexNumber(pos.toULong(),7)+" *")
+            if (!skipped) println(hexNumber(address+(pos-at).toULong(),7)+" *")
             skipped = true
         } else {
             skipped = false
-            var line = hexNumber(pos.toULong(),7)
+            var line = hexNumber(address+(pos-at).toULong(),7)
             var i = 0
             while (i < 16) {
                 line = line+" "+hexText(a,pos+i,2)
