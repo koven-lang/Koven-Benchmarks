@@ -22,8 +22,7 @@ SOURCES = {
 }
 BOOK = b"Rust:\nsafe, fast, productive.\nPick three.\nTrust me."
 MATCHES = (0, b"Rust:\nTrust me.\n", b"")
-# Permit only the exact observed outcomes, and only for the named direct cases.
-GAPS = {f"env-{key}": (0, b"", b"") for key in ("empty", "zero", "one", "unicode")}
+ENABLED = {f"env-{key}" for key in ("empty", "zero", "one", "unicode")}
 
 
 def direct_cases():
@@ -122,7 +121,7 @@ def compare(work, binaries, modes, case):
         raise ValueError(f"invalid reference status or streams: {name}")
     if name == "book-sensitive" and ref != (0, b"safe, fast, productive.\n", b""):
         raise ValueError("unexpected case_sensitive result")
-    if (name in ("book-insensitive", "env-switch-file") or name in GAPS) and ref != MATCHES:
+    if (name in ("book-insensitive", "env-switch-file") or name in ENABLED) and ref != MATCHES:
         raise ValueError(f"reference did not enable IGNORE_CASE: {name}")
     for mode in modes:
         argv = args + ["--ignore-case"] if mode == "adapted" else args
@@ -130,8 +129,6 @@ def compare(work, binaries, modes, case):
         exe = binaries["adapted"] if mode == "bridge" else binaries[mode]
         got = run(exe, argv, work, env, via_bridge=mode == "bridge")
         status = "match" if got == ref else "unexpected"
-        if status != "match" and mode == "direct" and got == GAPS.get(name):
-            status = "known_gap"
         yield dict(name=name, mode=mode, file=fixture, status=status,
                    original=result(args, value, ref), candidate=result(argv, env, got))
 
@@ -142,13 +139,13 @@ def check(source, original, direct, library, adapted, output):
         raise ValueError("unexpected Rust Book revision or listing 12-24 sources")
     binaries = dict(original=original, direct=direct, library=library, adapted=adapted)
     rows = []
-    for modes, cases in [(("direct", "bridge"), direct_cases()), (("bridge",), bridge_edges()),
+    for modes, cases in [(("direct", "bridge"), direct_cases()), (("direct", "bridge"), bridge_edges()),
                          (("library", "adapted"), insensitive_cases())]:
         for case in cases:
             with tempfile.TemporaryDirectory() as tmp:
                 rows.extend(compare(Path(tmp), binaries, modes, case))
     counts = {}
-    for mode, total in (("direct", 20), ("bridge", 23), ("library", 14), ("adapted", 14)):
+    for mode, total in (("direct", 23), ("bridge", 23), ("library", 14), ("adapted", 14)):
         selected = [row for row in rows if row["mode"] == mode]
         if len(selected) != total or len({row["name"] for row in selected}) != total:
             raise ValueError(f"incomplete {mode} case inventory")

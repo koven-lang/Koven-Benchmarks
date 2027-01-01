@@ -1,8 +1,7 @@
 """Strict native minigrep path checks plus separate IGNORE_CASE observations.
 
 Usage: python3 -B minigrep_paths.py ORIGINAL BOOK REPORT_JSON
-A differing path result fails the check. The four known environment gaps
-are reported independently and never counted as direct CLI matches.
+Require identical diagnostics for all path aliases and exact environment behavior.
 """
 from hashlib import sha256
 import json
@@ -71,15 +70,13 @@ def check(original, book, output):
             a, b = (run(exe, work, ['a', name]) for exe in (original, book))
             if a not in ((1, '', NON_DIRECTORY.decode()), (1, '', MISSING.decode())):
                 raise ValueError(('alias', name, a))
-            if b != a and not (a[2] == NON_DIRECTORY.decode() and b == (1, '', MISSING.decode())):
-                raise ValueError(('unexpected alias result', name, a, b))
             limits[name] = dict(original=a, book=b, exact=a == b)
         (work / 'input').write_bytes(b'Rust:\nsafe, fast, productive.\nPick three.\nTrust me.')
         for name, value in [('unset', None), ('empty', b''), ('zero', b'0'), ('one', b'1'),
                             ('unicode', '否'.encode()), ('invalid-utf8', b'\xff')]:
             a, b = (run(exe, work, ['rUsT', 'input'], value) for exe in (original, book))
             enabled = name not in ('unset', 'invalid-utf8')
-            if a != (0, 'Rust:\nTrust me.\n' if enabled else '', '') or b not in (a, (0, '', '')):
+            if a != (0, 'Rust:\nTrust me.\n' if enabled else '', ''):
                 raise ValueError(('environment', name, a, b))
             env[name] = dict(IGNORE_CASE_hex=None if value is None else value.hex(),
                              original=a, book=b, exact=a == b)
@@ -95,7 +92,7 @@ def check(original, book, output):
     with output.open('x') as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
         f.write('\n')
-    return int(not all(row['exact'] for row in rows.values()))
+    return int(not all(row['exact'] for group in (rows, limits, env) for row in group.values()))
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@ package minigrep
 import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
+import koven.system.getenv
 import runes.*
 import pattern.segment
 
@@ -50,8 +51,15 @@ public fun searchCaseInsensitive(query: String, contents: String): MutableList<S
     return results
 }
 
-// Only the unset IGNORE_CASE branch can be selected directly under Guide 0.103.
-public fun book(args: Array<String>): Result<Unit, IoError> = execute(args,false)
+// Rust env::var().is_ok() accepts every Unicode value, including "" and "0".
+public fun book(args: Array<String>): Result<Unit, IoError> {
+    val setting = getenv("IGNORE_CASE")
+    val enabled = when (setting) {
+        is Ok -> setting.success != null
+        is Err -> false
+    }
+    return execute(args,enabled)
+}
 
 // Only this entry accepts the explicit switch used by the historical replay.
 public fun run(args: Array<String>): Result<Unit, IoError> =
@@ -68,36 +76,22 @@ fun missingReason(path: String): String {
     while (end > 0) {
         end = end-1
         if (end == 0 || a[end] != '/') continue
-        var start = end
-        while (start > 0 && a[start-1] != '/') { start = start-1 }
-        val part = segment(a,start,end)
-        end = start
-        if (part == "" || part == "." || part == "..") continue
-        val parent = if (start == 0) "." else segment(a,0,start)
-        val entries = Directory.list(parent,8192)
-        when (entries) {
-            is Ok -> {
-                for (entry in entries.success) {
-                    if (entry.name != part) continue
-                    if (entry.kind == DirectoryEntryKind.File || entry.kind == DirectoryEntryKind.Other)
-                        return "Not a directory (os error 20)"
-                    break
-                }
-                break
-            }
-            is Err -> {
-                if (entries.error.kind != IoErrorKind.NotFound) break
-            }
+        // Resolve the prefix on the host, including links and aliases.
+        // A metadata query never opens a FIFO for reading.
+        val parent = File.metadata(segment(a,0,end))
+        if (parent is Ok) {
+            if (parent.success.kind != DirectoryEntryKind.Directory)
+                return "Not a directory (os error 20)"
+            break
         }
+        if (parent.error.kind != IoErrorKind.NotFound) break
     }
     return "No such file or directory (os error 2)"
 }
 
-// A nonempty directory exceeds a zero-entry limit.
 fun otherReason(path: String, fallback: String): String {
-    val probe = Directory.list(path,0)
-    if (probe is Ok) return "Is a directory (os error 21)"
-    if (probe.error.kind == IoErrorKind.LimitExceeded) return "Is a directory (os error 21)"
+    val probe = File.metadata(path)
+    if (probe is Ok && probe.success.kind == DirectoryEntryKind.Directory) return "Is a directory (os error 21)"
     return fallback.clone()
 }
 
