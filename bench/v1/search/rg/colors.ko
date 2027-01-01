@@ -18,6 +18,41 @@ fun colorCode(s: String): Int = when (s) {
     else -> -1
 }
 
+fun colorWord(word: String): String = buildString { b ->
+    for (c in word.toCharArray()) {
+        b.append(if (c >= 'A' && c <= 'Z') Char(c.code+32) else c)
+    }
+}
+
+fun badColorSpec(s: String): Nothing =
+    fatal("error parsing flag --colors: invalid color spec format: '" + s +
+        "'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'.")
+
+// Validate in argv order before -f can consume input. Apply the options later.
+fun checkedColorSpec(s: String): String {
+    val a = parts(s,":")
+    if (a.size < 2 || a.size > 3) badColorSpec(s)
+    val scope = colorWord(a[0])
+    if (scope != "path" && scope != "line" && scope != "column" && scope != "match" && scope != "highlight")
+        fatal("error parsing flag --colors: unrecognized output type '" + a[0] +
+            "'. Choose from: path, line, column, match, highlight.")
+    val mode = colorWord(a[1])
+    if (mode == "none") return scope + ":none"
+    if (mode != "style" && mode != "fg" && mode != "bg")
+        fatal("error parsing flag --colors: unrecognized spec type '" + a[1] +
+            "'. Choose from: fg, bg, style, none.")
+    if (a.size != 3) badColorSpec(s)
+    val v = colorWord(a[2])
+    // Numeric fg/bg values are legal, even if the renderer only knows named colors.
+    if (mode != "style") return scope + ":" + mode + ":" + v
+    val style = if (v.startsWith("no")) cut(v,2,v.byteLength()) else v.clone()
+    if (style != "bold" && style != "intense" && style != "underline" && style != "italic") {
+        fatal("error parsing flag --colors: unrecognized style attribute '" + a[2] +
+            "'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic.")
+    }
+    return scope + ":style:" + v
+}
+
 fun colorOption(s: String, inout flags: MutableMap<String,String>): Unit {
     val a = parts(s,":")
     if (a.size < 2) fatal("invalid color option: " + s)
@@ -36,10 +71,6 @@ fun colorOption(s: String, inout flags: MutableMap<String,String>): Unit {
         val v = a[2].clone()
         val disable = v.startsWith("no")
         val style = if (disable) cut(v,2,v.byteLength()) else v.clone()
-        if (style != "bold" && style != "intense" && style != "underline" && style != "italic") {
-            fatal("error parsing flag --colors: unrecognized style attribute '" + v +
-                "'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic.")
-        }
         flags[key + style] = if (disable) "0" else "1"
     } else if (a[1] == "fg" || a[1] == "bg") {
         if (colorCode(a[2]) < 0) fatal("unknown color: " + a[2])

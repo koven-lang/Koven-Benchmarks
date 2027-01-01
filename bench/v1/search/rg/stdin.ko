@@ -33,12 +33,30 @@ fun readList(path: String): Result<String,IoError> {
     return Ok(text.success)
 }
 
+enum class SearchInput {
+    Bytes(data: Array<UByte>, binaryRow: Int),
+    Quiet(found: Boolean)
+}
+
+fun stdinMatches(data: MutableList<UByte>, start: Int, stop: Int, utf8: Boolean, raw: Boolean,
+                 o: Config, pats: MutableList<Regex>): Boolean {
+    val bytes = Array<UByte>(stop-start) { i -> data[start+i] }
+    val decoded = if (utf8) utf8Text(bytes,0) else inputMarkers(bytes)
+    val line = if (raw) asByteText(asBytes(decoded)) else decoded
+    return spans(line,pats,o).size != 0
+}
+
 // Inspect complete records only, retaining the original bytes for scan()
 // to render matches, context and offsets. Whole-input transforms keep
 // their original EOF path. Never rescan a partial line on a short read.
-fun readSearchStdin(o: Config, pats: MutableList<Regex>, raw: Boolean, inout binaryRow: Int): Result<Array<UByte>,IoError> {
+fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Boolean): Result<SearchInput,IoError> {
+    if (path != "-") return Ok(SearchInput.Bytes(File.readBytes(o.get("file:" + path,path),67108864)?,-1))
+    // Still run the printer on an empty input for counts and file lists.
+    if (o.num("max-bytes",-1) == 0) return Ok(SearchInput.Bytes(Array<UByte>(0) { i -> 0u },-1))
+    var binaryRow = -1
     val without = o.has("files-without-match")
     val first = (o.has("quiet") || o.has("files-with-matches")) && !without && !o.has("stats")
+    val quiet = first && o.has("quiet")
     var left = if (first) 1 else o.num("max-count",-1)
     val before = o.num("before-context",o.num("context",0))
     val after = if (first) 0 else o.num("after-context",o.num("context",0))
@@ -89,10 +107,8 @@ fun readSearchStdin(o: Config, pats: MutableList<Regex>, raw: Boolean, inout bin
             var selected = false
             if (left > 0) {
                 val stop = if (crlf && end > start && data[end-1] == 13u) end-1 else end
-                val bytes = Array<UByte>(stop-start) { i -> data[start+i] }
-                val decoded = if (utf8) utf8Text(bytes,0) else inputMarkers(bytes)
-                val line = if (raw) asByteText(asBytes(decoded)) else decoded
-                if ((spans(line,pats,o).size != 0) != invert) {
+                if (stdinMatches(data,start,stop,utf8,raw,o,pats) != invert) {
+                    if (quiet) return Ok(SearchInput.Quiet(true))
                     matched = true
                     selected = true
                     left = left-1
@@ -129,5 +145,11 @@ fun readSearchStdin(o: Config, pats: MutableList<Regex>, raw: Boolean, inout bin
             limit = capacity-retained
         }
     }
-    return Ok(Array<UByte>(data.size) { i -> data[i] })
+    // Only EOF completes an unterminated last record. A short input may
+    // still need BOM detection, so leave it to the whole-input decoder.
+    if (early && quiet && data.size >= 3) {
+        val found = start < data.size && (stdinMatches(data,start,data.size,utf8,raw,o,pats) != invert)
+        return Ok(SearchInput.Quiet(found))
+    }
+    return Ok(SearchInput.Bytes(Array<UByte>(data.size) { i -> data[i] },binaryRow))
 }

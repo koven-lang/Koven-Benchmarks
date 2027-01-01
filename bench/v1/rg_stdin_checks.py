@@ -69,14 +69,74 @@ def file_cases():
     modes = ('-l', '-c', '--count-matches', '--files-without-match')
     for left, right in permutations(modes, 2):
         yield f'{left} {right} x -', b'xx\ny\n' + b'a'*8400 + b'\n', 0
+    # Quiet can reuse complete records, but must still check an
+    # unterminated tail exactly once at EOF, without inventing an empty row.
+    yield '-q ^hit$ -', b'other\n'*1500 + b'hit', 0
+    yield '-q ^$ -', b'other\n'*1500, 0
+    yield '-qv ^hit$ -', b'hit\n'*3000, 0
+    yield '-q ^hit$ -', b'other\0hit', 0
+    yield '-q --null-data ^hit$ -', b'other\nmore\0hit', 0
+    yield '-q --crlf ^hit$ -', b'other\r\nhit\r\n', 0
+    yield '-q ^hit$ -', b'\xef\xbb\xbfhit', 0
+    yield '-q ^hit$ -', b'\xff\xfeh\0i\0t\0', 0
+    yield '-q ^é$ -', b'x'*8190 + b'\n' + 'é'.encode(), 0
+    yield '-q -j1 ^hit$ - sample', b'miss\n', 0
+    yield '-q -j1 hit - sample', b'miss\n', 0
+    yield '-q -j1 --no-messages hit missing -', b'hit\n', 0
+    yield '-q -j1 --no-messages hit missing -', b'miss\n', 0
+    # Parse unsigned limits at host width before bounding them to the input.
+    for flags in ('--after-context=2147483648', '-B18446744073709551615',
+                  '-M=+12', '-m0 -m1', '-m1 -m0', '--max-filesize=8G'):
+        yield f'-q {flags} hit -', data, 8
+    # The byte limit applies to search data, not patterns. File names and
+    # zero counts still go through the normal printer with an empty input.
+    for args in ('-q --max-bytes=0 hit -', '--max-bytes 1 --max-bytes 0 hit -',
+                 '--max-bytes 0 --max-bytes 10 hit -', '--max-bytes=0 -c --include-zero hit -',
+                 '-j1 --max-bytes=0 --files-without-match hit - sample',
+                 '--max-bytes=0 -f - sample', '-E=utf8 hit -'):
+        yield args, data, 8
     yield 'hit', data, len(data)
     yield 'hit -', data, len(data)+3
+    for args in invalid_options():
+        yield args, data, 8
+
+
+def invalid_options():
+    # Validate in argv order, before consuming search data, patterns or paths.
+    # A later valid value must not hide an earlier invalid occurrence.
+    for flags in ('-Abad', '-Bbad', '-Cbad', '-Mbad', '-mbad', '-jbad', '-dbad',
+                  '--maxdepth=bad', '--max-bytes 1K', '--after-context=',
+                  '-qM=bad', '-m0 -Mbad', '-Abad -A1', '-M1 -Mbad', '-Bbad -Abad',
+                  '--max-columns=bad -Cbad', '-A-1', '-m18446744073709551616',
+                  '--max-filesize=bad', '--regex-size-limit=2k', '--dfa-size-limit=+1',
+                  '--max-filesize=18446744073709551615G', '--colors bad -Abad',
+                  '-Abad --colors bad', '--colors=match:fg:0xff -Mbad', '--colors=bad -m0',
+                  '-E= -Mbad', '--encoding= -Mbad', '-Mbad --encoding=', '-E latin1 -Mbad'):
+        yield f'-q {flags} hit -'
+    # An earlier invalid style wins even when a later value is also bad.
+    for other in ('-E=', '--colors=bad', '-Mbad'):
+        yield f'-q --colors=match:style:bad {other} hit -'
+        yield f'-q {other} --colors=match:style:bad hit -'
+    yield '-q --colors=match:style:nobold -Mbad hit -'
+    yield '-q --colors=match:style:BOLD -Mbad hit -'
+    for value in ('match:STYLE:bad', 'match:style', 'foo:style:bad', 'match:ZZ', 'MATCH:FG'):
+        yield f'-q -f - --colors={value} sample'
+    yield '-q --colors=foo:style:Bold hit -'
+    yield '-q --colors=foo:style:Bold -Mbad hit -'
+    yield '-q --colors=Match:Style:BOLD -Mbad hit -'
+    yield '-q --colors=MATCH:NONE -Mbad hit -'
+    yield '-q hit - -M'
+    yield '-q -f - -Abad sample'
+    yield '-q --in - -Mbad hit'
 
 
 def pipe_cases():
+    for args in invalid_options():
+        yield args, b'', b'', True
     # Each tuple contains the prefix and the last write before checking for
     # termination. The writer stays open until after that check.
-    for args in ('-m0 hit -', 'hit - -'):
+    for args in ('-m0 hit -', 'hit - -', '-q --max-bytes=0 hit -',
+                 '--max-bytes=0 --files-without-match hit -'):
         yield args, b'', b'', True
     for args in ('-q hit -', '-m1 hit -', '-m1 hit', '-l hit -', '-c -m1 hit -',
                  '-m1 -nb hit -', '-m1 -B1 hit -'):
@@ -150,6 +210,7 @@ def inherited(app, kind, root):
 def check(candidate, reference, root):
     (root/'sample').write_bytes(b'sample\nother\nhit here\n')
     controls = files = pipes = 0
+    invalid = set(invalid_options())
     for kind, expected in (('socket', b'hit socket\n'), ('null', b'sample:hit here\n')):
         want, got = [inherited(app, kind, root) for app in (reference, candidate)]
         if want != (0, expected, b''):
@@ -167,7 +228,13 @@ def check(candidate, reference, root):
                 p = subprocess.run([app, *args.split()], cwd=root, stdin=source, capture_output=True, timeout=3)
                 results.append((p.returncode, p.stdout, p.stderr, source.tell()))
         want, got = results
-        if want[0] not in (0, 1, 2) or (want[0] == 2) != (b'stdin' in want[2]):
+        if args in invalid:
+            if want[:2] != (2, b'') or b'flag ' not in want[2] or want[3] != pos:
+                raise ValueError(('unexpected flag error', args, want))
+        elif '--no-messages' in args:
+            if want != (0 if b'hit' in data else 2, b'', b'', len(data)):
+                raise ValueError(('unexpected quiet error', args, want))
+        elif want[0] not in (0, 1, 2) or (want[0] == 2) != (b'stdin' in want[2]):
             raise ValueError(('unexpected reference', args, want))
         if want == got:
             files += 1
@@ -175,14 +242,16 @@ def check(candidate, reference, root):
             print('file', args, len(data), pos, repr(want)[:120], repr(got)[:120], want[3], got[3])
     for args, prefix, last, early in pipe_cases():
         want, got = [via_pipe([app, *args.split()], prefix, last, root) for app in (reference, candidate)]
+        if args in invalid and (want[:3] != (True, 2, b'') or b'flag ' not in want[3]):
+            raise ValueError(('unexpected pipe flag error', args, want))
         if want[0] != early or want[1] not in (0, 1, 2):
             raise ValueError(('unexpected reference', args, want))
         if want == got:
             pipes += 1
         else:
             print('pipe', args, prefix, last, want, got)
-    print('rg stdin controls', controls, '/ 2 files', files, '/ 112 pipes', pipes, '/ 33')
-    return int(controls != 2 or files != 112 or pipes != 33)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 188 pipes', pipes, '/ 85')
+    return int(controls != 2 or files != 188 or pipes != 85)
 
 
 if __name__ == '__main__':

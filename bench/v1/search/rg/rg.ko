@@ -367,19 +367,28 @@ fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show:
             found = true
             continue
         }
-        var binaryRow = -1
-        val data = if (path == "-") readSearchStdin(o,pats,raw,&binaryRow) else File.readBytes(o.get("file:" + path,path),67108864)
+        val data = readSearchInput(path,o,pats,raw)
         when (data) {
             is Err -> {
                 if (!o.has("no-messages")) stderr.write("rg: " + path + ": " + data.error.description + "\n")?
                 errors = true
             }
             is Ok -> {
-                val decoded = inputFile(data.success,path,o)
-                val dataText = if (raw) asByteText(asBytes(decoded)) else decoded
-                val bin = binaryInfo(dataText,o,!source.explicit,path != "-" && o.has("mmap"),pats)
-                val text = if (bin.offset >= 0 && !bin.skip) convertNul(dataText) else dataText.clone()
-                val result = scan(text,name,show,found,o,pats,bin,binaryRow)
+                val input = data.success
+                val result = when (input) {
+                    is SearchInput.Quiet -> {
+                        if (!input.found) continue
+                        found = true
+                        break
+                    }
+                    is SearchInput.Bytes -> {
+                        val decoded = inputFile(input.data,path,o)
+                        val dataText = if (raw) asByteText(asBytes(decoded)) else decoded
+                        val bin = binaryInfo(dataText,o,!source.explicit,path != "-" && o.has("mmap"),pats)
+                        val text = if (bin.offset >= 0 && !bin.skip) convertNul(dataText) else dataText.clone()
+                        scan(text,name,show,found,o,pats,bin,input.binaryRow)
+                    }
+                }
                 searched = searched+1
                 lines = lines+result.lines
                 total = total+result.total
