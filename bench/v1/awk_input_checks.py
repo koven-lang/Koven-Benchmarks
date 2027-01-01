@@ -60,6 +60,15 @@ def cases():
     for end in (b'\n', b'\r\n'):
         source = 'BEGIN { RS=""; getline x < "f"; print length(x),length(RT) }'
         yield ['-fscript'], source, {'f':b'\n'*65536+b'abc'+end}, b'', 0
+    # Array reads evaluate the subscript once and insert only missing cells.
+    yield ['-fscript'], (
+        '{ a[1]=$1; print a[++i],i,a[1],(1 in b); '
+        'print "[" b[i++] "]",i,(1 in b),length(b),a[1],(2 in b) }'), {}, b'kept\n', 0
+    yield ['-fscript'], (
+        '{ a["NF",""]=7; print a["NF",""],a["NF","x"],length(a),a["NF",""],NF,$1 }'
+    ), {}, b'first second\n', 0
+    # If a subscript skips the record, the read must leave the array untouched.
+    yield ['-fscript'], 'function f(){next} { print a[f()] } END{print length(a)}', {}, b'row\n', 0
     yield from input_modes()
     yield from streams()
     for args, source, status in directories():
@@ -209,7 +218,7 @@ def run(ref, app, report):
             raise ValueError((args, source, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
                          stdin=data.hex(), reference=expected, candidate=actual, match=expected==actual))
-    if len(rows) != 268 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 268:
+    if len(rows) != 271 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 271:
         raise ValueError(len(rows))
     report.write_text(json.dumps(rows,indent=2)+'\n')
     passed = sum(r['match'] for r in rows)

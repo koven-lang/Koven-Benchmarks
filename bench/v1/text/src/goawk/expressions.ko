@@ -87,7 +87,7 @@ fun eval(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: MutableM
     vm.charge()
     if (vm.depth >= 96) runtimeUnsupported(vm,"expression stack limit")
     vm.depth = vm.depth+1
-    val result = evaluate(t,id,t[id],&vm,&store)
+    val result = evaluate(t,t[id],&vm,&store)
     vm.depth = vm.depth-1
     return result
 }
@@ -112,7 +112,7 @@ fun change(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutabl
     return if (n.kind == "post") num(a) else value
 }
 
-fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
+fun evaluate(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
     val k = n.kind.clone()
     if (k == "number") return num(numericText(n.name,true).value)
     if (k == "string") return vm.str(n.name.clone())
@@ -122,11 +122,13 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
         return global(store,key)
     }
     if (k == "index") {
-        val target = place(t,id,&vm,&store)
+        val array = arrayId(&vm,&store,n.name)
+        val key = indexKey(array,subscript(t,n,&vm,&store))
         if (vm.flow != "") return nil()
-        val key = target.key.clone()
-        if (!store.contains(key)) store[key] = nil()
-        return get(&vm,&store,target)
+        val x = store[key]
+        if (x != null) return x
+        store[key] = nil()
+        return nil()
     }
     if (k == "field" || k == "named") {
         val x = eval(t,n.a,&vm,&store)
