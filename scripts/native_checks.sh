@@ -125,7 +125,12 @@ csv)
     mkdir "$EVIDENCE/xsv-costs"
     cp "$WORK/xsv-costs/"{checks,batch-a,batch-b}.json "$EVIDENCE/xsv-costs/"
     ;;
-goawk|cron)
+clox)
+    checkout craftinginterpreters https://github.com/munificent/craftinginterpreters.git 71981404a0e283ef6a9981fbc9c71c1e57c8f23b
+    K="$CLI" P="$p" SRC="$up/craftinginterpreters" OUT="$WORK/clox" bash "$d/clox/run.sh"
+    cp -R "$WORK/clox/receipts" "$EVIDENCE/clox"
+    ;;
+goawk|cron|countwords)
     # Reuse the existing Go archive digest and upstream pins. Only the
     # reference build runs here, without the historical hosted suites.
     export GOTELEMETRY=off GOTOOLCHAIN=local GOCACHE="$WORK/gocache" GOMODCACHE="$WORK/gomod"
@@ -134,6 +139,14 @@ goawk|cron)
     fi
     export PATH="$WORK/go/bin:$PATH"
     go version > "$EVIDENCE/go-version.txt"
+    if [[ $1 == countwords ]]; then
+        checkout countwords https://github.com/benhoyt/countwords.git d8c5cf3af2f58f4ca8b4f6d59cfd3329f815c453
+        go build -o "$up/bin/countwords" "$up/countwords/simple.go"
+        "$CLI" build --project "$p/text/project.toml" --entry countwords.run -o "$WORK/countwords"
+        sha256sum "$up/bin/countwords" "$WORK/countwords" > "$EVIDENCE/countwords.sha256"
+        python3 -B "$p/countwords_checks.py" "$WORK/countwords" "$up" --limits --corpus --memory | tee "$EVIDENCE/countwords.txt"
+        exit 0
+    fi
     bash "$p/upstream.sh" "$1-cli"
     if [[ $1 == goawk ]]; then
         "$CLI" build --project "$p/text/project.toml" --entry goawk.run -o "$WORK/goawk"
@@ -143,6 +156,7 @@ goawk|cron)
         for name in output_checks output_guards input_checks file_guards abort_checks stream_checks; do
             python3 -B "$p/awk_$name.py" "$ref" "$WORK/goawk" "$EVIDENCE/awk_$name.json"
         done
+        python3 -B "$p/awk_fifo_checks.py" "$p" "$ref" "$WORK/goawk" "$EVIDENCE/awk_fifo.json" --timeout 5
     else
         "$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$WORK/cron-koven"
         ref="$up/bin/cronexpr"

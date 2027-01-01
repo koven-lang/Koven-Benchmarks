@@ -90,6 +90,12 @@ jobs:
       - name: GoAWK upstream CLI and file streams
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh goawk
+      - name: Streaming word counts and descriptor offsets
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh countwords
+      - name: Lox interactive sessions and retained closures
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh clox
       - name: Cron fields, formats and upstream bridge
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh cron
