@@ -13,7 +13,7 @@ fun location(chars: Array<Char>, at: Int): String {
     return " at line "+line.toString()+", column "+(at-start).toString()
 }
 
-fun warning(o: Options, message: String): Unit {
+fun warning(o: InputFiles, message: String): Unit {
     if (o.flag("n")) die(5,"error (at <stdin>:1): "+message)
     val result = stderr.write("jq: ignoring parse error: "+message+"\n")
     if (result is Err) die(2,"cannot write diagnostic")
@@ -52,7 +52,7 @@ fun markedInput(own data: Array<UByte>, inout cuts: MutableMap<Int,Int>): String
 
 // V1 reads a bounded file image. Emit the same leaf and closing records
 // after each complete JSON root, without claiming streaming memory usage.
-fun framed(inout p: Pool, text: String, o: Options, inout data: MutableList<Int>,
+fun framed(inout p: Pool, text: String, o: InputFiles, inout data: MutableList<Int>,
            marked: Boolean, cuts: MutableMap<Int,Int>): Unit {
     val chars = text.toCharArray()
     val seq = o.flag("Q")

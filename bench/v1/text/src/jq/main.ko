@@ -2,6 +2,7 @@ package jq
 import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
+import koven.system.getenv
 import koven.system.invocationName
 import pattern.segment
 import runes.scalar
@@ -61,8 +62,8 @@ fun options(args: Array<String>, inout p: Pool): Options {
     val name = invocationName()
     val programName = if (name is Ok) name.success ?: "jq" else "jq"
     p.context.jqDir = parentDirectory(programName)
-    var home = ""
-    var explicit = false
+    val home = getenv("HOME")
+    if (home is Ok) p.home = home.success
     var colors = ""
     var positional = 0
     var extras = empty()
@@ -77,8 +78,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
             if (i == args.size) die(2,"missing host value")
             val value = args[i].clone()
             i = i+1
-            if (s == "--host-home") home = value.clone()
-            else if (s == "--host-colors") colors = value.clone()
+            if (s == "--host-colors") colors = value.clone()
             else if (s == "--host-locale") {
                 val days = parseJson(&p,value)
                 if (days < 0 || p.kind(days) != 5 || p.size(days) != 19) die(2,"invalid date names")
@@ -104,12 +104,10 @@ fun options(args: Array<String>, inout p: Pool): Options {
             i = i+1
         } else if (more && (s == "--args" || s == "--jsonargs")) positional = if (s == "--args") 1 else 2
         else if (more && s == "-L" && i < args.size) {
-            explicit = true
             p.context.libraries.add(args[i].clone())
             i = i+1
         } else if (more && s.startsWith("-L") && s.byteLength() > 2) {
             val chars = s.toCharArray()
-            explicit = true
             p.context.libraries.add(segment(chars,2,chars.size))
         } else if (more && (s == "--arg" || s == "--argjson" || s == "--rawfile" || s == "--slurpfile")) {
             if (i+1 >= args.size) {
@@ -169,8 +167,9 @@ fun options(args: Array<String>, inout p: Pool): Options {
     }
     val named = p.obj(labels,values)
     val positions = p.array(extras)
-    val bindings = p.obj(mutableListOf("named","positional"),mutableListOf(named,positions))
+    val bindings = p.obj(mutableListOf("positional","named"),mutableListOf(positions,named))
     o.env = p.bind(o.env,"$ARGS",bindings,-1,-1)
+    p.context.globals = o.env
     if (!filter) o.filter = "."
     // -f can follow its operand. Named options must finish parsing
     // before the program file is opened, including when it is stdin.
@@ -179,11 +178,10 @@ fun options(args: Array<String>, inout p: Pool): Options {
         p.context.programDir = parentDirectory(o.filter)
         o.filter = program
     }
-    if (!explicit && home != "" && !o.flag("X")) {
-        val path = home+"/.jq"
-        val config = File.readText(path,8388608)
-        if (config is Ok) o.filter = config.success+"\n"+o.filter
-        else p.root = path.clone()
+    if (p.context.libraries.size == 0 && !o.flag("X")) {
+        // get_search_list exposes these spellings. Expand only during lookup.
+        p.context.defaults = true
+        p.context.libraries = mutableListOf("~/.jq","$ORIGIN/../lib/jq","$ORIGIN/../lib")
     }
     if (o.flag("C") && !o.flag("M")) p.colors = palette(colors)
     if (o.files.size == 0) o.files.add("-")
@@ -280,14 +278,11 @@ fun rawSlurp(files: MutableList<String>): String = buildString { b ->
     for (file in files) { b.append(file) }
 }
 
-fun readsInput(nodes: MutableList<Node>): Boolean {
-    for (node in nodes) {
-        if (node.kind == "call" && (node.name == "input" || node.name == "inputs")) return true
-    }
-    return false
+class InputFiles(val flags: String, val files: MutableList<String>) {
+    borrow fun flag(s: String): Boolean = this.flags.contains(s)
 }
 
-fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<Int>,
+fun loadInput(file: String, o: InputFiles, inout p: Pool, inout data: MutableList<Int>,
               inout rawFiles: MutableList<String>): Unit {
     val name = if (file == "-") "<stdin>" else file.clone()
     val label = p.str(name)
@@ -313,8 +308,7 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
     } else framed(&p,text,o,&data,marked,cuts)
 }
 
-fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int> {
-    if (o.flag("n") && !readsInput(nodes)) return empty()
+fun inputs(o: InputFiles, inout p: Pool): MutableList<Int> {
     var data = empty()
     borrow val files = o.files
     var rawFiles: MutableList<String> = mutableListOf()
@@ -375,21 +369,27 @@ public fun runDarwin(args: Array<String>): Result<Unit,IoError> = executeJq(args
 
 fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
     var p = pool(darwin)
-    val o = options(args,&p)
+    var o = options(args,&p)
     if (o.flag("X")) return runTests(o,p)
     var syntax = parser(o.filter)
     val directory = p.context.programDir+"/"
     val unit = parseUnit(&syntax,&p,directory,0)
     val id = unit.code
-    val message = checkUnit(syntax,id,p,o.env)
+    val filter = prepare(syntax.nodes,id,&p,o.env)
+    val message = checkUnit(syntax,filter,p)
     if (message != "") {
         compileDiagnostic(message,syntax.loadFailed)
         exitProcess(3)
     }
-    val filter = prepare(syntax.nodes,id,&p,o.env)
     if (o.flag("D")) dump(syntax.nodes,filter,p)
-    val data = inputs(o,&p,syntax.nodes)
-    p.data = data
+    // With -n, even an imported definition can mention input without
+    // calling it. Only consume() should open files or wait for stdin.
+    val files = InputFiles(o.flags.clone(),replace(&o.files,mutableListOf()))
+    if (o.flag("n")) p.context.pending = files
+    else {
+        val data = inputs(files,&p)
+        p.data = data
+    }
     val nulDelimited = o.flag("0") && !o.flag("a")
     var last = -1
     var failed = false

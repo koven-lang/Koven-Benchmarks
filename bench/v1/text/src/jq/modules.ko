@@ -3,59 +3,75 @@ import koven.text.*
 import koven.io.*
 import pattern.segment
 
+class ModuleRoots(var paths: MutableList<String>, var missing: String)
+
+fun copyHome(home: String?): String? = if (home == null) null else home.clone()
+
 class UnitInfo(val code: Int, val meta: Int)
 value class ModuleFile(val path: String, val directory: String, val text: String, val issue: String)
 
 // An explicit search replaces the default list. "." refers to cwd, while
 // "./" and other relative paths start at the importing file's directory.
-fun searchDirectory(path: String, directory: String, jqDir: String): String {
+fun searchDirectory(path: String, directory: String, p: Pool): String {
+    if (path.startsWith("~/")) {
+        val home = copyHome(p.home) ?: return ""
+        val chars = path.toCharArray()
+        val expanded = home+segment(chars,1,chars.size)
+        return if (expanded.startsWith("/")) expanded.clone() else directory+expanded
+    }
     if (path.startsWith("$ORIGIN/")) {
         val chars = path.toCharArray()
-        return jqDir+segment(chars,7,chars.size)
+        return p.context.jqDir+segment(chars,7,chars.size)
     }
     // Empty search is relative too. Only modulemeta lacks an importing directory.
     if (path == "." || path.startsWith("/")) return path.clone()
     return directory+path
 }
 
-fun moduleRoots(p: Pool, directory: String, search: Int): MutableList<String> {
-    var roots: MutableList<String> = mutableListOf()
+// An unresolved tilde only matters if every other root misses. jq
+// reports the last expansion error in the search list.
+fun addRoot(inout roots: ModuleRoots, path: String, directory: String, p: Pool): Unit {
+    if (p.home == null && path.startsWith("~/")) roots.missing = path.clone()
+    else roots.paths.add(searchDirectory(path,directory,p))
+}
+
+fun moduleRoots(p: Pool, directory: String, search: Int): ModuleRoots {
+    var roots = ModuleRoots(mutableListOf(),"")
     if (search >= 0) {
         val list = p.kind(search) == 5
         val n = if (list) p.size(search) else 1
         var i = 0
         while (i < n) {
             val id = if (list) p.at(search,i) else search
-            if (p.kind(id) == 4) roots.add(searchDirectory(p.text(id),directory,p.context.jqDir))
+            if (p.kind(id) == 4) addRoot(&roots,p.text(id),directory,p)
             i = i+1
         }
         return roots
     }
     // Imports prepend cwd. modulemeta passes no importing directory.
-    if (directory != "") roots.add(".")
+    if (directory != "") roots.paths.add(".")
     for (path in p.context.libraries) {
         // Only unresolved -L paths still depend on the importing directory.
-        if (File.metadata(path) is Ok) roots.add(path.clone())
-        else roots.add(searchDirectory(path,directory,p.context.jqDir))
+        if (!p.context.defaults && File.metadata(path) is Ok) roots.paths.add(path.clone())
+        else addRoot(&roots,path,directory,p)
     }
-    if (p.context.libraries.size == 0 && p.root != ".") roots.add(p.root.clone())
     return roots
 }
 
-fun moduleFile(roots: MutableList<String>, name: String, data: Boolean): ModuleFile {
+fun moduleFile(roots: ModuleRoots, name: String, data: Boolean): ModuleFile {
     if (name == "" || name.startsWith("/") || name.contains("..")) return ModuleFile("","","","Invalid module path: "+name)
     val a = name.toCharArray()
     var i = a.size
     while (i > 0 && a[i-1] != '/') { i = i-1 }
     val suffix = if (data) ".json" else ".jq"
     val file = segment(a,i,a.size)+suffix
-    for (root in roots) {
+    for (root in roots.paths) {
         if (root == "") continue
         val sub = root+"/"+name+"/"
         val main = sub+"jq/main"+suffix
         for (path in arrayOf(root+"/"+name+suffix,main.clone(),sub+file)) {
             val source = File.readText(path,8388608)
-            if (source is Ok) return ModuleFile(path.clone(),parentDirectory(path)+"/",source.success,"")
+            if (source is Ok) return ModuleFile(absoluteDisplay(path),parentDirectory(path)+"/",source.success,"")
             // The first present file wins, including a failed open.
             if (source.error.kind != IoErrorKind.NotFound) {
                 val reason = fileFailure(path,source.error.description)
@@ -69,7 +85,8 @@ fun moduleFile(roots: MutableList<String>, name: String, data: Boolean): ModuleF
             }
         }
     }
-    return ModuleFile("","","","module not found: "+name)
+    val extra = if (roots.missing == "") "" else " (Could not expand "+roots.missing+". (Could not find home directory.))"
+    return ModuleFile("","","","module not found: "+name+extra)
 }
 
 fun constant(t: MutableList<Node>, id: Int): Boolean {
@@ -125,6 +142,29 @@ fun loadModule(inout q: Parser, inout p: Pool, own source: ModuleFile, depth: In
     q.file = file
     q.source = original
     return loaded
+}
+
+// jq implicitly imports a regular ~/.jq once, even with -L. Keep this
+// module separate so it cannot change the main program's locations.
+fun withHomeModule(inout q: Parser, inout p: Pool, directory: String, code: Int): Int {
+    // An unset HOME skips this import. An empty HOME is relative to
+    // the program, as with an empty search path in import metadata.
+    val home = copyHome(p.home) ?: return code
+    val base = searchDirectory(home,directory,p)
+    for (path in arrayOf(base+"/.jq",base+"/jq/main.jq")) {
+        val info = File.metadata(path)
+        if (info is Err) {
+            if (info.error.kind == IoErrorKind.NotFound) continue
+            return code
+        }
+        if (info.success.kind != DirectoryEntryKind.File) return code
+        val source = File.readText(path,8388608)
+        if (source is Err) return code
+        val file = ModuleFile(absoluteDisplay(path),parentDirectory(path)+"/",source.success,"")
+        val loaded = loadModule(&q,&p,file,1)
+        return q.add("use","",loaded.code,code,-1)
+    }
+    return code
 }
 
 fun parseUnit(inout q: Parser, inout p: Pool, directory: String, depth: Int): UnitInfo {
@@ -186,15 +226,22 @@ fun parseUnit(inout q: Parser, inout p: Pool, directory: String, depth: Int): Un
         q.note("Top-level program not given (try \".\")")
         return UnitInfo(0,0)
     }
-    var code = parse(&q)
+    val start = q.pos
+    var code = if (q.peek() == ":eof") 0 else parse(&q)
     if (q.issue != "") return UnitInfo(0,0)
+    // An empty library and the identity filter both use node 0. After
+    // successful parsing, only declarations end in a semicolon.
+    if (depth > 0 && q.pos > start && tokenAt(q.tokens,q.pos-1) != ";") {
+        q.note("jq: error: library should only have function definitions, not a main expression\n<unknown location>")
+        return UnitInfo(0,0)
+    }
     var current = code
     var i = imports.size
     while (i > 0) {
         i = i-1
         code = q.add("use",aliases[i].clone(),imports[i],code,-1)
     }
-    if (depth == 0) return UnitInfo(code,meta)
+    if (depth == 0) return UnitInfo(withHomeModule(&q,&p,directory,code),meta)
     // Report the first occurrence of each signature in source order.
     // All definitions remain in the binding chain for lexical shadowing.
     var defs = empty()
@@ -231,7 +278,8 @@ fun importScope(t: MutableList<Node>, id: Int, inout p: Pool, env: Int, alias: S
         val suffix = segment(alias.toCharArray(),1,alias.toCharArray().size)
         return p.bind(scope,alias+"::"+suffix,value,-1,-1)
     }
-    var local = -1
+    // Libraries capture CLI bindings, never the importing unit's locals.
+    var local = p.context.globals
     var exports = env
     var code = id
     while (kindAt(t,code) == "use") {

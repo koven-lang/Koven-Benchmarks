@@ -165,6 +165,13 @@ fun tableFilter(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
 }
 
 fun consume(inout p: Pool): Int {
+    if (p.context.pending != null) {
+        val files = replace(&p.context.pending,null)
+        if (files != null) {
+            val data = inputs(files,&p)
+            p.data = data
+        }
+    }
     // An actual read at EOF closes the current source. The first EOF
     // retains its location; a later read has no active input file.
     if (p.cursor >= p.data.size) {

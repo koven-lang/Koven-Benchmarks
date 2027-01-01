@@ -5,10 +5,11 @@ import koven.system.currentDirectory
 import koven.time.systemNow
 import pattern.segment
 
-class Context(var libraries: MutableList<String>, var programDir: String, var jqDir: String,
-              var files: MutableList<Int>, var lines: MutableList<Int>, var last: Int, var line: Int, val darwin: Boolean)
+class Context(var libraries: MutableList<String>, var defaults: Boolean, var programDir: String, var jqDir: String,
+              var files: MutableList<Int>, var lines: MutableList<Int>, var last: Int, var line: Int, val darwin: Boolean,
+              var globals: Int, var pending: InputFiles?)
 
-fun environment(darwin: Boolean): Context = Context(mutableListOf(),".",".",empty(),empty(),0,0,darwin)
+fun environment(darwin: Boolean): Context = Context(mutableListOf(),false,".",".",empty(),empty(),0,0,darwin,-1,null)
 
 // jq uses dirname(argv[0]) without resolving '.', '..' or links.
 fun parentDirectory(path: String): String {
@@ -23,19 +24,13 @@ fun parentDirectory(path: String): String {
 }
 
 fun searchList(inout p: Pool): Int {
-    if (p.context.libraries.size == 0) {
-        val home = p.str("~/.jq")
-        val lib = p.str("$ORIGIN/../lib/jq")
-        val parent = p.str("$ORIGIN/../lib")
-        return p.array(mutableListOf(home,lib,parent))
-    }
     val n = p.context.libraries.size
     var labels = empty()
     var i = 0
     while (i < n) {
         val name = textAt(p.context.libraries,i)
         // jq keeps the spelling of a missing -L path.
-        val shown = if (File.metadata(name) is Ok) absoluteDisplay(name) else name.clone()
+        val shown = if (!p.context.defaults && File.metadata(name) is Ok) absoluteDisplay(name) else name.clone()
         labels.add(p.str(shown))
         i = i+1
     }

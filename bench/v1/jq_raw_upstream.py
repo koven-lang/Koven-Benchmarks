@@ -39,7 +39,7 @@ HOST = ((353, 360, 1), (362, 365, 1), (367, 370, 1),
 # Check every invocation against the reference independently of sh -e.
 PROBE = """#!/bin/sh
 if [ "$ADAPT" = yes ]; then
-    set -- --host-home "$HOME" --host-colors "${JQ_COLORS-}" "$@"
+    set -- --host-colors "${JQ_COLORS-}" "$@"
     if [ -t 1 ] && [ -z "${NO_COLOR-}" ]; then
         set -- --host-tty "$@"
     fi

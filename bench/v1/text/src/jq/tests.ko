@@ -18,15 +18,17 @@ fun testFilter(program: String, args: Pool, environment: String, failure: String
     // Each filter gets a fresh JSON pool, parser, lexical bindings and
     // input cursor. Evaluate actual results before parsing the golden.
     var p = pool(args.context.darwin)
-    p.root = args.root.clone()
+    p.home = copyHome(args.home)
     p.context.jqDir = args.context.jqDir.clone()
     for (root in args.context.libraries) { p.context.libraries.add(root.clone()) }
     val variables = parseJson(&p,environment)
     val env = p.bind(-1,"$ENV",variables,-1,-1)
+    p.context.globals = env
     var q = parser(program)
     val unit = parseUnit(&q,&p,"./",0)
     val id = unit.code
-    val issue = checkUnit(q,id,p,env)
+    val filter = prepare(q.nodes,id,&p,env)
+    val issue = checkUnit(q,filter,p)
     val line = inputLine+1
     if (failure != "") {
         if (issue == "") {
@@ -50,7 +52,6 @@ fun testFilter(program: String, args: Pool, environment: String, failure: String
         println("*** Input is invalid on line ${line}: "+lines[inputLine])
         return -1
     }
-    val filter = prepare(q.nodes,id,&p,env)
     val actual = runFilter(q.nodes,filter,&p,x)
     var i = inputLine+1
     var count = 0
