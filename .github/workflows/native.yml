@@ -135,6 +135,9 @@ jobs:
       - name: Rust Book tests and environment adapter
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh minigrep
+      - name: Rust Book thread pool and ready requests
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh pool
       - name: Rust By Example thread output and timing
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh mapreduce

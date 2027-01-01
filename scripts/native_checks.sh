@@ -292,10 +292,19 @@ mapreduce)
     mkdir "$EVIDENCE/mapreduce-costs"
     cp "$WORK/mapreduce-costs/"*.json "$EVIDENCE/mapreduce-costs/"
     ;;
-minigrep)
+minigrep|pool)
     export TMPDIR="$WORK"
     cd "$WORK"
-    checkout rust-book https://github.com/rust-lang/book.git 0dc9b6b273e51160f839868c1b8287a4e4221cec
+    rev=0dc9b6b273e51160f839868c1b8287a4e4221cec
+    if [[ ! -d "$up/rust-book" ]]; then
+        checkout rust-book https://github.com/rust-lang/book.git "$rev"
+    fi
+    [[ "$(git -C "$up/rust-book" rev-parse HEAD)" == "$rev" ]]
+    git -C "$up/rust-book" diff --quiet HEAD --
+    if [[ $1 == pool ]]; then
+        K="$CLI" P="$p" BOOK="$up/rust-book" bash "$d/rust_book.sh" pool
+        exit 0
+    fi
     src="$up/rust-book/listings/ch12-an-io-project/listing-12-24/src"
     bin="$WORK/minigrep"
     mkdir "$bin"
