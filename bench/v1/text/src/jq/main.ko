@@ -2,6 +2,7 @@ package jq
 import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
+import koven.system.invocationName
 import pattern.segment
 import runes.scalar
 import runes.width
@@ -56,9 +57,9 @@ fun options(args: Array<String>, inout p: Pool): Options {
     var i = 0
     var more = true
     var filter = false
-    // V1 omits argv[0]. The host may pass its original spelling separately
-    // from the directory used by get_jq_origin.
-    var programName = "jq"
+    // Preserve even an empty argv[0]. Missing or non-UTF-8 names fall back to jq.
+    val name = invocationName()
+    val programName = if (name is Ok) name.success ?: "jq" else "jq"
     var home = ""
     var explicit = false
     var colors = ""
@@ -76,7 +77,6 @@ fun options(args: Array<String>, inout p: Pool): Options {
             val value = args[i].clone()
             i = i+1
             if (s == "--host-cwd") p.context.cwd = value.clone()
-            else if (s == "--host-program") programName = value.clone()
             else if (s == "--host-origin") p.context.executable = value.clone()
             else if (s == "--host-home") home = value.clone()
             else if (s == "--host-colors") colors = value.clone()

@@ -3,6 +3,7 @@ import koven.text.*
 import koven.io.*
 import koven.system.exitProcess
 import koven.system.getenv
+import koven.system.invocationName
 
 // V1 integer addition is checked. Carry from the low limb fits in ULong.
 fun add64(a: ULong, b: ULong): ULong {
@@ -187,9 +188,16 @@ fun render(data: Array<UByte>): String = buildString { b ->
 }
 
 // Help and exit statuses follow the BLAKE2 reference CLI (CC0).
-// V1 supplies arguments after argv[0], so use the tool name.
+// Preserve the entire UTF-8 argv[0], including an empty name.
+// A missing or undecodable name falls back to the tool name.
+fun programName(): String {
+    val name = invocationName()
+    if (name is Err) return "b2sum"
+    return name.success ?: "b2sum"
+}
+
 fun usage(status: Int, error: String): Nothing {
-    val text = "Usage: b2sum [OPTION]... [FILE]...\n" +
+    val text = "Usage: "+programName()+" [OPTION]... [FILE]...\n" +
         "\n" +
         "With no FILE, or when FILE is -, read standard input.\n" +
         "\n" +
@@ -276,6 +284,8 @@ fun missingReason(path: String): String {
 fun optionError(arg: String, missing: Boolean, posix: Boolean): Nothing {
     val setting = getenv("KOVEN_B2SUM_GETOPT")
     val gnu = setting is Ok && setting.success == "glibc"
+    // glibc reports argv[0]. Darwin getopt reports the executable name.
+    val prefixText = if (gnu) programName() else "b2sum"
     if (arg.startsWith("--")) {
         val quote = if (gnu) "'" else "`"
         val equals = arg.indexOfBytes("=")
@@ -285,16 +295,16 @@ fun optionError(arg: String, missing: Boolean, posix: Boolean): Nothing {
                 for (option in arrayOf("--help", "--tag")) {
                     if (option.startsWith(prefix.success)) {
                         val name = if (gnu) option.clone() else prefix.success.clone()
-                        usage(1, "b2sum: option "+quote+name+"' doesn't allow an argument\n")
+                        usage(1, prefixText+": option "+quote+name+"' doesn't allow an argument\n")
                     }
                 }
             }
         }
-        usage(1, "b2sum: unrecognized option "+quote+arg+"'\n")
+        usage(1, prefixText+": unrecognized option "+quote+arg+"'\n")
     }
     val reason = if (missing) "option requires an argument" else if (posix && !gnu) "illegal option" else "invalid option"
     val quote = if (gnu) "'" else ""
-    val head = stderr.write("b2sum: "+reason+" -- "+quote)
+    val head = stderr.write(prefixText+": "+reason+" -- "+quote)
     // getopt reports a single byte even for a multibyte short option.
     val byte = stderr.writeBytes(arrayOf(arg.toBytes()[1]))
     usage(1, quote+"\n")

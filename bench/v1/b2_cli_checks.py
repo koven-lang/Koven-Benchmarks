@@ -140,15 +140,34 @@ def output_errors(ref, app, native, candidate):
     return rows
 
 
-def cli_result(app, args, data, root, group):
-    direct = run(app, "b2sum", args, data, root)
+def cli_result(app, args, data, root, group, name="b2sum"):
+    direct = run(app, name, args, data, root)
     if group != "getopt" or sys.platform != "linux":
         return direct, None
     os.environ["KOVEN_B2SUM_GETOPT"] = "glibc"
     try:
-        return direct, run(app, "b2sum", args, data, root)
+        return direct, run(app, name, args, data, root)
     finally:
         del os.environ["KOVEN_B2SUM_GETOPT"]
+
+
+def invocation_checks(ref, app, native, candidate):
+    # Usage uses the full argv[0]. Only the getopt prefix differs by libc.
+    rows = []
+    for name in ("./b2sum", "/tmp/工具 name", "alias", "", "dir/", "-cmd"):
+        for arg in ("--help", "-l7", "-aunknown", "-z", "--none", "--tag=yes", "-l"):
+            group = "usage" if arg in ("--help", "-l7", "-aunknown") else "getopt"
+            want = run(ref, name, [arg], b"", native)
+            code = 1 if group == "getopt" else 0 if arg == "--help" else 111
+            stream = "stderr" if code else "stdout"
+            if (want.get("status") != code or
+                    b"Usage: " + name.encode() + b" [OPTION]" not in ast.literal_eval(want[stream])):
+                raise ValueError(("unexpected invocation result", name, arg, want))
+            direct, hinted = cli_result(app, [arg], b"", candidate, group, name)
+            match = (hinted if hinted is not None else direct) == want
+            rows.append(dict(name=name, option=arg, reference=want, candidate=direct,
+                             glibc=hinted, direct_match=direct == want, match=match))
+    return rows
 
 
 def check(app, up, receipt):
@@ -175,6 +194,7 @@ def check(app, up, receipt):
             (root / "folder").mkdir(parents=True)
             for name, data in FILES.items():
                 (root / name).write_bytes(data)
+        names = invocation_checks(ref, app, native, candidate)
         io_rows = streams(ref, app, native, candidate)
         failures = output_errors(ref, app, native, candidate)
         for index, (group, args, data, expected) in enumerate(cases):
@@ -208,7 +228,7 @@ def check(app, up, receipt):
         raise ValueError("unexpected reference output for files, options or tags")
     write_json_atomic(receipt, dict(revision=REV, vectors=KAT, inputs=INPUTS, golden=GOLDEN,
                                    reference=sha256_file(ref), candidate=sha256_file(app),
-                                   driver=sha256_file(Path(__file__)), fixtures=files, cases=rows, streams=io_rows, output_errors=failures))
+                                   driver=sha256_file(Path(__file__)), fixtures=files, invocations=names, cases=rows, streams=io_rows, output_errors=failures))
     for group, count in Counter(row["group"] for row in rows).items():
         print("b2sum", group, f"{passed[group]}/{count}")
     count = sum(row["match"] for row in io_rows)
@@ -216,7 +236,9 @@ def check(app, up, receipt):
     print("b2sum direct CLI and vectors", sum(row["direct_match"] for row in rows), "/", len(rows))
     valid = sum(row["match"] for row in failures)
     print("b2sum output errors", f"{valid}/{len(failures)}")
-    return int(sum(passed.values()) != len(cases) or count != len(io_rows) or valid != len(failures))
+    print("b2sum invocation names", sum(row["direct_match"] for row in names), "direct,",
+          sum(row["match"] for row in names), "host /", len(names))
+    return int(not all(row["match"] for row in names) or sum(passed.values()) != len(cases) or count != len(io_rows) or valid != len(failures))
 
 
 if __name__ == "__main__":
