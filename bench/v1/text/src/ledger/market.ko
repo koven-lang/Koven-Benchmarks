@@ -315,7 +315,9 @@ fun pricePosting(t: Transaction, p: Posting, day: String, book: Book, o: Options
     // date, including a fixed lot's own price and quotes on the same day.
     val priced = o.has("--price") || (o.has("--immediate") && o.has("--exchange"))
     val base = if (basis) settlementCost(p,o) else if (priced) copyAmount(p.weight) else copyAmount(p.units)
-    val use = o.has("--exchange") || (!basis && (!priced || p.units.symbol == p.weight.symbol) &&
+    val silentPrice = priced && silentValuation(o)
+    val use = o.has("--exchange") || (!basis && (!priced || p.units.symbol == p.weight.symbol ||
+        (silentPrice && priceFollowsMarket(p,o))) &&
         (o.has("--market") || o.has("--historical") || o.has("--gain")))
     var a = if (use) holdingValue(p,base,day,book,o) else copyAmount(base)
     if (use && !fixedHolding(p.raw) && (o.lotValues.size > 0 || p.raw.contains(" (("))) {
@@ -437,7 +439,7 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
                 inout open: MutableMap<String,Long>, inout gains: MutableMap<String,Long>): MutableList<Posting> {
     var result: MutableList<Posting> = mutableListOf()
     val market = postingMarket(o)
-    val atPosting = o.has("--historical") || o.has("--immediate")
+    val atPosting = o.has("--historical") || o.has("--immediate") || (o.has("--price") && silentValuation(o))
     val custom = scalarMarket(o)
     // Posting-date balances already include realized proceeds. Comparing
     // them with lot cost again would book a sale as an unrealized loss.
@@ -560,6 +562,15 @@ fun positionExchange(o: Options): Boolean =
 fun roundedRegister(o: Options): Boolean =
     o.has("--round") && plainRegister(o) && simpleMarket(o) &&
     !o.has("--plopen") && !o.has("--collapse") && !showLots(o)
+
+// Suppressing changes hides the synthetic rows, not the posting-day
+// valuation. --price without a written price also follows the market.
+fun silentValuation(o: Options): Boolean =
+    o.has("--no-revalued") && !o.has("--collapse") && !o.has("--plopen") && !roundedRegister(o) &&
+    (registerQuote(o) || (o.has("--price") && o.has("--market") && plainRegister(o)))
+
+fun priceFollowsMarket(p: Posting, o: Options): Boolean =
+    o.has("--exchange") || !hasTrade(p.raw) || fixedLot(p.raw)
 
 fun registerQuote(o: Options): Boolean {
     if (roundedRegister(o)) return false

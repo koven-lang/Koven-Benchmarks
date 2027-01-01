@@ -321,6 +321,98 @@ def cases(repo):
                    ["-V", "--sort", "account", "--unround", flag, "2", mode, "Stock"], None)
 
 
+    # Account order puts the final cash posting before the quote in time.
+    # Keep both orders on the trade date. A visible cash balance changes
+    # how sub-cent conversions and their later cancellation are displayed.
+    for low, high in (("0", "0.001"), ("0.001", "0.002"), ("1", "1.001"), ("2", "2.001"),
+                      ("0.001", "0"), ("0.004", "0.006"), ("0.01", "0.011")):
+        for first, second in (("1 ABC", "$1.00"), ("$1.00", "1 ABC")):
+            for cash in ("-1.00", "1.00", "-2.00", "-3.00", "0.00"):
+                # The three views of this entry are already in rewind/cancel/zero.
+                if low == "0" and first == "1 ABC" and cash == "-1.00":
+                    continue
+                journal = (f"2024/01/03 Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                           f"2024/01/03 Buy 1\n    Stock:B    {second}\n    Bank\n\n"
+                           f"2024/01/02 Buy 2\n    Stock:C    ${cash}\n    Bank\n\n"
+                           f"P 2024/01/02 ABC ${low}\nP 2024/01/03 ABC ${high}\nP 2024/01/04 ABC $2.00\n")
+                for mode in ([], ["-J"], ["-j"]):
+                    label = "stock" if first == "1 ABC" else "cash"
+                    key = f"settle/{low}/{high}/{label}/{cash}/{''.join(mode) or 'plain'}"
+                    yield key, journal, ["-V", "--sort", "account", "--unround", *mode, "Stock"], None
+
+
+    # Hiding revaluation rows does not freeze the previous quote. Keep the
+    # posting-date total even when account order reverses the dates.
+    for start, finish in ((2, 3), (3, 2)):
+        for first in ("1 ABC", "1 ABC @ $3.00", "1 ABC {$3.00}", "2 ABC {=$3.00} @ $3.00"):
+            source = (f"2024/01/{start:02} Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                      f"2024/01/{finish:02} Buy 1\n    Stock:B    $1.00\n    Bank\n\n"
+                      "P 2024/01/02 ABC $2.00\nP 2024/01/03 ABC $4.00\nP 2024/01/04 ABC $8.00\n")
+            for kind, options in (("quote", ["-V"]), ("trade", ["-V", "--price"]),
+                                  ("target", ["-X", "$", "--price"])):
+                for view, flags in (("total", ["-J"]), ("tail", ["--tail", "1", "-J"]), ("plain", [])):
+                    yield (f"silent/{start}/{first}/{kind}/{view}", source,
+                           ["--no-revalued", *options, "--sort", "account", *flags, "Stock"], None)
+
+    # The hidden conversions advance the exact balance without adding an
+    # adjustment row. Stock and cash can also leave a second currency.
+    for first, price in (("$1.00", "0.004"), ("3 EUR", "0.004"), ("$-1.00", "1.001")):
+        journal = (f"2024/01/03 Buy 0\n    Stock:A    {first}\n    Bank\n\n"
+                   "2024/01/03 Buy 1\n    Stock:B    1 ABC\n    Bank\n\n"
+                   "2024/01/03 Buy 2\n    Stock:C    1 ABC\n    Bank\n\n"
+                   "2024/01/03 Buy 3\n    Stock:D    $1.01\n    Bank\n\n"
+                   f"P 2024/01/03 ABC ${price}\n")
+        for mode, flags in (("plain", []), ("format", ["-F", r"%T\n"]), ("exact", ["--unround", "-J"])):
+            yield (f"silent/scale/{first}/{mode}", journal, ["-V", "--no-revalued", *flags, "Stock"], None)
+
+    for price in ("0.001", "0.005", "0.006", "1.001"):
+        journal = ("commodity $\n    format $1.00\n\n"
+                   "2024/01/02 Buy 0\n    Stock:A    1 ABC\n    Bank\n\n"
+                   "2024/01/03 Buy 1\n    Stock:B    1 ABC\n    Bank\n\n"
+                   f"P 2024/01/02 ABC $0\nP 2024/01/03 ABC ${price}\nP 2024/01/04 ABC $2.00\n")
+        for mode in ("-j", "-J"):
+            yield (f"silent/first/{price}/{mode}", journal,
+                   ["-V", "--sort", "account", "--exchange", "$", mode, "Stock"], None)
+
+
+    # --price tracks the payment currency. The price of ABC can stay
+    # fixed while the value of the original EUR settlement changes.
+    for start, end in ((1, 2), (2, 1)):
+        for kind, amount in (("unit", "1 ABC @ 2 EUR"), ("locked", "1 ABC @= 2 EUR"),
+                             ("fixed", "1 ABC {=2 EUR} @ 2 EUR"), ("cost", "1 ABC {2 EUR}"),
+                             ("paid", "1 ABC {2 EUR} @ 3 EUR"), ("sale", "-1 ABC @@ 2 EUR")):
+            source = (f"2024/01/{start:02} Buy 0\n    Stock:A    {amount}\n    Bank\n\n"
+                      f"2024/01/{end:02} Buy 1\n    Stock:B    $1.00\n    Bank\n\n"
+                      "P 2024/01/01 EUR $1.00\nP 2024/01/02 EUR $2.00\n")
+            for flag, price in (("target", ["-X", "$", "--price"]), ("market", ["-V", "--price"]),
+                                ("exchange", ["-X", "$"]), ("regular", ["-V"])):
+                for name, view in (("plain", []), ("tail", ["--tail", "1"]), ("amount", ["-j"]),
+                                   ("total", ["-J"]), ("last", ["--tail", "1", "-J"])):
+                    golden = None
+                    if start == 1 and kind in ("unit", "locked", "fixed") and flag == "target" and name == "last":
+                        golden = b"2024-01-02 5\n"
+                    yield (f"fx/{start}/{kind}/{flag}/{name}", source,
+                           ["--no-revalued", *price, *view, "Stock"], golden)
+
+
+    # Changing the reporting currency must not replace the source amount
+    # that --limit, quantity(amount) and commodity inspect.
+    for kind, amount in (("local", "1 ABC @ $2.00"), ("unit", "1 ABC @ 2 EUR"),
+                         ("locked", "1 ABC @= 2 EUR"), ("fixed", "1 ABC {=2 EUR} @ 2 EUR"),
+                         ("paid", "1 ABC {2 EUR} @ 3 EUR"), ("cost", "1 ABC {2 EUR}"),
+                         ("sale", "-1 ABC @@ 2 EUR")):
+        source = (f"2024/01/01 Buy 0\n    Stock:A    {amount}\n    Bank\n\n"
+                  "P 2024/01/01 EUR $1.00\nP 2024/01/02 EUR $2.00\n")
+        for name, view in (("unit", ["-F", r"%(quantity(amount))|%(commodity)\n"]),
+                           ("amount", ["-F", r"%(amount)\n"]),
+                           ("post", ["-F", r"%a|%t|%T\n"]),
+                           ("buy", ["--limit", "quantity(amount) == 1", "-J"]),
+                           ("sell", ["--limit", "quantity(amount) == -1", "-j"])):
+            empty = (name == "buy" and kind == "sale") or (name == "sell" and kind != "sale")
+            yield (f"fx/field/{kind}/{name}", source, ["--no-revalued", "-X", "$", "--price", *view, "Stock"],
+                   b"" if empty else None)
+
+
 def check(candidate, upstream, repo, output):
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
     sys.path.insert(0, str(repo / "test"))
@@ -348,7 +440,7 @@ def check(candidate, upstream, repo, output):
     # Bind replay to the ordered sources, invocations and upstream output.
     inventory = [(k, r["source"], r["args"], r["reference"]) for k, r in rows.items()]
     identity = digest(json.dumps(inventory).encode())
-    if identity != "0a2c8f0ae14cc243cb5e97ad21ddad7ebff80b00ec09d2d6f498729f1eb66bee":
+    if identity != "84ff9eed35ac5ccadcf00620fb9ef854ec2a7189b815234e20656c0f9766d5c8":
         raise ValueError(("market cases or reference changed", len(rows), identity))
     output.write_text(json.dumps(dict(binaries=binaries, inventory=identity, cases=rows), indent=2) + "\n")
     passed = sum(row["match"] for row in rows.values())
