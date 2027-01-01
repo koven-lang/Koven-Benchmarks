@@ -37,6 +37,81 @@ def cases():
     yield 'def format($s): s; format("text")', '"text"'
 
 
+def patterns():
+    # The body sees the new binding, but all ordinary keys close over
+    # the enclosing scope, including under an alias or an array element.
+    head = '"a" as $k | '
+    pair = '["b",{a:42,b:3}] as [$k,{($k):$v}]'
+    nested = '{k:"b",s:{a:42,b:3}} as {$k,s:{($k):$v}}'
+    yield head + pair + ' | [$k,$v]', '["b",42]'
+    yield head + nested + ' | [$k,$v]', '["b",42]'
+    yield head + '{k:{a:42,b:3}} as {$k:{($k):$v}} | [$k.b,$v]', '[3,42]'
+    yield head + 'reduce ' + pair + ' (0; .+$v)', '42'
+    yield head + 'foreach ' + pair + ' (0; .+$v; [$k,.])', '["b",42]'
+    yield head + 'try (["b",1] as [$k,{(error($k)):$v}] | $v) catch .', '"a"'
+    # Alternatives share slots initialized to null. Objects bind left
+    # to right, arrays right to left. A failed branch restores nulls.
+    yield head + nested + ' ?// $x | [$k,$v,$x]', '["b",3,null]'
+    yield head + pair + ' ?// [$x] | [$k,$v,$x]', '[null,null,"b"]'
+    yield head + '[{a:42,b:3},"b"] as [{($k):$v},$k] ?// $x | [$k,$v,$x]', '["b",3,null]'
+    yield head + 'reduce ' + pair + ' ?// [$x] ([]; [$k,$v,$x])', '[null,null,"b"]'
+    yield head + 'foreach ' + pair + ' ?// [$x] ([]; [$k,$v,$x])', '[null,null,"b"]'
+    yield 'try ([{},{}] as [{(error("left")):$a},{(error("right")):$b}] | 1) catch .', '"right"'
+    yield '[1,2] as [$x,$x] | $x', '2'
+    yield '[1,2] as [$x,$x] ?// $y | $x', '1'
+    # An empty key skips the match. It neither binds a value nor raises
+    # an error that could select the next alternative.
+    yield '[{} as {(empty):$v} ?// $x | $x]', '[]'
+    yield 'reduce [{}] as [{(empty):$v}] (4; .+1)', '4'
+
+    # A key producer must wait while the remaining pattern and body run.
+    # Errors, alternatives and first() can all cancel its unread suffix.
+    left = '[{},{}] as [{(error("left")):$x},{("a",'
+    right = left + 'error("right")):$y}]'
+    yield 'try (' + right + ' | 1) catch .', '"left"'
+    for op in ('reduce', 'foreach'):
+        yield 'try (' + op + ' ' + right + ' (0; .+1)) catch .', '"left"'
+    read = left + 'input):$y}]'
+    yield 'try (' + read + ' | 1) catch ., [inputs]', '"left"\n[1,2,3,4,5]'
+    yield '(' + read + ' ?// $z | 1), [inputs]', '1\n[1,2,3,4,5]'
+    before = head + 'first(["b",{a:1}] as [$k,{(if $k=="a" then ("a",'
+    after = ') else "a" end):$v}] | $v)'
+    yield before + 'error("late")' + after, '1'
+    yield before + 'input' + after + ', [inputs]', '1\n[1,2,3,4,5]'
+    # With no cancellation the next key runs, even after an empty body.
+    yield 'try ({} as {("a",error("late")):$v} | empty) catch .', '"late"'
+    yield 'try ({a:1} as {("a",error("late")):$v} | $v) catch .', '1\n"late"'
+    keys = '{a:2,b:3} as {("a","b"):$v}'
+    yield '(' + keys + ' | [$v,input]), [inputs]', '[2,1]\n[3,2]\n[3,4,5]'
+    yield 'reduce ' + keys + ' (0; .+$v)', '5'
+    yield 'foreach ' + keys + ' (0; .+$v)', '2\n5'
+
+    # jq's bounded calls use break. A surrounding ?// can intercept
+    # that break, abandoning the rest of the key before a fresh attempt.
+    yield 'first({a:1} as {("a",input):$v} ?// $z | [$v,$z]),[inputs]', '[1,null]\n[null,{"a":1}]\n[1,2,3,4,5]'
+    yield 'limit(2; ' + keys + ' ?// $z | [$v])', '[2]\n[3]\n[null]'
+    yield 'nth(1; ' + keys + ' ?// $z | [$v])', '[3]\n[null]'
+    yield 'label $l | 1 as $k ?// $x | if $k then break $l else $x end', '1'
+    yield '1 as $a ?// $b | if $a then first(1,2) else 3 end', '1'
+
+    # A retry can intercept a downstream error or an outer stop before
+    # the inner nth stops. The retried value must still stop that source.
+    source = 'inputs as $x ?// $y | [$x,$y]'
+    for call in ('first(nth(0; @))', 'limit(1; nth(0; @))', 'first(@)', 'nth(0; @)'):
+        yield call.replace('@', source) + ', [inputs]', '[1,null]\n[null,1]\n[2,3,4,5]'
+    yield '(try (first(' + source + ') | if .[0] then error("oops") else . end) catch .), [inputs]', '[null,1]\n[2,3,4,5]'
+    yield 'first(nth(1; ' + source + ')), [inputs]', '[2,null]\n[null,2]\n[3,4,5]'
+
+    # In a path the first access must belong to the current value. A
+    # failed match must not update a path or request another key first.
+    bad = '{a:1,b:2} as {("a",error("late")):$v} ?// $z | .[$v]'
+    for op in (' = 1', ' |= 2'):
+        yield 'try ((' + bad + ')' + op + ') catch .', '"Cannot index null with null"'
+    yield 'try path([{},{}] as [$x,$y] | .[$x]) catch .', '"Invalid path expression near attempt to access element 1 of [{},{}]"'
+    yield '(try path({} as {("a",input):$x} ?// $z | .[$x]) catch .), [inputs]', '"Cannot index null with null"\n[1,2,3,4,5]'
+    yield 'try path({} as {(error("key")):$x} | .[$x]) catch .', '"key"'
+
+
 def streams():
     pair = 'def f($a;$b): [$a,$b]; '
     # Later arguments restart for each earlier value and share stdin with the body.
@@ -100,6 +175,8 @@ def failing_streams():
 def checks():
     for expr, expected in cases():
         yield 'lexical', expr, expected, 0
+    for expr, expected in patterns():
+        yield 'patterns', expr, expected, 0
     for expr, expected in streams():
         yield 'streams', expr, expected, 0
     for expr, expected in failing_streams():
@@ -124,7 +201,7 @@ def check(ref, app, report):
             rows.append(dict(group=group, args=args, exact=a == b, codes=[a[0], b[0]],
                              stdout=[r[1].hex() for r in (a, b)],
                              stderr=[r[2].decode() for r in (a, b)]))
-    for group, size in (('lexical', 48), ('streams', 88)):
+    for group, size in (('lexical', 48), ('patterns', 88), ('streams', 88)):
         results = [r for r in rows if r['group'] == group]
         if len(results) != size or len({tuple(r['args']) for r in results}) != size:
             raise ValueError(('incomplete parameter checks', group))

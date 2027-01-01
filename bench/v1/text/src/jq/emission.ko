@@ -11,11 +11,11 @@ class Emission(var pending: MutableList<Receiver>, var values: MutableList<Int>,
                var parameters: MutableList<ParameterFrame>,
                var work: MutableList<Task>, var pieces: MutableList<TextPiece>,
                var fields: MutableList<FieldWork>, var traces: MutableList<Trace>,
-               var arguments: MutableList<Arguments>)
+               var arguments: MutableList<Arguments>, var patterns: MutableList<PatternPart>)
 
 fun emission(raw: Boolean): Emission =
     Emission(mutableListOf(),empty(),false,-1,-1,raw,mutableListOf(),mutableListOf(),mutableListOf(),
-             mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf())
+             mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf())
 
 // Materialize an inner stream without rejecting NUL strings. Object fields
 // use the same producer as the CLI so a failed reduction emits no accumulator.
@@ -110,6 +110,12 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
     val env = step.env
     val tail = step.next
     val x = step.source
+    if (id == -9) {
+        val part = out.patterns[x]
+        val item = patternIndex(&p,part,v)
+        if (item >= 0) matchPattern(t,&p,PatternPart(part.id,item,-1,part.rest,false,false),env,tail,step.secondOperand,&out)
+        return
+    }
     if (id == -8) {
         schedule(&out,x,v,env,tail)
         return
@@ -136,7 +142,7 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
         return
     }
     if (id == -4) {
-        acceptPath(t,&p,step,v,&out)
+        acceptPath(t,&p,step,v,next,&out)
         return
     }
     // take() stops the same stream as first/limit, without a call node.
@@ -179,8 +185,7 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
         val local = p.bind(frame.local,param.clone(),v,-1,-1)
         parameterStream(t,frame.call,&p,x,frame.env,tail,id,local,frame.pos+1,&out)
     } else if (kind == "bind") {
-        val local = destructure(t,right(t,id),&p,v,env)
-        schedule(&out,t[id].c,x,local,tail)
+        bindBody(t,right(t,id),&p,v,next,0,&out)
     } else if (kind == "if") {
         schedule(&out,if (truth(v)) right(t,id) else t[id].c,x,env,tail)
     } else if (kind == "foreach" || kind == "reduce") {
@@ -189,13 +194,7 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
             // A fresh source traversal belongs to this initializer alone.
             receive(&out,Receiver(id,env,v,tail,false))
             schedule(&out,left(t,id),x,env,at)
-        } else {
-            val local = destructure(t,right(t,id),&p,v,env)
-            // An empty update resets the accumulator to null.
-            out.pending[next] = Receiver(id,env,0,tail,false)
-            receive(&out,Receiver(-5,local,next,tail,false))
-            schedule(&out,argAt(t,id,1),x,local,at)
-        }
+        } else bindBody(t,right(t,id),&p,v,next,0,&out)
     } else if (kind == "op" && precedence(nameAt(t,id)) == 5) {
         if (nameAt(t,id) == "|=") modify(t,&p,next,step,v,&out)
         else assign(t,&p,next,step,v,&out)
@@ -274,10 +273,10 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
             schedule(&out,argAt(t,id,arity(t,id)-1),x,env,at)
         }
     } else if (kind == "call") {
-        // A bounded receiver stops its own producer only after every
-        // downstream consumer has seen the last permitted value.
-        out.pending[next] = Receiver(id,env,x-1,tail,false)
+        // Keep the final count at one. A downstream stop or error can
+        // skip this Stop, then ?// can retry through the same receiver.
         if (x == 1) out.work.add(Task.Stop(next))
+        else out.pending[next] = Receiver(id,env,x-1,tail,false)
         if (x == 1 || nameAt(t,id) != "nth") out.work.add(Task.Value(v,tail))
     } else if (nameAt(t,id) == "and" || nameAt(t,id) == "or") {
         if (step.secondOperand || truth(v) == (nameAt(t,id) == "or")) {
@@ -334,8 +333,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     val cartesian = n.kind == "index" || (n.kind == "op" && precedence(n.name) >= 8)
     val logical = n.kind == "op" && (n.name == "and" || n.name == "or")
     if (alternative || cartesian || logical || (n.kind == "op" && n.name == "|") || n.kind == "if" ||
-        n.kind == "each" || n.kind == "negative" ||
-        (n.kind == "bind" && kindAt(t,n.b) != "alt")) {
+        n.kind == "each" || n.kind == "negative" || n.kind == "bind") {
         val at = out.pending.size
         out.pending.add(Receiver(id,env,if (alternative) 0 else x,next,false))
         out.work.add(Task.Pop(x))

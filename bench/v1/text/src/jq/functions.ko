@@ -3,67 +3,123 @@ import koven.text.*
 
 fun signature(name: String, count: Int): String = name+"/"+count.toString()
 
-fun destructure(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, env: Int): Int {
-    val kind = kindAt(t,id)
-    if (kind == "alias") {
-        val bound = destructure(t,left(t,id),&p,value,env)
-        return destructure(t,right(t,id),&p,value,bound)
+// A key can yield more than once. Keep the remaining fields linked by
+// index so each result resumes the same suffix with its own bindings.
+value class PatternPart(val id: Int, val value: Int, val key: Int, val rest: Int,
+                        val array: Boolean, val detached: Boolean)
+
+fun bindBody(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, next: Int,
+             pos: Int, inout out: Emission): Unit {
+    var pattern = id
+    val target = out.pending[next]
+    var scope = target.env
+    val alternative = kindAt(t,id) == "alt"
+    if (alternative) {
+        // Each ?// attempt starts with the same names pre-bound to null.
+        var names: MutableList<String> = mutableListOf()
+        declarations(t,id,&names)
+        for (name in names) { scope = p.bind(scope,name.clone(),0,-1,-1) }
+        pattern = argAt(t,id,pos)
+        if (pos+1 < arity(t,id)) out.work.add(Task.Alternative(id,value,next,pos+1))
     }
-    if (kind == "var") return p.bind(env,nameAt(t,id),value,-1,-1)
-    if (kind == "array") {
-        var stack = one(left(t,id))
-        var pos = 0
-        var scope = env
-        while (stack.size > 0) {
-            val part = stack.removeLast()
-            if (part < 0) break
-            if (kindAt(t,part) == "op" && nameAt(t,part) == ",") {
-                stack.add(right(t,part))
-                stack.add(left(t,part))
-            } else {
-                val key = p.int(pos)
-                val v = index(&p,value,key)
-                if (v < 0) return env
-                scope = destructure(t,part,&p,v,scope)
-                pos = pos+1
-            }
-        }
-        return scope
-    }
-    if (kind == "object") {
-        var i = 0
-        var scope = env
-        while (i < arity(t,id)) {
-            val key = first(eval(t,argAt(t,id,i),&p,value,env))
-            if (key < 0) return env
-            val v = index(&p,value,key)
-            if (v < 0) return env
-            scope = destructure(t,argAt(t,id,i+1),&p,v,scope)
-            i = i+2
-        }
-        return scope
-    }
-    syntaxError("Invalid destructuring pattern")
+    // A path may bind an arbitrary value, but its first index must
+    // address the current dot. Wait for an actual key before failing.
+    val detached = target.node == -4 && out.traces[target.source].x != value
+    matchPattern(t,&p,PatternPart(pattern,value,-1,-1,false,detached),scope,next,alternative,&out)
 }
 
-fun bindBody(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, value: Int, env: Int): MutableList<Int> {
-    if (kindAt(t,n.b) != "alt") {
-        val local = destructure(t,n.b,&p,value,env)
-        return eval(t,n.c,&p,x,local)
+// jq implements first, limit and nth with a break. A ?// between the
+// producer and that consumer catches the break like any other exception.
+// The bound has already been reached, so the next output stops it again.
+fun retryPattern(t: MutableList<Node>, inout p: Pool, inout out: Emission): Boolean {
+    if (out.rejected) return false
+    if (out.stopped >= 0) {
+        val r = out.pending[out.stopped]
+        if (r.node < 0 || kindAt(t,r.node) != "call") return false
+        val name = nameAt(t,r.node)
+        if (name != "first" && name != "limit" && name != "nth") return false
+        out.stopped = -1
+    } else if (!halted(p)) return false
+    p.error = -1
+    p.special = -1
+    out.failed = -1
+    return true
+}
+
+// An ordinary key closes over the original environment. Alternative
+// keys see the current values of their pre-bound names.
+fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: Int,
+                 next: Int, alternative: Boolean, inout out: Emission): Unit {
+    val outer = out.pending[next].env
+    var scope = env
+    var step = part
+    if (part.rest >= 0 || kindAt(t,part.id) != "var") out.work.add(Task.EndPattern(out.patterns.size))
+    while (true) {
+        val id = step.id
+        val kind = kindAt(t,id)
+        var rest = step.rest
+        if (kind == "var" || kind == "alias") {
+            val name = nameAt(t,if (kind == "var") id else left(t,id))
+            // Ordinary references bind to the first declaration in the
+            // pattern. New slots are appended after the enclosing scope.
+            if (alternative || scope == outer || p.lookup(scope,name) <= outer)
+                scope = p.bind(scope,name,step.value,-1,-1)
+            if (kind == "alias") {
+                step = PatternPart(right(t,id),step.value,-1,rest,false,step.detached)
+                continue
+            }
+        } else if (kind == "array") {
+            // Push left to right so the rightmost matcher runs first.
+            var stack = one(left(t,id))
+            var pos = 0
+            while (stack.size > 0) {
+                val child = stack.removeLast()
+                if (child < 0) break
+                if (kindAt(t,child) == "op" && nameAt(t,child) == ",") {
+                    stack.add(right(t,child))
+                    stack.add(left(t,child))
+                } else {
+                    out.patterns.add(PatternPart(child,step.value,pos,rest,true,step.detached))
+                    rest = out.patterns.size-1
+                    pos = pos+1
+                }
+            }
+        } else if (kind == "object") {
+            var i = arity(t,id)
+            while (i > 0) {
+                i = i-2
+                out.patterns.add(PatternPart(argAt(t,id,i+1),step.value,argAt(t,id,i),rest,false,step.detached))
+                rest = out.patterns.size-1
+            }
+        } else syntaxError("Invalid destructuring pattern")
+        if (rest < 0) break
+        step = out.patterns[rest]
+        if (step.array) {
+            val key = p.int(step.key)
+            val value = patternIndex(&p,step,key)
+            if (value < 0) return
+            step = PatternPart(step.id,value,-1,step.rest,false,false)
+        } else {
+            val at = out.pending.size
+            receive(&out,Receiver(-9,scope,rest,next,alternative))
+            schedule(&out,step.key,step.value,if (alternative) scope else outer,at)
+            return
+        }
     }
-    var names: MutableList<String> = mutableListOf()
-    declarations(t,n.b,&names)
-    var base = env
-    for (name in names) { base = p.bind(base,name.clone(),0,-1,-1) }
-    var i = 0
-    while (i < arity(t,n.b)) {
-        val local = destructure(t,argAt(t,n.b,i),&p,value,base)
-        val out = eval(t,n.c,&p,x,local)
-        i = i+1
-        if (p.error < 0 || i == arity(t,n.b) || out.size > 0) return out
-        p.error = -1
+    // The accumulator may have changed while a key producer was suspended.
+    val target = out.pending[next]
+    if (target.node == -4) {
+        val path = out.traces[target.source]
+        out.work.add(Task.TracePath(Trace(t[path.id].c,path.x,scope,path.prefix,path.near),target.next))
+    } else if (kindAt(t,target.node) == "bind") {
+        schedule(&out,t[target.node].c,target.source,scope,target.next)
+    } else {
+        val at = out.pending.size
+        // An empty update resets the accumulator to null.
+        out.pending[next] = Receiver(target.node,outer,0,target.next,false)
+        receive(&out,Receiver(-5,scope,next,target.next,false))
+        schedule(&out,argAt(t,target.node,1),target.source,scope,at)
     }
-    return empty()
 }
 
 fun binding(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
@@ -78,14 +134,7 @@ fun binding(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
         if (slot < 0) syntaxError(n.name+" is not defined")
         return one(p.value(slot))
     }
-    if (n.kind == "bind") {
-        var out = empty()
-        for (value in eval(t,n.a,&p,x,env)) {
-            append(&out,bindBody(t,n,&p,x,value,env))
-            if (halted(p)) break
-        }
-        return out
-    }
+    if (n.kind == "bind") return generatedValues(t,id,&p,x,env)
     if (n.kind == "use") {
         val local = importScope(t,n.a,&p,env,n.name)
         return eval(t,n.b,&p,x,local)

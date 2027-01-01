@@ -138,6 +138,11 @@ fun children(inout p: Pool, x: Int, prefix: Int, deep: Boolean, inout out: Mutab
     }
 }
 
+fun patternIndex(inout p: Pool, part: PatternPart, key: Int): Int {
+    if (!part.detached) return index(&p,part.value,key)
+    return p.fail("Invalid path expression near attempt to access element "+json(p,key)+" of "+json(p,part.value))
+}
+
 fun invalidPath(inout p: Pool, x: Int, next: Int, t: MutableList<Node>): MutableList<Int> {
     val s = json(p,x)
     if (next >= 0 && kindAt(t,next) == "each") return one(p.fail("Invalid path expression near attempt to iterate through "+s))
@@ -237,16 +242,17 @@ fun traceNode(t: MutableList<Node>, inout p: Pool, step: Trace, next: Int, inout
     }
 }
 
-fun acceptPath(t: MutableList<Node>, inout p: Pool, r: Receiver, v: Int, inout out: Emission): Unit {
+fun acceptPath(t: MutableList<Node>, inout p: Pool, r: Receiver, v: Int, next: Int, inout out: Emission): Unit {
     val step = out.traces[r.source]
     val id = step.id
     val k = kindAt(t,id)
     if (k == "bind") {
-        val local = destructure(t,right(t,id),&p,v,step.env)
-        out.work.add(Task.TracePath(Trace(t[id].c,step.x,local,step.prefix,step.near),r.next))
+        bindBody(t,right(t,id),&p,v,next,0,&out)
     } else if (k == "index") {
         if (r.secondOperand) {
-            if (nameAt(t,id) == "?") {
+            val optional = nameAt(t,id) == "?"
+            // A pre-bound null key is invalid even for a missing base.
+            if (optional || r.env == 0) {
                 // The current dot already includes the path prefix.
                 var base = step.x
                 var i = p.size(step.prefix)
@@ -257,7 +263,7 @@ fun acceptPath(t: MutableList<Node>, inout p: Pool, r: Receiver, v: Int, inout o
                     i = i+1
                 }
                 if (index(&p,base,r.env) < 0) {
-                    p.error = -1
+                    if (optional) p.error = -1
                     return
                 }
             }

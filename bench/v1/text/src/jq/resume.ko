@@ -16,6 +16,8 @@ enum class Task {
     Inputs(next: Int),
     Repeat(id: Int, x: Int, env: Int, next: Int),
     TracePath(step: Trace, next: Int),
+    Alternative(id: Int, value: Int, next: Int, pos: Int),
+    EndPattern(start: Int),
     EndText(start: Int)
 }
 
@@ -145,6 +147,14 @@ fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
             is Task.Repeat -> if (active) {
                 out.work.add(Task.Repeat(job.id,job.x,job.env,job.next))
                 schedule(&out,job.id,job.x,job.env,job.next)
+            }
+            is Task.Alternative -> if (retryPattern(t,&p,&out)) {
+                bindBody(t,job.id,&p,job.value,job.next,job.pos,&out)
+            }
+            is Task.EndPattern -> {
+                while (out.patterns.size > job.start) {
+                    val removed = out.patterns.removeLast()
+                }
             }
             is Task.EndText -> {
                 while (out.pieces.size > job.start) {
