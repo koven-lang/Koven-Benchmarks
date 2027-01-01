@@ -166,6 +166,7 @@ bbolt 使用 `UP/bbolt` eeed89ec 和同一版本的 `UP/bin/bbolt`。原版夹�
 ```sh
 "$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$work/info"
 go -C "$UP/bbolt" build -mod=readonly -buildvcs=false -o "$work/create-tx" "$p/fixtures/bbolt/transactions.go"
+python3 -B "$p/bolt_page_checks.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" > "$work/pages.json"
 python3 -B "$p/bolt_transactions.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" > "$work/transactions.json"
 python3 -B "$p/bolt_transactions.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" --generations > "$work/generations.json"
 python3 -B "$p/bolt_upstream.py" "$UP/bbolt" "$work/info" "$work/bridge.json"
@@ -312,6 +313,7 @@ python3 -B "$d/partition_costs.py" "$REFERENCE" "$PREVIOUS" "$CURRENT" "$work/pa
 上方 `clox/run.sh` 同时构建直接读取字节的实时入口和从文件读取的录制入口。
 [同输入回放](clox/recording.py)要求两者分别与 clox 一致，[生命周期检查](clox/lifetime.py)核对实时提示符、跨包字节与存活值。
 xsv 的 [文件差分](xsv/file_cases.py)同时报告上游逐字节一致数和预置文件保护数。
+[链接与写入次序](xsv/io_cases.py)由同一脚本调用，单列上游差分和本地拒绝覆盖断言。
 索引时间测试要求文件系统能表示负纳秒，输出检查要求普通账户、硬链接、软链接和 FIFO。
 `split_directories.json` 另记目录状态。损坏索引和拒绝覆盖输入的检查单列，未计入上游匹配数。
 [分块与分区](xsv/chunk_cases.py)单独检查首个文件写入超限后的其余输出。文件大小限制只作用于测试子进程。
