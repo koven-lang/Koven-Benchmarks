@@ -83,15 +83,22 @@ fun resolve(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: Mutab
         }
         resolve(t,b,p,env,&names,&issues)
     } else if (n == "def") {
-        names.add(signature(nameAt(t,id),arity(t,id)))
-        var j = 0
-        while (j < arity(t,id)) {
-            declareParameter(t,argAt(t,id,j),&names)
-            j = j+1
+        var code = id
+        while (kindAt(t,code) == "def" && issues.size == 0) {
+            names.add(signature(nameAt(t,code),arity(t,code)))
+            // Each body sees its own parameters. Only the function survives
+            // into the next definition, including overloads and shadowing.
+            val scope = names.size
+            var j = 0
+            while (j < arity(t,code)) {
+                declareParameter(t,argAt(t,code,j),&names)
+                j = j+1
+            }
+            resolve(t,left(t,code),p,env,&names,&issues)
+            discard(&names,scope)
+            code = right(t,code)
         }
-        resolve(t,a,p,env,&names,&issues)
-        discard(&names,saved+1)
-        resolve(t,b,p,env,&names,&issues)
+        resolve(t,code,p,env,&names,&issues)
     } else {
         resolve(t,a,p,env,&names,&issues)
         var i = 0

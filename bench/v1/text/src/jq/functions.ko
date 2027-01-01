@@ -91,8 +91,17 @@ fun binding(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
         return eval(t,n.b,&p,x,local)
     }
     if (n.kind == "def") {
-        val local = p.bind(env,signature(n.name,argc(n)),-1,id,env)
-        return eval(t,n.b,&p,x,local)
+        // Eager consumers charge each definition a step, but adjacent
+        // bindings do not introduce deeper expression evaluation.
+        var local = p.bind(env,signature(n.name,argc(n)),-1,id,env)
+        var code = n.b
+        while (kindAt(t,code) == "def") {
+            if (p.steps >= 2000000) unsupported("evaluation limit")
+            p.steps = p.steps+1
+            local = p.bind(local,signature(nameAt(t,code),arity(t,code)),-1,code,local)
+            code = right(t,code)
+        }
+        return eval(t,code,&p,x,local)
     }
     unsupported(n.kind)
 }

@@ -13,12 +13,14 @@ fun firstLine(s: String): String {
     return if (lines.size == 0) "" else lines[0].clone()
 }
 
-fun testFilter(program: String, root: String, environment: String, failure: String,
-               lines: Array<String>, inputLine: Int, end: Int, darwin: Boolean): Int {
+fun testFilter(program: String, args: Pool, environment: String, failure: String,
+               lines: Array<String>, inputLine: Int, end: Int): Int {
     // Each filter gets a fresh JSON pool, parser, lexical bindings and
     // input cursor. Evaluate actual results before parsing the golden.
-    var p = pool(darwin)
-    p.root = root.clone()
+    var p = pool(args.context.darwin)
+    p.root = args.root.clone()
+    p.context.jqDir = args.context.jqDir.clone()
+    for (root in args.context.libraries) { p.context.libraries.add(root.clone()) }
     val variables = parseJson(&p,environment)
     val env = p.bind(-1,"$ENV",variables,-1,-1)
     var q = parser(program)
@@ -39,7 +41,7 @@ fun testFilter(program: String, root: String, environment: String, failure: Stri
         return 1
     }
     if (issue != "") {
-        compileDiagnostic(issue)
+        compileDiagnostic(issue,q.loadFailed)
         println("*** Test program failed to compile at line ${inputLine}: "+program)
         return -1
     }
@@ -135,7 +137,7 @@ fun runTests(o: Options, args: Pool): Result<Unit,IoError> {
         if (failure == "") {
             while (i < lines.size && !emptyLine(lines[i])) { i = i+1 }
         }
-        val status = testFilter(program,args.root,environment,failure,lines,first,i,args.context.darwin)
+        val status = testFilter(program,args,environment,failure,lines,first,i)
         if (status < 0) malformed = malformed+1
         if (status <= 0) failed = failed+1
         failure = ""

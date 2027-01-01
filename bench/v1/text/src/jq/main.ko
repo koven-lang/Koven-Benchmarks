@@ -60,6 +60,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
     // Preserve even an empty argv[0]. Missing or non-UTF-8 names fall back to jq.
     val name = invocationName()
     val programName = if (name is Ok) name.success ?: "jq" else "jq"
+    p.context.jqDir = parentDirectory(programName)
     var home = ""
     var explicit = false
     var colors = ""
@@ -76,9 +77,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
             if (i == args.size) die(2,"missing host value")
             val value = args[i].clone()
             i = i+1
-            if (s == "--host-cwd") p.context.cwd = value.clone()
-            else if (s == "--host-origin") p.context.executable = value.clone()
-            else if (s == "--host-home") home = value.clone()
+            if (s == "--host-home") home = value.clone()
             else if (s == "--host-colors") colors = value.clone()
             else if (s == "--host-locale") {
                 val days = parseJson(&p,value)
@@ -106,13 +105,11 @@ fun options(args: Array<String>, inout p: Pool): Options {
         } else if (more && (s == "--args" || s == "--jsonargs")) positional = if (s == "--args") 1 else 2
         else if (more && s == "-L" && i < args.size) {
             explicit = true
-            p.root = args[i].clone()
             p.context.libraries.add(args[i].clone())
             i = i+1
         } else if (more && s.startsWith("-L") && s.byteLength() > 2) {
             val chars = s.toCharArray()
             explicit = true
-            p.root = segment(chars,2,chars.size)
             p.context.libraries.add(segment(chars,2,chars.size))
         } else if (more && (s == "--arg" || s == "--argjson" || s == "--rawfile" || s == "--slurpfile")) {
             if (i+1 >= args.size) {
@@ -179,6 +176,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
     // before the program file is opened, including when it is stdin.
     if (o.flag("f") && !o.flag("X")) {
         val program = unicode(readData(o.filter,programName+": "),true)
+        p.context.programDir = parentDirectory(o.filter)
         o.filter = program
     }
     if (!explicit && home != "" && !o.flag("X")) {
@@ -380,10 +378,14 @@ fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
     val o = options(args,&p)
     if (o.flag("X")) return runTests(o,p)
     var syntax = parser(o.filter)
-    val unit = parseUnit(&syntax,&p,"./",0)
+    val directory = p.context.programDir+"/"
+    val unit = parseUnit(&syntax,&p,directory,0)
     val id = unit.code
     val message = checkUnit(syntax,id,p,o.env)
-    if (message != "") syntaxError(message)
+    if (message != "") {
+        compileDiagnostic(message,syntax.loadFailed)
+        exitProcess(3)
+    }
     val filter = prepare(syntax.nodes,id,&p,o.env)
     if (o.flag("D")) dump(syntax.nodes,filter,p)
     val data = inputs(o,&p,syntax.nodes)

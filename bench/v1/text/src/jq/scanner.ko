@@ -6,13 +6,14 @@ import pattern.segment
 
 class Token(val kind: String, val text: String, val at: Int)
 
-fun compileDiagnostic(message: String): Unit {
-    val err = stderr.write("jq: error: "+message+"\njq: 1 compile error\n")
+fun compileDiagnostic(message: String, loadFailed: Boolean): Unit {
+    val prefix = if (loadFailed) "jq: error " else "jq: error: "
+    val err = stderr.write(prefix+message+"\njq: 1 compile error\n")
     if (err is Err) exitProcess(2)
 }
 
 fun syntaxError(message: String): Nothing {
-    compileDiagnostic(message)
+    compileDiagnostic(message,false)
     exitProcess(3)
 }
 
@@ -111,9 +112,15 @@ fun scan(a: Array<Char>, begin: Int, inout out: MutableList<Token>, depth: Int):
 
 fun tokenize(s: String): MutableList<Token> {
     var out: MutableList<Token> = mutableListOf()
-    val end = scan(s.toCharArray(),0,&out,0)
-    out.add(Token(":eof","",s.toCharArray().size))
+    appendTokens(s,&out)
     return out
+}
+
+// Nested filters share the same token arena. Keep each unit's EOF offset local.
+fun appendTokens(s: String, inout out: MutableList<Token>): Unit {
+    val chars = s.toCharArray()
+    val end = scan(chars,0,&out,0)
+    out.add(Token(":eof","",chars.size))
 }
 
 fun lineAt(a: Array<Char>, position: Int): Int {
