@@ -50,7 +50,9 @@ Ledger 的 `WORK` 下应有 `upstream/ledger` 81c26c7b 和 `upstream/bin/ledger`
 ```sh
 python3 -B "$d/posting_reports.py" "$WORK" "$CLI" "$p" "$work/posting"
 python3 -B "$p/ledger_ratio_checks.py" "$CLI"
-"$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/ledger"
+entry=ledger.run
+if [ "$(uname -s)" = Linux ]; then entry=ledger.runLinux; fi
+"$CLI" build --project "$p/text/project.toml" --entry "$entry" -o "$work/ledger"
 python3 -B "$p/ledger_price_checks.py" --totals "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/totals.json"
 python3 -B "$p/ledger_price_checks.py" --amounts "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/amounts.json"
 python3 -B "$p/ledger_price_checks.py" --range "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/range.json"
@@ -60,10 +62,11 @@ python3 -B "$p/ledger_balance_sort.py" "$work/ledger" "$WORK/upstream/bin/ledger
 python3 -B "$p/ledger_price_checks.py" "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/expressions.json"
 ```
 
-另用固定版本的 RegressTests 读取 65 个余额排序断言，分别核对原版与复写。以下命令和上面的自建用例都纳入 Linux 定向验证，出现差异时返回非零。
+Linux 的 libstdc++ 和 macOS 的 libc++ 对短账户列表的比较顺序不同。按上方入口选择与本机 Ledger 一致的排序方式。另用固定版本的 RegressTests 读取 65 个余额排序断言，分别核对原版与复写。以下命令和上面的自建用例都纳入 Linux 定向验证，出现差异时返回非零。
 
 ```sh
 python3 -B "$p/ledger_balance_sort.py" --upstream "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/balance-sort-original.json"
+python3 -B "$p/ledger_balance_sort.py" --register "$work/ledger" "$WORK/upstream/bin/ledger" "$WORK/upstream/ledger" "$work/register.json"
 ```
 
 历史对照 `ledger_delta.py --reports` 要求旧版严格符合 #997 的 116 条通过记录摘要。
@@ -168,7 +171,9 @@ python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 mkdir "$work/old" "$work/current"
 git archive c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c bench/v1/text | tar -x -C "$work/old"
 "$CLI" build --project "$work/old/bench/v1/text/project.toml" --entry ledger.run -o "$work/old/ledger"
-"$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/current/ledger"
+entry=ledger.run
+if [ "$(uname -s)" = Linux ]; then entry=ledger.runLinux; fi
+"$CLI" build --project "$p/text/project.toml" --entry "$entry" -o "$work/current/ledger"
 python3 -B "$d/record_costs.py" "$p" "$UP" "$work/old" "$work/current" "$work/ledger-costs" --ledger-prices
 ```
 

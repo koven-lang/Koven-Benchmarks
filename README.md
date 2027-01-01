@@ -7,7 +7,7 @@
 ## 原生 Linux 定向验证
 
 [GitHub Actions](.github/workflows/native.yml) 对主干和拆仓分支的相关 PR 检查合并候选，记录 head、base、
-实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、sort、Kilo、
+实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、sort、tsort、Kilo、
 GoAWK、cronexpr、FFT、矩阵乘法、Ledger、xsv、wc、PNG、LevelDB、minigrep 和 mapreduce。
 矩阵、mapreduce、Ledger 和 xsv 使用本仓 `c5f6d7fea` 的旧源码作同编译器对照。PNG 与 LevelDB 复用 Ledger 步骤提取的 CMake。
 各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
@@ -17,7 +17,7 @@ GoAWK、cronexpr、FFT、矩阵乘法、Ledger、xsv、wc、PNG、LevelDB、mini
 ## 快速验证
 
 在 macOS ARM64 或 Linux x86_64 的仓库根目录运行。需要 Python 3.11 或更高版本、原生 `kovenc` 和可用的本机链接工具链。
-先将 `CLI` 设为本机编译器的绝对路径。需要支持 `koven.system.exitProcess` 的版本，旧版可能在构建 cat 时报告 L0148。
+先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。定向验证固定在 [Koven 89e1a4145](https://github.com/Halckon/Koven/commit/89e1a41450f4b8f1930df0631617004b4b1e56ea)。
 
 ```sh
 CLI=/path/to/kovenc
@@ -35,7 +35,9 @@ python3 -B scripts/smoke.py "$CLI"
 ```sh
 work=$(mktemp -d)
 p=bench/v1
-"$CLI" build --project "$p/text/project.toml" --entry ledger.run -o "$work/ledger"
+entry=ledger.run
+if [ "$(uname -s)" = Linux ]; then entry=ledger.runLinux; fi
+"$CLI" build --project "$p/text/project.toml" --entry "$entry" -o "$work/ledger"
 python3 -B "$p/ledger_fuzzy_checks.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/lot-prices.json"
 python3 -B "$p/ledger_value_lot_checks.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/lot-values.json"
 python3 -B "$p/ledger_lot_inventory.py" "$work/ledger" "$LEDGER" "$UPSTREAM" "$work/inventory.json"
