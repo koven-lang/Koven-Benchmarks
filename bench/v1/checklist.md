@@ -51,7 +51,7 @@
 ### 04 线程
 
 - [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。[分段移交](coverage.md#mapreduce-分段移交)已去掉每段一次克隆，继续分离写线程与分词成本。
-- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。[本机输入身份保护](coverage.md#pigz-强制覆盖) 30 项。继续核对 Linux 描述符、并行压缩与解压。
+- [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。[本机输入身份保护](coverage.md#pigz-强制覆盖) 30 项。[分块输出](coverage.md#文件流与元页)已在本机验首块可解码、并行顺序和重叠写。继续验证 Linux 描述符以及逐成员解压。
 
 ### 05 文本
 
@@ -70,7 +70,7 @@
 
 ### 08 二进制与压缩
 
-- [ ] [minigzip](inflate_checks.py)　与 pigz 共验 22 条命令和四条管线。另验不可列举的输出目录。继续拆分独立的流与错误用例。
+- [ ] [minigzip](inflate_checks.py)　与 pigz 共验 22 条命令和四条管线。另验不可列举的输出目录。[独立流](gzip_stream_checks.py)本机 15 个块边界及 64 MiB 以上普通输入通过。继续验证解码限额和具名压缩输出。
 - [ ] [pngtest](png_filter_checks.py)　历史样本 232/232，含 Adam7。[颜色块顺序](coverage.md#png-颜色块顺序) 30/30，像素与上游一致，整文件字节相同 0/30。继续核对非连续颜色信息与压缩差异。
 
 ### 09 解释器
@@ -80,7 +80,7 @@
 
 ### 10 存储
 
-- [ ] [bbolt](bolt_transactions.py)　[六种页宽](coverage.md#bbolt-事务和多代页复用)的离线事务快照 288/288、多代 480/480，参数检查 76/76。Go 桥接原测各 17 个叶测试。Koven 在线事务写入未覆盖。
+- [ ] [bbolt](bolt_transactions.py)　[六种页宽](coverage.md#bbolt-事务和多代页复用)的离线事务快照 288/288、多代 480/480，参数检查 76/76。Go 桥接原测各 17 个叶测试。[离线 info](bolt_info_checks.py)本机 25/25。待扩展大文件的页查询和在线事务写入。
 - [ ] [LevelDB](../drivers/leveldb/run.sh)　日志双向互操作 25 组、截断点 99 个、数据库快照 10/10、[两份 WAL 与清单边界](level_restart.py) 7/7。[多层表与比较器诊断](coverage.md#leveldb-多层表和比较器名称) 19/19，目录 37/37。仅按默认比较器读，压缩由原版执行，在线引擎未覆盖。
 
 ### 11 Web
