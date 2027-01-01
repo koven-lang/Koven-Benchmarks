@@ -150,7 +150,7 @@ fun invalidPath(inout p: Pool, x: Int, next: Int, t: MutableList<Node>): Mutable
     return one(p.fail("Invalid path expression with result "+s))
 }
 
-fun traceCall(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, prefix: Int, next: Int): MutableList<Int> {
+fun traceCall(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int, prefix: Int, next: Int): MutableList<Int> {
     val name = n.name.clone()
     val slot = p.lookup(env,signature(name,argc(n)))
     var out = empty()
@@ -182,7 +182,7 @@ fun traceCall(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, pr
         val key = p.int(if (name == "first") 0 else -1)
         out.add(plusPath(&p,prefix,key))
     } else {
-        val result = first(builtin(t,n,&p,x,env))
+        val result = first(take(t,id,&p,x,env,1))
         if (result >= 0) return invalidPath(&p,result,next,t)
     }
     return out
@@ -201,7 +201,7 @@ fun tracePath(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, pr
 fun traceNode(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int, prefix: Int, next: Int): MutableList<Int> {
     val k = n.kind.clone()
     if (k == "id") return one(prefix)
-    if (k == "call") return traceCall(t,n,&p,x,env,prefix,next)
+    if (k == "call") return traceCall(t,id,n,&p,x,env,prefix,next)
     var out = empty()
     if (k == "bind") {
         for (v in eval(t,n.a,&p,x,env)) {
@@ -318,8 +318,7 @@ fun pathBuiltin(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int):
         return one(root)
     }
     for (path in eval(t,f,&p,x,env)) {
-        if (name == "getpath") append(&out,one(getPath(&p,x,path)))
-        else if (name == "delpaths") {
+        if (name == "delpaths") {
             if (p.kind(path) != 5) return one(p.fail("Paths must be specified as an array"))
             val list = p.list(path)
             append(&out,one(erase(&p,x,list,0)))

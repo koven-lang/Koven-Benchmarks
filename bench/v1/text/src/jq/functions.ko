@@ -49,7 +49,12 @@ fun destructure(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, env: I
 fun fold(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
     var out = empty()
     val starts = eval(t,arg(n,0),&p,x,env)
-    val values = eval(t,n.a,&p,x,env)
+    if (halted(p) || starts.size == 0) return empty()
+    // Only emitted values can trigger an update. Failed aggregates may
+    // leave a provisional value behind when evaluated directly.
+    val values = generatedValues(t,n.a,&p,x,env)
+    // A failed update precedes any later error from the input stream.
+    val pending = suspendPending(&p)
     for (init in starts) {
         var acc = init
         for (v in values) {
@@ -65,6 +70,9 @@ fun fold(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Mutabl
             }
             if (halted(p)) break
         }
+        if (!halted(p)) restorePending(&p,pending)
+        if (halted(p)) break
+        // Commit this result only after its entire source has succeeded.
         if (n.kind == "reduce") out.add(acc)
     }
     return out
@@ -153,7 +161,8 @@ fun call(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int
     // Use the same producer as raw output, without rejecting NUL strings.
     // produce also resolves shadowing before dispatching first or limit.
     val bounded = (n.name == "limit" && argc(n) == 2) || (n.name == "first" && argc(n) == 1)
-    if (bounded || (slot >= 0 && p.value(slot) != -2 && argc(n) == 1 &&
+    if (bounded || (slot < 0 && argc(n) == 1 && argumentStream(n.name)) ||
+        (slot >= 0 && p.value(slot) != -2 && argc(n) == 1 &&
         nameAt(t,argAt(t,p.function(slot),0)).startsWith("$"))) {
         return generatedValues(t,id,&p,x,env)
     }

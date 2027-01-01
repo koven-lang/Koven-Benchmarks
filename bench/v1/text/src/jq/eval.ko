@@ -168,24 +168,19 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env:
     if (k == "num") return one(p.literal(n.name))
     if (k == "const") return one(if (n.name == "null") 0 else boolean(n.name == "true"))
     if (k == "array") {
-        val data = eval(t,n.a,&p,x,env)
+        val data = generatedValues(t,n.a,&p,x,env)
         if (halted(p)) return empty()
         return one(p.array(data))
     }
-    if (k == "object" || k == "try") return generatedValues(t,id,&p,x,env)
+    if (k == "object" || k == "try" || k == "negative") return generatedValues(t,id,&p,x,env)
     if (k == "format") return segments(t,n,&p,x,env)
     if (k == "index" || k == "slice" || k == "each") return access(t,n,&p,x,env)
     if (k == "op") return operation(t,n,&p,x,env)
-    if (k == "negative" || k == "if") {
+    if (k == "if") {
         var out = empty()
         for (v in eval(t,n.a,&p,x,env)) {
-            if (k == "if") {
-                val branch = if (truth(v)) n.b else n.c
-                append(&out,eval(t,branch,&p,x,env))
-            } else {
-                if (p.kind(v) != 3) return one(p.fail(describe(p,v)+" cannot be negated"))
-                out.add(if (isNan(p,v)) v else p.num(-p.n(v)))
-            }
+            val branch = if (truth(v)) n.b else n.c
+            append(&out,eval(t,branch,&p,x,env))
             if (halted(p)) break
         }
         return out

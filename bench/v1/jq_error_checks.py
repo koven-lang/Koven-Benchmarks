@@ -97,6 +97,67 @@ def cases():
     yield 'try (foreach .[] as $i (0; (1,2,error("x")))) catch .', pair, 0
     yield 'try (foreach .[] as $i (0; (1,2,error("x"))) | error("outer")) catch .', pair, 0
     yield 'label $x | try (path(.[0],.[1],break $x) | error("outer")) catch .', pair, 0
+    # Each argument reaches its consumer before the next argument runs.
+    # A late stop cannot hide a prefix or override an earlier failure.
+    for expr, status in (('debug(1,2,@)', 4), ('-(1,2,@)', 0),
+                         ('getpath(([0],[1],@))', 0), ('.[0] | startswith(("a","b",@))', 1)):
+        stop = expr.replace('@','break $x')
+        fail = expr.replace('@','error("late")')
+        yield 'label $x | '+stop, pair, status
+        yield 'label $x | {v:('+stop+')}', pair, 4 if status == 4 else 0
+        yield 'label $x | limit(2;'+stop+'),42', pair, 4 if status == 4 else 0
+        yield 'try ('+fail+') catch .', pair, 0
+        yield 'try ('+fail+' | error("outer")) catch .', pair, 0
+    yield 'first(-(1,input)), [inputs]', b'1\n2\n3\n', 0
+    yield 'first(getpath(([0],input))), [inputs]', b'[1]\n[0]\n[0]\n', 0
+    yield 'first(startswith(("a",input))), [inputs]', b'"abc"\n"b"\n"c"\n', 0
+    yield 'debug(1,(2|debug))', b'1\n', 0
+    yield 'try -(1,false,error("late")) catch .', b'1\n', 0
+    yield 'try getpath(([0],false,error("late"))) catch .', b'[1]\n', 0
+    yield 'def debug(x): 42; debug(error("unused"))', b'1\n', 0
+    yield 'def getpath(x): 24; getpath(error("unused"))', b'1\n', 0
+    yield 'def startswith(x): 7; startswith(error("unused"))', b'1\n', 0
+    yield 'debug(empty)', b'false\n', 1
+    # Check both operands only when the argument produces a value. A type
+    # failure terminates this argument stream before a later input or error.
+    for name in ('startswith', 'endswith'):
+        yield name+'("a")', b'null\nfalse\n1\n[]\n{}\n"a"\n', 0
+        yield name+'(.)', b'"a"\nnull\n', 5
+        yield name+'(empty)', b'null\n', 4
+        yield name+'(error("first"))', b'false\n', 5
+        yield name+'(("a","b",input))', b'"a"\n[1]\n', 5
+        yield name+'(("a","b",false,error("late")))', b'"a"\n', 5
+        yield f'try {name}((1,input)) catch ., [inputs]', b'"a"\n2\n3\n', 0
+        yield f'first({name}(("a",input))), [inputs]', b'"a"\n"b"\n"c"\n', 0
+        yield f'label $x | {name}(("a","b",break $x))', b'"a"\n', 1
+        yield f'def {name}(x): true; {name}(false)', b'null\n', 0
+        yield name+'(("\\u0000",""))', b'"\\u0000"\n', 0
+        for bad in ('null','false','1','[]','{}'):
+            yield f'try {name}(("a",{bad})) catch .', b'"a"\n', 0
+    # A consumer can fail on the first value before a later argument is
+    # checked. An array discards its partial result but retains input reads.
+    yield 'try path(startswith(("a",false))) catch .', b'"a"\n', 0
+    yield 'try contains(endswith(("a",false))) catch .', b'"a"\n', 0
+    yield 'try has(startswith(("a",false))) catch .', b'"a"\n', 0
+    yield 'try [getpath(([],false,input)) | input] catch ., [inputs]', b'[]\n1\n2\n', 0
+    yield 'try [startswith(("a",false)) | error("first")] catch .', b'"a"\n', 0
+    yield 'try reduce (startswith(("a",false))) as $n (0;error("first")) catch .', b'"a"\n', 0
+    # A failed aggregate has no output. Its tentative accumulator must
+    # never reach the outer update, even when the update itself can fail.
+    for source in ('last(1,error("late"))', 'isempty(error("late"))',
+                   'any(error("late");.)', 'reduce .[] as $i (0;error("late"))'):
+        yield f'try reduce ({source}) as $n (0;error("first")) catch .', b'[1]\n', 0
+    yield 'try reduce (last(1,error("late"))) as $n (0;input) catch ., [inputs]', b'1\n2\n3\n', 0
+    # A deferred source failure belongs to the current initial value.
+    # No later initializer can run another update after that failure.
+    for update in ('if .==42 then error("first") else . end', 'debug'):
+        yield f'try reduce (1,error("late")) as $x ((0,42);{update}) catch .', b'1\n', 0
+    # A later initializer cannot revoke already completed reductions.
+    inner = 'reduce 1 as $i ((0,42);if .==42 then error("late") else . end)'
+    yield f'try reduce ({inner}) as $x (0;error("first")) catch .', b'1\n', 0
+    yield f'first({inner})', b'1\n', 0
+    for starts in ('(0,42)', '(0,0,42)'):
+        yield f'try reduce (1) as $i ({starts};if .==42 then error("first") else . end) catch .', b'[1,2]\n', 0
     # A failed record can write a prefix, but that prefix must not
     # replace the last successful result when the next input is empty.
     expr = 'if .==1 then true,error("x") elif .==2 then empty else . end'
@@ -124,7 +185,7 @@ def check(ref, app, report):
             rows.append(dict(args=args, data=data.decode(), codes=[a[0], b[0]],
                              stdout=[r[1].hex() for r in (a, b)],
                              stderr=[r[2].decode() for r in (a, b)], exact=a == b))
-    if len(rows) != 348 or len({(tuple(r['args']), r['data']) for r in rows}) != 348:
+    if len(rows) != 585 or len({(tuple(r['args']), r['data']) for r in rows}) != 585:
         raise ValueError('incomplete error checks')
     if identities != (digest(ref), digest(app)):
         raise ValueError('executable changed during replay')

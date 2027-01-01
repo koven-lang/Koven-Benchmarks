@@ -49,6 +49,12 @@ fun rangeArgument(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int
     val removed = out.pending.removeLast()
 }
 
+// These builtins consume a stream of arguments one at a time. Resolve
+// user-defined filters before installing a builtin receiver.
+fun argumentStream(name: String): Boolean =
+    name == "debug" || name == "getpath" || affixTest(name) ||
+    name == "contains" || name == "inside" || name == "has" || name == "in"
+
 fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: Emission): Unit {
     if (v < 0 || out.rejected) return
     if (next < 0) {
@@ -105,13 +111,26 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
             if (finished(p,out)) break
         }
         if (!finished(p,out)) restorePending(&p,pending)
+    } else if (kind == "negative") {
+        if (p.kind(v) != 3) {
+            val error = p.fail(describe(p,v)+" cannot be negated")
+        } else {
+            val value = if (isNan(p,v)) v else p.num(-p.n(v))
+            deliver(t,&p,value,tail,&out)
+        }
     } else if (kind == "each") {
         for (item in iterate(&p,v)) {
             deliver(t,&p,item,tail,&out)
             if (finished(p,out)) break
         }
-    } else if (kind == "call" && nameAt(t,id) == "select") {
-        if (truth(v)) deliver(t,&p,x,tail,&out)
+    } else if (kind == "call" && nameAt(t,id) == "debug") {
+        val written = inputEvent(&p,"debug",v)
+    } else if (kind == "call" && nameAt(t,id) == "getpath") {
+        val value = getPath(&p,x,v)
+        deliver(t,&p,value,tail,&out)
+    } else if (kind == "call" && (nameAt(t,id) == "select" || argumentStream(nameAt(t,id)))) {
+        val value = two(&p,nameAt(t,id),x,v)
+        deliver(t,&p,value,tail,&out)
     } else if (kind == "call" && nameAt(t,id) == "range") {
         val bounds = out.ranges[env]
         if (bounds.lower < 0) rangeArgument(t,id,&p,x,bounds.env,tail,v,-1,&out)
@@ -204,7 +223,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     val cartesian = n.kind == "index" || (n.kind == "op" && precedence(n.name) >= 8)
     val logical = n.kind == "op" && (n.name == "and" || n.name == "or")
     if (alternative || cartesian || logical || (n.kind == "op" && n.name == "|") || n.kind == "if" ||
-        n.kind == "each" || n.kind == "foreach" ||
+        n.kind == "each" || n.kind == "negative" || n.kind == "foreach" ||
         (n.kind == "bind" && kindAt(t,n.b) != "alt")) {
         val sources = if (n.kind == "foreach") generatedValues(t,arg(n,0),&p,x,env)
                       else one(if (alternative) 0 else x)
@@ -243,7 +262,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     }
     val limited = next >= 0 && !out.pending[next].secondOperand && out.pending[next].node >= 0 &&
         kindAt(t,out.pending[next].node) == "call" &&
-        nameAt(t,out.pending[next].node) != "select"
+        (nameAt(t,out.pending[next].node) == "first" || nameAt(t,out.pending[next].node) == "limit")
     if (n.kind == "call") {
         var slot = p.lookup(env,signature(n.name,argc(n)))
         if (slot >= 0 && p.value(slot) == -3) slot = p.closure(slot)
@@ -267,11 +286,13 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             }
             return
         }
-        if (n.name == "select" && argc(n) == 1) {
+        if (argc(n) == 1 && (n.name == "select" || argumentStream(n.name))) {
             val at = out.pending.size
             out.pending.add(Receiver(id,env,x,next,false))
             generate(t,arg(n,0),&p,x,env,at,&out)
             val removed = out.pending.removeLast()
+            // debug(messages) returns its input only after every message.
+            if (n.name == "debug" && !finished(p,out)) deliver(t,&p,x,next,&out)
             return
         }
         val firstOnly = n.name == "first" && argc(n) == 1
@@ -305,8 +326,8 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             return
         }
     }
-    // A failed fold or collection traversal can leave a provisional
-    // accumulator. Check the error before take could count it as a result.
+    // Builtins can leave a provisional accumulator on failure. A reduce
+    // returns only completed initializers, even if a later one failed.
     val aggregate = n.kind == "reduce" || (n.kind == "call" &&
         ((n.name == "last" && argc(n) == 1) || n.name == "isempty" || n.name == "any" ||
          n.name == "all" || n.name == "IN" || n.name == "add" || n.name == "map" ||
@@ -316,7 +337,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
          n.name == "min" || n.name == "max" || n.name == "min_by" || n.name == "max_by"))
     val values = if (limited && !aggregate) take(t,id,&p,x,env,out.pending[next].source)
                  else evaluate(t,id,n,&p,x,env)
-    if (aggregate && halted(p)) return
+    if (aggregate && n.kind != "reduce" && halted(p)) return
     val pending = suspendPending(&p)
     for (v in values) {
         deliver(t,&p,v,next,&out)

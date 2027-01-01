@@ -152,6 +152,8 @@ fun join(inout p: Pool, x: Int, sep: String): Int {
     return p.str(text)
 }
 
+fun affixTest(name: String): Boolean = name == "startswith" || name == "endswith"
+
 fun two(inout p: Pool, name: String, x: Int, v: Int): Int {
     if (name == "format") {
         val spec = "@"+p.text(v)
@@ -179,6 +181,9 @@ fun two(inout p: Pool, name: String, x: Int, v: Int): Int {
             return boolean(i >= 0 && i < p.size(obj))
         }
         return p.fail("Cannot check whether "+typeName(p.kind(obj))+" has a "+typeName(p.kind(key))+" key")
+    }
+    if (affixTest(name) && (p.kind(x) != 4 || p.kind(v) != 4)) {
+        return p.fail(name+"() requires string inputs")
     }
     val text = p.text(x)
     val key = p.text(v)
@@ -223,15 +228,6 @@ fun builtin(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Mut
         val code = if (count == 0) -1 else first(eval(t,arg(n,0),&p,x,env))
         terminate(p,x,name,code)
     }
-    if (name == "debug" && count == 1) {
-        for (v in eval(t,arg(n,0),&p,x,env)) {
-            val written = inputEvent(&p,"debug",v)
-            if (halted(p)) return empty()
-        }
-        // debug(msgs) returns its input only after msgs has completed.
-        if (halted(p)) return empty()
-        return one(x)
-    }
     if (name == "stderr" || name == "debug" || name == "input" || name == "inputs") return inputEvent(&p,name,x)
     if (name == "combinations" || name == "INDEX" || name == "JOIN") return tableFilter(t,n,&p,x,env)
     if (name == "tostream" || name == "fromstream" || name == "truncate_stream") return fileStream(t,n,&p,x,env)
@@ -243,7 +239,7 @@ fun builtin(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): Mut
     }
     if (name == "test" || name == "match" || name == "scan" || name == "capture" || name == "splits" ||
         (name == "split" && count == 2) || name == "sub" || name == "gsub") return regex(t,n,&p,x,env)
-    if (name == "path" || name == "paths" || name == "del" || name == "pick" || name == "getpath" ||
+    if (name == "path" || name == "paths" || name == "del" || name == "pick" ||
         name == "setpath" || name == "delpaths") return pathBuiltin(t,n,&p,x,env)
     if (name == "map" || name == "map_values" || name == "walk" || name == "with_entries") return mapValues(t,n,&p,x,env)
     if (name == "sort" || name == "sort_by" || name == "group_by" || name == "unique" || name == "unique_by" ||
