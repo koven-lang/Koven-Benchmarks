@@ -222,7 +222,7 @@ fun compressed(data: Array<UByte>, inout bits: Cursor, inout out: MutableList<UB
 
 private fun completeBlock(): Unit {}
 
-public class Decoded(public val data: Array<UByte>, public val next: Int)
+public value class Decoded(public val data: Array<UByte>, public val next: Int)
 
 public fun inflate(data: Array<UByte>, start: Int, limit: Int): Decoded {
     if (start == data.size) invalid("invalid input range")

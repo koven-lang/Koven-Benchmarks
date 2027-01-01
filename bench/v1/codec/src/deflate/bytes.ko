@@ -19,7 +19,10 @@ public fun append(inout a: MutableList<UByte>, data: Array<UByte>): Unit {
     for (b in data) { a.add(b) }
 }
 
-public fun crc32(data: Array<UByte>, start: Int, end: Int): UInt {
+public fun crc32(data: Array<UByte>, start: Int, end: Int): UInt =
+    extendCrc32(0u,data,start,end)
+
+public fun extendCrc32(previous: UInt, data: Array<UByte>, start: Int, end: Int): UInt {
     val table = Array<UInt>(256) { i ->
         var a = i.toUInt()
         var j = 0
@@ -30,7 +33,7 @@ public fun crc32(data: Array<UByte>, start: Int, end: Int): UInt {
         }
         return a
     }
-    var state = 0xffffffffu
+    var state = previous.inv()
     var i = start
     while (i < end) {
         state = (state shr 8u) xor table[((state xor data[i].toUInt()) and 255u).toInt()]

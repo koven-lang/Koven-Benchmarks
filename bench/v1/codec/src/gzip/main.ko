@@ -14,7 +14,7 @@ fun amount(text: String): Int {
 fun section(text: String, start: Int, end: Int): String {
     val result = text.sliceBytes(start,end)
     return when (result) {
-        is Ok -> result.success.clone()
+        is Ok -> result.success
         is Err -> invalid("invalid path or argument")
     }
 }
@@ -32,7 +32,7 @@ fun options(args: Array<String>, mini: Boolean, decode: Boolean, inout files: Mu
         var arg = args[i].clone()
         i = i+1
         if (literal || !arg.startsWith("-") || arg == "-") {
-            files.add(arg.clone())
+            files.add(arg)
             continue
         }
         if (arg == "--") literal = true
@@ -187,6 +187,8 @@ fun checkOutput(path: String, force: Boolean, files: MutableList<String>): Unit 
     }
 }
 
+fun zlibMagic(magic: UInt): Boolean = (magic and 15u) == 8u && ((magic and 255u)*256u+(magic shr 8u))%31u == 0u
+
 fun decode(own data: Array<UByte>, o: Settings): Decoded {
     if (o.mode == "raw") {
         val result = inflate(data,0,67108864)
@@ -202,7 +204,7 @@ fun decode(own data: Array<UByte>, o: Settings): Decoded {
     if (o.mini) return Decoded(data,size)
     if (magic == 0x9d1fu) return Decoded(unlzw(data),data.size)
     if (magic == 0x4b50u) return unarchive(data)
-    if ((magic and 15u) == 8u && ((magic and 255u)*256u+(magic shr 8u))%31u == 0u) return unzlib(data,67108864)
+    if (zlibMagic(magic)) return unzlib(data,67108864)
     if (copy) return Decoded(data,size)
     invalid("unrecognized input")
 }
@@ -245,6 +247,12 @@ fun command(args: Array<String>, mini: Boolean, decodeByName: Boolean): Result<U
                     invalid("output would replace input")
             }
             checkOutput(dest,o.force,files)
+        }
+        // Named destinations keep the original checks and delayed writes.
+        if (dest == "" && o.target == "" && !o.test && o.mode == "gzip" &&
+            (!o.decode || o.mini || (o.stream && o.force))) {
+            streamOperand(file,o)?
+            continue
         }
         val data = File.readBytes(path,67108864)?
         if (o.decode) {
