@@ -17,7 +17,7 @@ GoAWK、countwords、Lox、cronexpr、FFT、矩阵乘法、Ledger、xsv、wc、P
 ## 快速验证
 
 在 macOS ARM64 或 Linux x86_64 的仓库根目录运行。需要 Python 3.11 或更高版本、原生 `kovenc` 和可用的本机链接工具链。
-先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。定向验证固定在 [Koven fb1255277](https://github.com/Halckon/Koven/commit/fb12552772fa9b7086e59a1642cf4e7c0244fe5a)。
+先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。定向验证固定在 [Koven 166add14c](https://github.com/Halckon/Koven/commit/166add14c86efe2bca2e4ab6d5e12a69ccf32656)。
 
 ```sh
 CLI=/path/to/kovenc
