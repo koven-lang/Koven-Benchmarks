@@ -60,6 +60,7 @@ def cases():
     for end in (b'\n', b'\r\n'):
         source = 'BEGIN { RS=""; getline x < "f"; print length(x),length(RT) }'
         yield ['-fscript'], source, {'f':b'\n'*65536+b'abc'+end}, b'', 0
+    yield from input_modes()
     yield from streams()
     for args, source, status in directories():
         yield args, source, {'ok': b'first\n', 'tail': b'last\n'}, STDIN, status
@@ -80,6 +81,59 @@ def directories():
         yield [*flags,'ok','.','tail'], '{ print $0, FILENAME; if (NR==1) { print (getline t), FILENAME, FNR; nextfile } }', 0
         yield [*flags,'.'], 'BEGIN { $0="old"; print (getline), FILENAME, $0; print (getline), FILENAME, $0 }', 0
         yield [*flags,'missing'], 'BEGIN { print (getline t), FILENAME } '+LOOP, 0
+
+
+def input_modes():
+    # Each scanner snapshots the mode at open. NF and field references
+    # consult the current mode only when fields are first requested.
+    files = {'f':b'one,two 3\n"four\nfive",six\n', 'g':b'a\tb\n1\t2\n'}
+    for before, after in (('', 'csv'), ('csv',''), ('csv','tsv'), ('csv','csv separator=|')):
+        for first in ('', 'print NF,$1; '):
+            source = ('{ if (NR==1) { '+first+'INPUTMODE="'+after+'" }; '
+                      'print FILENAME,FNR,$0,NF,$1,$2 }')
+            flags = ['-i',before] if before else []
+            yield [*flags,'-fscript','f','g'], source, files, b'', 0
+
+    # Turning on headers must not consume the next row of the current
+    # file. The last actual header remains usable until replaced.
+    rows = {'f':b'a,b\n1,2\n3,4\n', 'g':b'b,a\n5,6\n'}
+    for mode in ('csv','csv header'):
+        source = ('{ if (NR==1) INPUTMODE="csv header"; print FILENAME,FNR,NF,$1; '
+                  'if (FILENAME=="g") print FIELDS[1],@"a" }')
+        yield ['-i',mode,'-fscript','f','g'], source, rows, b'', 0
+    for mode in ('','csv','tsv'):
+        source = '{ print FILENAME,FNR,NF,FIELDS[1],@"a", @"b" }'
+        yield ['-i','csv header','-fscript','f','INPUTMODE='+mode,'g'], source, rows, b'', 0
+
+    source = ('{ if (NR==1) INPUTMODE="csv comment=!"; print FILENAME,FNR,NF,$1 }')
+    yield ['-i','csv comment=#','-fscript','f','g'], source, {
+        'f':b'a,b\n#skip\n!keep\n', 'g':b'#keep\n!skip\nx,y\n'}, b'', 0
+    yield ['-fscript'], ('{ if (NR==1) INPUTMODE="csv header"; print FNR,NF,$0 }'), {}, files['f'], 0
+    yield ['-i','csv header','-fscript','f'], (
+        'BEGIN { getline x; print x,NF,@"a"; INPUTMODE="tsv"; getline; print NF,$1 }'), rows, b'', 0
+    yield ['-i','csv','-fscript','f'], (
+        '{ $0="1,2"; INPUTMODE="tsv"; print NF,$1; INPUTMODE="csv" }'), rows, b'', 0
+    yield ['-i','csv','-fscript','f'], (
+        'BEGIN { FS="," } { FS=" "; INPUTMODE=""; print NF,$2; INPUTMODE="csv" }'), rows, b'', 0
+
+    # A CSV getline into a variable advances the scanner's field values
+    # without resetting the string flags of fields assigned on this row.
+    for assign in ('', '$1="01"; ', '$1="x"; ', '$2="03"; ', '$1="x"; NF=0; NF=2; '):
+        source = ('{ '+assign+'getline x; if ($1==1) total+=$2; '
+                  'print ($1==1),($2==3),$1,$2 } END { print total+0 }')
+        yield ['-i','csv','-fscript'], source, {}, b'a,2\n01,03\n', 0
+    yield ['-i','csv header','-fscript'], (
+        '{ $1="01"; getline x; print (@"id"==1),@"id" }'), {}, b'id,b\na,2\n01,3\n', 0
+    for line in (r'\ra,b',r'\rx',r'\r',r'\r\na,b',r'\r12,3'):
+        source = 'BEGIN { $0="'+line+'"; print NF,length($1),$1,$2 }'
+        yield ['-i','csv','-fscript'], source, {}, b'', 0
+
+    # FIELDS is writable. Loading a new header invalidates all old names,
+    # including those whose public entries the program has since removed.
+    for change in ('delete FIELDS','FIELDS[1]="overridden"'):
+        source = ('{ if (NR==1) { '+change+'; nextfile } print FIELDS[1],@"a",@"b" }')
+        yield ['-i','csv header','-fscript','f','g'], source, {
+            'f':b'a,b\n1,2\n', 'g':b'b,c\n3,4\n'}, b'', 0
 
 
 def streams():
@@ -155,7 +209,7 @@ def run(ref, app, report):
             raise ValueError((args, source, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
                          stdin=data.hex(), reference=expected, candidate=actual, match=expected==actual))
-    if len(rows) != 237 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 237:
+    if len(rows) != 268 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 268:
         raise ValueError(len(rows))
     report.write_text(json.dumps(rows,indent=2)+'\n')
     passed = sum(r['match'] for r in rows)

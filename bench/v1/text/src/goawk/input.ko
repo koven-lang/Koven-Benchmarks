@@ -107,7 +107,8 @@ fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<B
     vm.pos = 0
     store["FILENAME"] = vm.str(path.clone())
     store["FNR"] = integer(0)
-    val header = store.remove(":header")
+    // Header names survive files without a header. Only saveHeader replaces them.
+    vm.scan = InputScan(vm.inputMode != "",vm.csvSep,vm.csvComment,vm.header)
     return Ok(true)
 }
 
@@ -117,7 +118,7 @@ fun csvRecord(a: Array<Char>, pos: Int, sep: Char, comment: Char): Record {
     var i = pos
     if (i == 0 && a.size > 0 && a[0].code == 65279) i = i+1
     while (i < a.size) {
-        if (a[i] == '\n' || a[i] == '\r') i = i+1
+        if (a[i] == '\n' || (a[i] == '\r' && (i+1 == a.size || a[i+1] == '\n'))) i = i+1
         else if (comment.code != 0 && a[i] == comment) {
             while (i < a.size && a[i] != '\n') { i = i+1 }
         } else break
@@ -196,20 +197,17 @@ fun record(a: Array<Char>, pos: Int, rs: String, regexes: MutableList<Regex>, id
 
 fun saveHeader(inout vm: Machine, inout store: MutableMap<String,Value>, line: String): Unit {
     val fields = arrayId(&vm,&store,"FIELDS")
-    val previous = indexes(store,fields)
-    for (index in previous) {
-        val label = setting(vm,store,indexKey(fields,index))
-        val old = store.remove(":column:"+label)
-    }
+    // FIELDS is writable. Keep the scanner's name lookup independent.
+    val names = arrayId(&vm,&store,":columns")
+    clearArray(&store,names)
     clearArray(&store,fields)
-    val columns = csvFields(line,vm.csvSep)
+    val columns = csvFields(line,vm.scan.sep)
     var i = 1
     for (name in columns) {
         store[indexKey(fields,i.toString())] = vm.str(name.clone())
-        store[":column:"+name] = integer(i)
+        store[indexKey(names,name)] = integer(i)
         i = i+1
     }
-    store[":header"] = integer(1)
 }
 
 fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result<Value,String> {
@@ -235,10 +233,16 @@ fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result
             vm.open = false
             continue
         }
+        val first = vm.pos == 0
         vm.pos = r.next
-        if (vm.header && !store.contains(":header")) {
+        if (first && vm.scan.header) {
             saveHeader(&vm,&store,r.text)
             continue
+        }
+        // CSV scanners publish fields even for getline into a variable.
+        if (vm.scan.csv) {
+            val fields = csvFields(r.text,vm.scan.sep)
+            replaceFields(&vm,fields)
         }
         store["FNR"] = num(numberOf(vm,global(store,"FNR"))+1.0)
         store["NR"] = num(numberOf(vm,global(store,"NR"))+1.0)
@@ -250,9 +254,7 @@ fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result
 
 fun nextRow(vm: Machine, rs: String, id: Int): Record {
     val pos = vm.pos
-    val sep = vm.csvSep
-    val comment = vm.csvComment
-    if (vm.inputMode != "") return csvRecord(vm.input,pos,sep,comment)
+    if (vm.scan.csv) return csvRecord(vm.input,pos,vm.scan.sep,vm.scan.comment)
     return record(vm.input,pos,rs,vm.regexes,id)
 }
 

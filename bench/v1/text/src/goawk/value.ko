@@ -19,11 +19,16 @@ fun isString(x: Value): Boolean = x.tag == 2 || x.tag == 3
 fun textAt(strings: MutableList<String>, i: Int): String = strings[i].clone()
 fun fieldAt(fields: MutableList<Value>, i: Int): Value = fields[i]
 
+// A main input keeps its original splitter until another file opens.
+value class InputScan(val csv: Boolean, val sep: Char, val comment: Char, val header: Boolean)
+
 class Machine(
     var strings: MutableList<String>, var fields: MutableList<Value>, var regexes: MutableList<Regex>,
     val lower: Array<Int>, val upper: Array<Int>, val chars: Boolean, val noArgVars: Boolean, val darwin: Boolean, var row: Value, var flow: String, var result: Value,
     var status: Int, var frame: Int, var uid: Int, var steps: Int, var depth: Int,
     var input: Array<Char>, var pos: Int, var arg: Int, var open: Boolean,
+    var assignedFields: MutableList<Boolean>,
+    var scan: InputScan, var savedFs: Value, var haveFields: Boolean, var reparseCsv: Boolean,
     var inputMode: String, var outputMode: String, var newline: String, var header: Boolean,
     var csvSep: Char, var csvComment: Char, var outputSep: Char,
     var convfmt: String, var ofmt: String, var outPath: String, var bytes: MutableList<UByte>,
@@ -35,7 +40,11 @@ class Machine(
         if (i == 0) return this.row
         val at = if (i < 0) this.fields.size+i else i-1
         if (at < 0 || at >= this.fields.size) return Value(2,0.0,0)
-        return fieldAt(this.fields,at)
+        val v = fieldAt(this.fields,at)
+        // A CSV scanner also updates fields during getline x. Only
+        // replacing $0 resets the current row's explicit string flags.
+        if (at < this.assignedFields.size && this.assignedFields[at]) return Value(2,0.0,v.id)
+        return v
     }
     inout fun str(own s: String): Value = this.storeString(canonicalText(s))
     inout fun storeString(own s: String): Value {
@@ -60,7 +69,8 @@ class Machine(
 
 fun machine(chars: Boolean, noArgVars: Boolean, darwin: Boolean): Machine =
     Machine(mutableListOf(""),mutableListOf(),mutableListOf(),lowerRanges(),upperRanges(),chars,noArgVars,darwin,nil(),"",nil(),
-            0,0,0,0,0,arrayOf<Char>(),0,1,false,"","","\n",false,',',Char(0),',',"%.6g","%.6g","",mutableListOf(),arrayOf<ULong>(),1.0,0,"",mutableMapOf(),mutableMapOf())
+            0,0,0,0,0,arrayOf<Char>(),0,1,false,
+            mutableListOf(),InputScan(false,',',Char(0),false),nil(),false,false,"","","\n",false,',',Char(0),',',"%.6g","%.6g","",mutableListOf(),arrayOf<ULong>(),1.0,0,"",mutableMapOf(),mutableMapOf())
 
 fun numericText(s: String, strict: Boolean): Decimal {
     val src = s.toCharArray()

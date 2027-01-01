@@ -104,7 +104,8 @@ fun substitute(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mu
     if (vm.flow != "") return nil()
     val repl = text(vm,spec).toCharArray()
     val target = place(t,if (count(n) == 2) 0 else arg(n,2),&vm,&store)
-    val input = text(vm,get(vm,store,target))
+    val value = get(&vm,&store,target)
+    val input = text(vm,value)
     val view = charView(input.toCharArray())
     borrow val a = view.chars
     var pieces: MutableList<String> = mutableListOf()

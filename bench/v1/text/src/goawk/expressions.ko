@@ -37,8 +37,14 @@ fun place(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: Mutable
     runtimeError(vm,"expected lvalue")
 }
 
-fun get(vm: Machine, store: MutableMap<String,Value>, loc: Place): Value {
-    if (loc.field) return vm.field(asInt(loc.index))
+fun fieldValue(inout vm: Machine, inout store: MutableMap<String,Value>, index: Int): Value {
+    if (index != 0) ensureFields(&vm,&store)
+    return vm.field(index)
+}
+
+fun get(inout vm: Machine, inout store: MutableMap<String,Value>, loc: Place): Value {
+    if (loc.field) return fieldValue(&vm,&store,asInt(loc.index))
+    if (loc.key == "NF") ensureFields(&vm,&store)
     return global(store,loc.key)
 }
 
@@ -97,7 +103,7 @@ fun change(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutabl
     val other = if (n.kind == "assign") eval(t,n.b,&vm,&store) else integer(1)
     val target = place(t,n.a,&vm,&store)
     if (vm.flow != "") return nil()
-    val old = get(vm,store,target)
+    val old = get(&vm,&store,target)
     val a = numberOf(vm,old)
     val b = numberOf(vm,other)
     val op = n.name.toCharArray()[0].toString()
@@ -112,6 +118,7 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
     if (k == "string") return vm.str(n.name.clone())
     if (k == "var") {
         val key = slot(store,vm.frame,n.name)
+        if (key == "NF") ensureFields(&vm,&store)
         return global(store,key)
     }
     if (k == "index") {
@@ -119,18 +126,20 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
         if (vm.flow != "") return nil()
         val key = target.key.clone()
         if (!store.contains(key)) store[key] = nil()
-        return get(vm,store,target)
+        return get(&vm,&store,target)
     }
     if (k == "field" || k == "named") {
         val x = eval(t,n.a,&vm,&store)
         if (vm.flow != "") return nil()
         if (k == "named") {
-            if (!store.contains(":header")) runtimeError(vm,"no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
-            val column = global(store,":column:"+text(vm,x))
+            val names = global(store,":columns")
+            if (names.tag == 0) runtimeError(vm,"no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
+            val column = global(store,indexKey(names.id,text(vm,x)))
             if (column.tag == 0) return Value(2,0.0,0)
-            return vm.field(asInt(column.n))
+            return fieldValue(&vm,&store,asInt(column.n))
         }
-        return vm.field(asInt(numberOf(vm,x)))
+        val index = asInt(numberOf(vm,x))
+        return fieldValue(&vm,&store,index)
     }
     if (k == "group") return eval(t,n.a,&vm,&store)
     if (k == "if") {

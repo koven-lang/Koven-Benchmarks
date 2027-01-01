@@ -162,7 +162,7 @@ fun interpret(t: MutableList<Node>, rules: MutableList<Int>, inout vm: Machine, 
             }
         }
         if (value.tag == 0) break
-        setRow(&vm,&store,value)
+        setRow(&vm,store,value,false)
         for (id in rules) {
             if (kindAt(t,id) != "rule") continue
             val first = left(t,id)

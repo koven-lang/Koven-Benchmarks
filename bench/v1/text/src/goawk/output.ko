@@ -289,7 +289,7 @@ fun getline(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutab
         }
     } else redirected(&vm,&store,text,n.c != 0)
     if (value.tag <= 0) return integer(value.tag)
-    if (n.a == 0) setRow(&vm,&store,value)
+    if (n.a == 0) setRow(&vm,store,value,true)
     else put(&vm,&store,target,value)
     return integer(1)
 }
