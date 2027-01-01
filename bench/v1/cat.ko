@@ -42,10 +42,32 @@ fun isDirectory(path: String, error: IoError): Boolean {
 }
 
 fun otherReason(path: String, fallback: String): String {
+    // A whole-path limit can fail before the first component is resolved.
+    // Probe the same byte length with only separators, independent of cwd.
+    val n = path.byteLength()
+    if (n >= 1024) {
+        val root = buildString { b ->
+            var i = 0
+            while (i < n) {
+                b.append('/')
+                i = i+1
+            }
+        }
+        val probe = File.metadata(root)
+        if (probe is Err && probe.error.kind == IoErrorKind.Other) return "File name too long"
+    }
     val parts = path.split("/")
     if (parts is Ok) {
+        var start = 0
         for (part in parts.success) {
-            if (part.byteLength() > 255) return "File name too long"
+            if (part.byteLength() > 255) {
+                // A failing prefix (e.g. a symlink loop) takes precedence.
+                if (start == 0) return "File name too long"
+                val parent = path.sliceBytes(0,start)
+                if (parent is Ok && File.metadata(parent.success) is Ok) return "File name too long"
+                break
+            }
+            start = start + part.byteLength() + 1
         }
     }
     return fallback.clone()
