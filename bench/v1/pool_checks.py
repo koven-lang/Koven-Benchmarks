@@ -22,7 +22,7 @@ def read(client):
 
 
 def exercise(folder, exe, mode, upstream):
-    count = 9 if mode == "reuse" else 2
+    count = 9 if mode in ("reuse", "reuse_slow") else 2
     args = [exe, "reuse"] if count == 9 else [exe]
     process = subprocess.Popen(args, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     logs = b""
@@ -45,20 +45,23 @@ def exercise(folder, exe, mode, upstream):
     try:
         port = 7878 if upstream else int(line())
         with ExitStack() as connections:
-            if mode in ("slow", "partial"):
+            if mode in ("slow", "partial", "reuse_slow"):
                 first = connect()
-                if mode == "slow":
+                if mode != "partial":
                     request(first, b"/sleep")
                     logs = line()
                     if b"got a job" not in logs:
                         raise ValueError(logs)
                 else:
                     first.sendall(b"GET / HT")
-                second = connect()
-                request(second, b"/missing")
-                replies = [read(second)]
-                if select.select([first], [], [], 0)[0]:
-                    raise ValueError((mode, "second request did not finish first"))
+                # In reuse_slow, requests 4 and 8 would queue behind 0 under fixed routing.
+                replies = []
+                for i in range(1, count):
+                    client = connect()
+                    request(client, b"/missing" if i % 2 else b"/")
+                    replies.append(read(client))
+                    if select.select([first], [], [], 0)[0]:
+                        raise ValueError((mode, i, "queued behind first request"))
                 if mode == "partial":
                     first.sendall(b"TP/1.1\r\nHost: localhost\r\n\r\n")
                 replies.append(read(first))
@@ -88,7 +91,7 @@ def exercise(folder, exe, mode, upstream):
         n = events.count(f"Worker {i} got a job; executing.")
         jobs += n
         if (events.count(f"Worker {i} disconnected; shutting down.") != 1 or
-                events.count(f"Shutting down worker {i}") != 1 or (count == 9 and n < 2)):
+                events.count(f"Shutting down worker {i}") != 1 or (mode == "reuse" and n < 2)):
             raise ValueError((mode, i, events))
     if jobs != count:
         raise ValueError((mode, jobs))
@@ -109,9 +112,15 @@ def check(book, reference, candidate, output):
     binaries = dict(reference=sha256(reference.read_bytes()).hexdigest(),
                     candidate=sha256(candidate.read_bytes()).hexdigest())
     results = {}
-    for mode in ("serial", "partial", "slow", "idle", "eof", "reuse"):
-        # The unmodified program exits after two requests. Nine is a Koven-only lifecycle test.
-        expected = [serial[i % 2] for i in range(9)] if mode == "reuse" else exercise(folder, reference, mode, True)
+    for mode in ("serial", "partial", "slow", "idle", "eof", "reuse", "reuse_slow"):
+        # The original exits after two requests. Both nine-connection cases are Koven-only.
+        if mode == "reuse":
+            expected = [serial[i % 2] for i in range(9)]
+        elif mode == "reuse_slow":
+            # Read short replies 1..8 before the delayed response on connection 0.
+            expected = [serial[i % 2] for i in range(1, 9)] + [serial[0]]
+        else:
+            expected = exercise(folder, reference, mode, True)
         if mode == "serial":
             serial = expected
         actual = exercise(folder, candidate, mode, False)
