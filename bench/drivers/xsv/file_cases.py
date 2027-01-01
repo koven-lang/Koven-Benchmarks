@@ -30,7 +30,9 @@ def cases():
         yield cmd + ["--filename", "abc"], b"key,v\n", None
         yield cmd + [option, "invalid"], None, None
         yield cmd + [option, "18446744073709551615"], rows, None
-        yield cmd, rows, b"\0"*8
+        # Upstream trusts a zero trailer even with data. Compare a valid
+        # zero-record split here and check false trailers separately.
+        yield cmd, b"\r\n\n" if cmd[0] == "split" else rows, b"\0"*8
     yield ["split", "-s0", "out"], None, None
     yield ["split", "-s0", "out"], rows, None
     for limit in (0, 1, 2, 3, 4, 99):
@@ -103,6 +105,10 @@ def run(app, reference, command, data, idx, preset=None, blocked=None, layout="e
                         raise ValueError(("unsupported mtime", ns))
         elif idx is not None:
             sidecar.write_bytes(idx)
+            if data is not None:
+                # Synthetic indexes must reach content validation, even across clock changes.
+                os.utime(root/name, (900, 900))
+                os.utime(sidecar, (1000, 1000))
         proc = subprocess.run([app, *command, name], cwd=root, capture_output=True, input=b"", timeout=5)
         outputs = {str(p.relative_to(root)): p.read_bytes().hex() for p in sorted(root.rglob("*")) if p.is_file()}
         if layout != "existing":
@@ -205,7 +211,34 @@ def indexed_outputs(candidate, reference):
                     raise ValueError(("orphan index", cmd, got))
 
 
+def split_counts(candidate, reference):
+    # A false zero or header-only count must not turn a populated CSV into
+    # a successful no-op, whether the offsets were removed or retained.
+    rows = b"key,v\nA,1\nA,1\nB,2\n"
+    offsets = b"".join(n.to_bytes(8, "big") for n in (0, 6, 10, 14))
+    invalid = [(rows, prefix + count.to_bytes(8, "big"))
+               for count in (0, 1) for prefix in (b"", offsets[:8], offsets)]
+    # Even an accurate low count must have exactly that many offsets.
+    invalid.extend([(b"", bytes(16)), (b"key,v\n", (1).to_bytes(8, "big"))])
+    for flags in ([], ["-n"]):
+        for paths in ([], ["--paths"]):
+            cmd = ["split", *flags, *paths, "out"]
+            for data, idx in invalid:
+                got = run(candidate, reference, cmd, data, idx, "0.csv")
+                files = {"a.csv": data.hex(), "a.csv.idx": idx.hex(),
+                         "existing": b"old".hex(), "out/0.csv": b"PRECIOUS".hex()}
+                if got[:2] != [1, ""] or "index" not in got[2] or got[3] != files:
+                    raise ValueError(("false split count", cmd, idx, got))
+        for data in (b"", b"key,v\n"):
+            got = run(candidate, reference, ["split", *flags, "--paths", "out"], data, "fresh",
+                      layout="missing")
+            expected = b"out/0.csv\n" if flags and data else b""
+            if got[:3] != [0, expected.hex(), ""] or "out" in got[3]:
+                raise ValueError(("valid split paths", flags, data, got))
+
+
 def index_boundaries(candidate, reference):
+    split_counts(candidate, reference)
     split_aliases(candidate, reference)
     indexed_outputs(candidate, reference)
     for cmd in (["sample", "-o", "existing", "--", "-0"], ["partition", "1[", "out"],

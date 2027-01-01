@@ -74,10 +74,10 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         val index = readIndex(input,true)
         if (index.size > 0) {
             val count = indexValue(index,index.size-8)
-            if (count <= first.toULong()) return stdout.flush()
             if (count != t.rows().toULong()) die("The CSV file was modified after the index file. Please re-create the index.")
-            // Never overwrite a chunk on the strength of the trailer alone.
+            // A false empty trailer can silently skip every chunk.
             if (index.size != (t.rows()+1)*8) die("Invalid index")
+            if (count <= first.toULong()) return stdout.flush()
             var row = first
             while (row < t.rows()) {
                 if (indexValue(index,row*8) != t.offsets[row].offset.toULong()) die("Index offset does not match input")
