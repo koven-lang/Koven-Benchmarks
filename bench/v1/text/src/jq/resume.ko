@@ -61,7 +61,11 @@ fun generate(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, nex
 fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
     if (p.depth >= 512) unsupported("generator limit")
     p.depth = p.depth+1
+    // An ordinary generator can be nested without an outer path (as in
+    // --run-tests). Only inherit actual outstanding path receivers.
+    val parentTrace = p.tracing
     while (out.work.size > 0) {
+        p.tracing = parentTrace || out.traces.size > 0
         val job = out.work.removeLast()
         val active = !finished(p,out)
         when (job) {
@@ -139,8 +143,7 @@ fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
             is Task.Catch -> {
                 // A condition inside the outstanding trace must not
                 // turn an unsupported location into a parent update.
-                val outer = p.depth == 1 && out.traces.size == 0
-                if ((p.error != p.untraced || outer) && p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
+                if ((p.error != p.untraced || !p.tracing) && p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
                     out.failed = -1
                     val error = p.error
                     p.error = -1
@@ -185,5 +188,6 @@ fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
             }
         }
     }
+    p.tracing = parentTrace
     p.depth = p.depth-1
 }
