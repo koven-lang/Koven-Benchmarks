@@ -54,6 +54,25 @@ enum class SearchInput {
     Quiet(found: Boolean)
 }
 
+// A buffered file delivers its three-byte BOM probe separately too.
+// Only complete rows in that probe precede a NUL in the next block.
+fun fileProbeBytes(data: Array<UByte>, o: Config): Int {
+    val encoding = o.get("encoding","auto")
+    if (data.size < 3) return -1
+    // UTF-16 decoding consumes the BOM before producing any complete row.
+    if (encoding == "auto") {
+        val mark = unit16(data,0,false)
+        if (mark == 65534 || mark == 65279) return -1
+    }
+    if (encoding != "none" && encoding != "auto" && encoding != "utf-8" && encoding != "utf8") return -1
+    if (encoding != "none" && data[0] == 239u && data[1] == 187u && data[2] == 191u) return 0
+    if (encoding == "utf8" || encoding == "utf-8") {
+        val prefix = Array<UByte>(3) { i -> data[i] }
+        return byteSize(utf8Block(prefix,0,false))
+    }
+    return 3
+}
+
 fun stdinMatches(data: MutableList<UByte>, start: Int, stop: Int, utf8: Boolean, raw: Boolean,
                  o: Config, pats: MutableList<Regex>): Boolean {
     val bytes = Array<UByte>(stop-start) { i -> data[start+i] }
@@ -71,7 +90,8 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
     if (o.num("max-bytes",-1) == 0) return Ok(SearchInput.Bytes(Array<UByte>(0) { i -> 0u },-1))
     var binaryRow = -1
     val without = o.has("files-without-match")
-    val first = (o.has("quiet") || o.has("files-with-matches")) && !without && !o.has("stats")
+    val brief = o.has("quiet") || o.has("files-with-matches")
+    val first = brief && !without && !o.has("stats")
     val quiet = first && o.has("quiet")
     var left = if (first) 1 else o.num("max-count",-1)
     val before = o.num("before-context",o.num("context",0))
@@ -84,13 +104,23 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
     // Match the same records as convertNul() and scan(). --text keeps
     // literal NULs, while --null-data keeps embedded line feeds.
     val convert = o.detectBinary()
-    val stopOnBinary = !without && !o.has("count") && !o.has("count-matches") && !o.has("stats")
-    val unlimited = left < 0 && convert && stopOnBinary && !o.has("stop-on-nonmatch")
-    var early = (left > 0 || unlimited) && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
-        !o.has("passthru") && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
+    val invert = o.has("invert-match")
+    val pass = o.has("passthru")
+    // Fast inverted searches visit whole groups. Only the line-by-line
+    // matcher can stop on the first unselected record.
+    val stop = o.has("stop-on-nonmatch")
+    val stopAtGap = stop && (!invert || pass)
+    // Statistics do not prevent the standard printer from stopping
+    // on a binary match. Summary printers can still need the next row.
+    val stopOnBinary = !without && !o.has("count") && !o.has("count-matches") &&
+        (!o.has("stats") || (stop && !brief))
+    val unlimited = left < 0 && convert && stopOnBinary && !stop
+    val binaryStats = stop && convert && stopOnBinary && o.has("stats")
+    var early = (left > 0 || unlimited || stopAtGap || binaryStats) && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
+        (!pass || stopAtGap) && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
     var complete = 0
     var trailing = 0
-    val invert = o.has("invert-match")
+    var stopPending = false
     val crlf = !nul && o.has("crlf")
     var data: MutableList<UByte> = mutableListOf()
     var start = 0
@@ -127,7 +157,7 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
             base = start
         } else if (plain.enabled && plain.nul >= 0 && plain.nul < blockEnd && binaryRow < 0) binaryRow = complete
         val prior = complete
-        var matched = trailing > 0
+        var matched = trailing > 0 || pass
         while (pos < blockEnd) {
             val end = pos
             pos = pos+1
@@ -137,12 +167,12 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
             complete = complete+1
             var selected = false
             if (left != 0 && (!plain.enabled || binaryRow >= 0)) {
-                val stop = if (crlf && end > start && data[end-1] == 13u) end-1 else end
-                if (stdinMatches(data,start,stop,utf8,raw,o,pats) != invert) {
+                val lineEnd = if (crlf && end > start && data[end-1] == 13u) end-1 else end
+                if (stdinMatches(data,start,lineEnd,utf8,raw,o,pats) != invert) {
                     if (quiet) return Ok(SearchInput.Quiet(true))
                     matched = true
                     selected = true
-                    if (!unlimited) left = left-1
+                    if (left > 0) left = left-1
                 }
             }
             start = pos
@@ -157,8 +187,15 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
                 while (data[base].toInt() != delim && !(convert && data[base] == 0u)) { base = base+1 }
                 base = base+1
             }
-            if (selected) trailing = after
-            else if (trailing > 0) trailing = trailing-1
+            if (selected) {
+                trailing = after
+                // The slow matcher tests exhaustion on its next record.
+                if (stopAtGap && !first && (pass || stopPending)) trailing = 1
+                stopPending = stopAtGap
+            } else if (stopPending) {
+                left = 0
+                trailing = 0
+            } else if (trailing > 0) trailing = trailing-1
             if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) break
         }
         if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) {

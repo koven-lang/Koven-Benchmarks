@@ -1,7 +1,9 @@
 """Compare inherited stdin, read-ahead and early exits with the ripgrep CLI."""
 from itertools import permutations
+import gzip
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -46,6 +48,76 @@ def file_cases():
                   '-m2 -A2 -c --passthru', '-m2 -A2 -c --stop-on-nonmatch'):
         yield flags + ' x -', b'x\nx\ny\nxx\nx\n' + b'q'*8200, 0
     yield '-m2 -A2 -c ^x$ -', b'x\nq\0x\nq\nx\nx\n', 0
+    # Stop after presenting the first unselected row, even when -m
+    # shadowed another hit. It is context, never an extra match.
+    for flags in ('-m1 -A1 -n', '-m1 -C3 -on', '-m1 -A2 --count-matches',
+                  '-m1 --passthru -n', '-m3 -A2 -n', '-A2 -n', '-c'):
+        yield '--stop-on-nonmatch ' + flags + ' x -', b'pre\nx\nxx\ny\nx\n' + b'q'*8200, 4
+    yield '--stop-on-nonmatch --null-data -A2 -n x -', b'x\0y\0x\0' + b'q'*8200, 0
+    yield '--stop-on-nonmatch --crlf -m1 -A1 -n x -', b'x\r\nx\r\nx\r\n', 0
+    # Inverted searches can scan an entire group before switching to
+    # single records. Do not stop their read-ahead at the first gap.
+    yield '--stop-on-nonmatch -m1 -A3 -vc x -', b'x\nx\nq\nx\n' + b'z'*10000, 0
+    # The standard printer stops at a binary match, before delivering
+    # another context row. Check search offsets as well as read-ahead.
+    for path in ('input', '-'):
+        for flags in ('-m1 -A1', '-m2', '--passthru', '-c', '-l', '-q',
+                      '--count-matches', '--files-without-match', '--text'):
+            yield f'--stop-on-nonmatch --stats {flags} x {path}', b'\0x\ny\n', 0
+    yield '--stop-on-nonmatch --stats -m1 -A1 x -', b'pre\n\0x\ny\n' + b'z'*9000, 4
+    yield '--stop-on-nonmatch --stats -n x -', b'pre\nxx\nx\n\0y\n', 4
+    # An explicit file also delivers the first three bytes before a
+    # later NUL. A stripped BOM consumes this probe by itself.
+    for flags in ('-m1', '-m1 -A1', '--passthru'):
+        for bom in (b'', b'\xef\xbb\xbf'):
+            yield f'--stop-on-nonmatch --stats {flags} x input', bom + b'xx\nx\n\0y\n', 0
+    # A previously printed passthru row does not imply that the
+    # first binary match has already been counted.
+    for path in ('input', '-'):
+        yield f'--stop-on-nonmatch --passthru x {path}', b'yy\nx\ny\n\0', 0
+    # The fast inverted search first finds the end of a group, but
+    # the standard binary printer accepts just its first selected row.
+    for path in ('input', '-'):
+        yield f'--stop-on-nonmatch --passthru x {path}', b'y\nx\0', 0
+        for payload in (b'x\nz\ny\0', b'x\nz\nx\ny\0', b'x\nz\ny\0tail', b'\0x\n', b'y\0x\n'):
+            yield f'--stop-on-nonmatch --stats -v -n x {path}', payload, 0
+        for flags in ('-m1 -A1', '--passthru', '-c'):
+            yield f'--stop-on-nonmatch --stats -v {flags} x {path}', b'x\nz\ny\0', 0
+    yield '--stop-on-nonmatch --stats -v -n x -', b'pre\nx\nz\ny\0' + b'z'*9000, 4
+    # A binary inverted group cannot extend into the next decoder
+    # block. A complete probe row frees space unless context retains it.
+    for flags in ('', '-m1', '-A1'):
+        yield f'--stop-on-nonmatch --stats -v {flags} x input', b'xxx\ny\0' + b'y'*65535 + b'\n', 0
+    for head, limit, flags in ((b'xxx\ny\0', 65536, ''), (b'x\ny\0', 65538, ''),
+                               (b'xx\ny\0', 65539, ''), (b'xx\ny\0', 65536, '-A1'),
+                               (b'\xef\xbb\xbfxxx\ny\0', 65539, ''),
+                               (b'xxx\ny\0', 8195, '-E utf-8')):
+        for end in (limit, limit+1):
+            payload = head + b'y'*(end-len(head)-1) + b'\n'
+            yield f'--stop-on-nonmatch --stats -v -m1 {flags} x input', payload, 0
+    # The decoder can deliver the initial three bytes separately
+    # even when a byte limit or -z disables early stdin termination.
+    for option, path in (('--max-bytes 64', '-'), ('-z', '-'), ('-z', 'input')):
+        for payload in (b'y\0z\nz\n', b'\0\nx\n'):
+            yield f'--stop-on-nonmatch --stats -v -m1 {option} x {path}', payload, 0
+    for encoding in ('utf-16-le', 'utf-16-be'):
+        for path in ('input', '-'):
+            yield f'--stop-on-nonmatch --stats -v -m1 x {path}', '\ufeffy\nx\nz\0'.encode(encoding), 0
+    # The initial block is taken from decompressed data, never the gzip header.
+    for encoding in ('utf-8', 'utf-8-sig', 'utf-16-le', 'utf-16-be'):
+        bom = '\ufeff' if encoding.startswith('utf-16') else ''
+        payload = gzip.compress((bom + 'y\0z\nz\n').encode(encoding), mtime=0)
+        yield '--stop-on-nonmatch --stats -v -m1 -z x input.gz', payload, 0
+    for option, path in (('--max-bytes 8', '-'), ('-z', '-'), ('-z', 'input'), ('', '-')):
+        yield f'--stop-on-nonmatch --stats -v -m1 -E utf8 {option} x {path}', b'\0\x80\n', 0
+    # A split scalar contributes nothing to the first decoded block.
+    # A preceding malformed byte already contributed a replacement.
+    for lead in (b'y\0', b'\x80\0'):
+        payload = lead + 'é\n'.encode()
+        yield '--stop-on-nonmatch --stats -v -m1 -E utf8 x input', payload, 0
+        yield '--stop-on-nonmatch --stats -v -m1 -E utf8 --max-bytes 8 x -', payload, 0
+        yield '--stop-on-nonmatch --stats -v -m1 -E utf8 -z x input.gz', gzip.compress(payload, mtime=0), 0
+    yield '--stop-on-nonmatch --stats -v -m1 x input', b'\xef\xbb\xbf\0\nx\n', 0
     # Synthetic separators and summary lines use CRLF. Preserve actual
     # LF input, explicit NUL output and the binary notice's final LF.
     for flags in ('-c', '-l', '-l0', '-cH0', '-H --heading', '-H0 --heading', '-B1', '-B1 --context-separator=:'):
@@ -194,6 +266,25 @@ def pipe_cases():
     yield '-m1 -A1 hit -', b'hit\n', b'other\n', True
     yield '-m2 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
     yield '-m2 -A1 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
+    # Keep reading until the stop row is complete, but do not wait
+    # for another context row or for EOF.
+    yield '--stop-on-nonmatch -m1 -A1 -n x -', b'x\nx', b'\n', True
+    yield '--stop-on-nonmatch -m1 -A3 -n x -', b'x\nx', b'\n', True
+    yield '--stop-on-nonmatch -m1 --passthru -n x -', b'x\ny', b'\n', True
+    yield '--stop-on-nonmatch -A2 -n x -', b'x\nx\n', b'y\n', True
+    yield '--stop-on-nonmatch -c x -', b'y\nx\n', b'y\n', True
+    yield '--stop-on-nonmatch -n x -', b'x\nx\n', b'y', False
+    # A single hit can exit immediately on the fast path. The second
+    # hit reaches the slow path, which needs one more complete record.
+    yield '--stop-on-nonmatch -m1 -n x -', b'xx', b'\n', True
+    yield '--stop-on-nonmatch -m2 -n x -', b'x\nx\n', b'y\n', True
+    # Binary matches terminate only the standard printer. Summary
+    # printers and --text must wait for the next complete record.
+    for flags in ('-m1 -A1', '-m2', '--passthru'):
+        yield f'--stop-on-nonmatch --stats {flags} x -', b'', b'\0x\n', True
+    for flags in ('-c', '-l', '-q', '--count-matches', '--files-without-match', '--text'):
+        yield f'--stop-on-nonmatch --stats {flags} x -', b'\0x\n', b'y\n', True
+    yield '--stop-on-nonmatch --stats -v -n x -', b'x\nz', b'\ny\0', True
     # One write hides q as binary context. In two writes the same q has
     # already been delivered before the NUL arrives.
     yield '-m2 -A2 ^x$ -', b'', b'x\nq\nqq\0', True
@@ -229,6 +320,17 @@ def pipe_cases():
     yield '-m1 hit -', b'other\n', b'no\n', False
 
 
+def search_output(args, data):
+    if '--stats' not in args:
+        return data
+    # Retain the records, match counts and logical search position.
+    # The elapsed time and other summary fields are outside this check.
+    stats = re.search(rb'(?ms)\A(.*?^\d+ matched lines\n).*?^(\d+ bytes searched)\n', data)
+    if not stats:
+        raise ValueError(('missing search statistics', args, data))
+    return stats.groups()
+
+
 def via_pipe(command, prefix, last, root):
     with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, bufsize=0) as proc:
@@ -250,7 +352,7 @@ def via_pipe(command, prefix, last, root):
             except subprocess.TimeoutExpired:
                 pass
             out, err = proc.communicate(timeout=3)
-            return early, proc.returncode, out, err
+            return early, proc.returncode, search_output(command, out), err
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -284,11 +386,12 @@ def check(candidate, reference, root):
     for args, data, pos in file_cases():
         results = []
         for app in (reference, candidate):
-            (root/'input').write_bytes(data)
-            with (root/'input').open('rb', buffering=0) as source:
+            input_path = root/('input.gz' if args.endswith(' input.gz') else 'input')
+            input_path.write_bytes(data)
+            with input_path.open('rb', buffering=0) as source:
                 source.seek(pos)
                 p = subprocess.run([app, *args.split()], cwd=root, stdin=source, capture_output=True, timeout=3)
-                results.append((p.returncode, p.stdout, p.stderr, source.tell()))
+                results.append((p.returncode, search_output(args.split(), p.stdout), p.stderr, source.tell()))
         want, got = results
         if args in invalid:
             if want[:2] != (2, b'') or b'flag ' not in want[2] or want[3] != pos:
@@ -312,8 +415,8 @@ def check(candidate, reference, root):
             pipes += 1
         else:
             print('pipe', args, repr(prefix)[:120], last, want, got)
-    print('rg stdin controls', controls, '/ 2 files', files, '/ 249 pipes', pipes, '/ 98')
-    return int(controls != 2 or files != 249 or pipes != 98)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 346 pipes', pipes, '/ 116')
+    return int(controls != 2 or files != 346 or pipes != 116)
 
 
 if __name__ == '__main__':

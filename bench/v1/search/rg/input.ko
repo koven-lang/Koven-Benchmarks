@@ -74,7 +74,11 @@ fun japanese(a: Array<UByte>, shift: Boolean): String {
 
 // Explicit UTF-8 replaces a maximal ill-formed prefix with one replacement
 // character. Auto and none keep the input bytes for output and offsets.
-fun utf8Text(a: Array<UByte>, start: Int): String {
+fun utf8Text(a: Array<UByte>, start: Int): String = utf8Block(a,start,true)
+
+// A decoder probe is not EOF. Count invalid prefixes already rejected,
+// but wait for the next block to complete a valid prefix.
+fun utf8Block(a: Array<UByte>, start: Int, eof: Boolean): String {
     val text = buildString { b ->
         var i = start
         while (i < a.size) {
@@ -84,15 +88,19 @@ fun utf8Text(a: Array<UByte>, start: Int): String {
                 i = i+width(c)
                 continue
             }
-            b.append(Char(65533))
             val x = a[i].toInt()
             i = i+1
-            if (x < 224 || x > 244 || i == a.size) continue
-            val y = a[i].toInt()
-            if (y < 128 || y >= 192 || (x == 224 && y < 160) || (x == 237 && y >= 160) ||
-                (x == 240 && y < 144) || (x == 244 && y >= 144)) continue
-            i = i+1
-            if (x >= 240 && i < a.size && a[i] >= 128u && a[i] < 192u) i = i+1
+            if (!eof && i == a.size && x >= 194 && x <= 244) break
+            if (x >= 224 && x <= 244 && i < a.size) {
+                val y = a[i].toInt()
+                if (y >= 128 && y < 192 && !(x == 224 && y < 160) && !(x == 237 && y >= 160) &&
+                    !(x == 240 && y < 144) && !(x == 244 && y >= 144)) {
+                    i = i+1
+                    if (x >= 240 && i < a.size && a[i] >= 128u && a[i] < 192u) i = i+1
+                    if (!eof && i == a.size) break
+                }
+            }
+            b.append(Char(65533))
         }
     }
     return literalBytes(text)
@@ -119,7 +127,10 @@ fun decodeInput(a: Array<UByte>, encoding: String): String {
     return s
 }
 
-fun inputText(a: Array<UByte>, o: Config): String {
+fun inputText(a: Array<UByte>, o: Config, inout initial: Int): String {
+    // Detect the decoder's initial block after decompression, before
+    // decoding removes a BOM or replaces invalid UTF-8 bytes.
+    if (o.has("stop-on-nonmatch")) initial = fileProbeBytes(a,o)
     val limit = o.num("max-bytes",67108864)
     val encoding = o.get("encoding","auto")
     if (limit >= a.size) return decodeInput(a,encoding)
@@ -195,16 +206,16 @@ fun binaryMessage(name: String, bin: Binary): Unit {
     output(prefix + reason + " (found \"\\0\" byte around offset ${bin.offset})\n")
 }
 
-fun inputFile(a: Array<UByte>, path: String, o: Config): String {
+fun inputFile(a: Array<UByte>, path: String, o: Config, inout initial: Int): String {
     if (o.has("search-zip") && (path.endsWith(".Z") || (a.size >= 2 && unit16(a,0,false) == 8093))) {
         val data = unlzw(a)
-        return inputText(data,o)
+        return inputText(data,o,&initial)
     }
     if (o.has("search-zip") && (path.endsWith(".gz") || (a.size >= 2 && unit16(a,0,false) == 8075))) {
         val data = gunzip(a)
-        return inputText(data,o)
+        return inputText(data,o,&initial)
     }
-    return inputText(a,o)
+    return inputText(a,o,&initial)
 }
 
 fun beforeBinary(text: String, stop: Int): String {
