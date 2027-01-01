@@ -159,12 +159,14 @@ python3 -B "$p/level_overlap.py" "$work/level/level_ref" "$work/level/snapshot" 
 流对照要求两份目录都含 `tsort`、`countwords`，上游提供 `sbase/tsort`、`bin/countwords`。
 隐式报价和重复打开文件的对照要求三方都有 `ledger` 和 `goawk`。每组 Ledger 检查 64 笔原始秒价及显示列，或等量的价格表达式，包括换算、超大单价和固定成本，另验 300 次打开、写入和关闭的中间值和最终文件内容。结果不符的旧版不计时。
 `--awk-read` 只需 `bin/goawk` 及两份同名复写可执行文件 `goawk`。复跑本批取 `9dc3ff6f1` 和当前源，编译入口见下方 GoAWK 一节。首条退出只报时间和内存。
+`--direct` 使用同一编译器构建的两份 jq、goawk、ledger。旧源为 `8a6826f98`，上游三份同名程序在 `UP/bin`。两版各用独立目录，保存源码与编译器提交号，结果目录必须尚未创建。先校验组合个数、正则匹配数和指定日期的报价，再做六组等输出对照。
 矩阵对照使用 clang、`plb2` 1181b3b8 和 `bin/matmul`，直接构建当前源码。
 
 ```sh
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/streams" --streams
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices" --prices
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/awk-read" --awk-read
+python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/direct" --direct
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
 
@@ -240,7 +242,7 @@ python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/ti
 
 以普通用户运行。文件用例只在临时目录内比较，刻意制造写入失败和软链别名。
 `awk_stream_checks.py` 分别要求原生和文件转接的 375 个结果与上游完全相同。
-输入对照 237 项。FIFO 与改名 49 项用命名管道握手，三方逐项核对退出、输出、路径与文件内容。原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
+输入及动态 CSV 模式对照 268 项。FIFO 与改名 49 项用命名管道握手，三方逐项核对退出、输出、路径与文件内容。原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
 
 ```sh
 entry=goawk.run
@@ -252,6 +254,13 @@ done
 python3 -B "$p/awk_fifo_checks.py" "$p" "$UP/bin/goawk" "$work/goawk" "$work/fifo.json"
 "$CLI" build --project "$p/text/project.toml" --entry cron.run -o "$work/cron"
 python3 -B "$p/cron_field_checks.py" "$UP/bin/cronexpr" "$work/cron" "$work/cron.json"
+```
+
+单独重放循环赋值和报价查找时，使用同一份上游目录。
+
+```sh
+python3 -B "$p/jq_loop_checks.py" "$UP/bin/jq" "$CURRENT/jq" "$work/jq-loops.json"
+python3 -B "$p/ledger_context_checks.py" --prices "$UP/bin/ledger" "$CURRENT/ledger" "$work/ledger-quotes.json"
 ```
 
 ## xsv 分区对照

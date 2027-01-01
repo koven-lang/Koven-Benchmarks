@@ -132,6 +132,23 @@ def period_workloads():
         yield "awk-" + name, "goawk", ['{ print match($1,$2), RLENGTH }', name + ".txt"], data
 
 
+def direct_workloads():
+    # Inputs target the direct loop assignments, regex back-edges and
+    # iteration over a mutable parameter. Keep an ordinary regex as control.
+    for key, expr in (("combinations", "[combinations] | length"),
+                      ("fields", "[{a:.[],b:.[]}] | length"),
+                      ("function", "def pair($x;$y): [$x,$y]; [pair(.[];.[])] | length")):
+        values = [[0, 1]]*8 if key == "combinations" else list(range(16))
+        yield key, "jq", ["-c", expr, "input-"+key], (json.dumps(values)+"\n").encode()*4
+    for key, pattern in (("many", "a+b*c+"), ("literal", "abc")):
+        script = ('BEGIN {for(i=1;i<=120;i++){s=s "a"; re="^" s "'+pattern+
+                  '"; n+=(s "abc" ~ re)};print n}')
+        yield key, "goawk", [script, "empty"], b""
+    prices = [f"set_commodity_price(1 XYZ, [2024/04/{i:02d}], ${i+10})" for i in range(1, 21)]
+    expr = "; ".join(prices+["commodity_price(1 XYZ, [2024/04/19])"])
+    yield "quotes", "ledger", ["--args-only", "--columns=80", "eval", expr, "-f", "empty"], b""
+
+
 def awk_read_workloads():
     # Keep the redirected old interpreter within the normal timeout.
     # Each complete scan crosses two 64 KiB boundaries.
@@ -276,7 +293,7 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
                 metrics = run_metrics(rows)
                 if key == "reopen":
                     metrics["opens_per_second"] = 300000 / metrics["wall_ms"]["median"]
-                elif key != "awk-first":
+                elif key != "awk-first" and check["size"] > 0:
                     metrics["input_MB_s"] = check["size"] / (1000 * metrics["wall_ms"]["median"])
                 stats[key][side] = metrics
                 continue
@@ -288,10 +305,12 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
     return dict(stats=stats, samples=samples)
 
 
-def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False, awk_read=False):
+def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False, awk_read=False, direct=False):
     sys.path.insert(0, str(replay))
-    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices or awk_read)
-    if awk_read:
+    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices or awk_read or direct)
+    if direct:
+        tools, workloads = ("jq", "goawk", "ledger"), direct_workloads()
+    elif awk_read:
         tools, workloads = ("goawk",), awk_read_workloads()
     elif ledger_prices:
         tools, workloads = ("ledger",), ledger_price_workloads()
@@ -330,10 +349,15 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     commands, expected, checks = prepare(root, bins, workloads)
     if ledger_prices and len(checks) != 6:
         raise ValueError("incomplete Ledger price inventory")
+    if direct:
+        outputs = dict.fromkeys(("combinations", "fields", "function"), b"256\n"*4)
+        outputs.update(many=b"120\n", literal=b"120\n", quotes=b"$29\n")
+        if {k: v[1] for k, v in expected.items()} != outputs:
+            raise ValueError("unexpected direct workload counts or price")
     if awk_read and {k: v[1] for k, v in expected.items()} != {
             "awk-first": b"4096\n", "awk-main": b"32 131072\n", "awk-getline": b"32 131072\n"}:
         raise ValueError("unexpected GoAWK record count or byte total")
-    if (gnu_wc or streams or ledger_prices or awk_read) and not all(c["valid"] == list(bins) for c in checks.values()):
+    if (gnu_wc or streams or ledger_prices or awk_read or direct) and not all(c["valid"] == list(bins) for c in checks.values()):
         raise ValueError("these workloads require all three outputs to match")
     save(root/'checks.json', dict(hashes=hashes, os=platform.system(), release=platform.release(),
                                    arch=platform.machine(), python=platform.python_version(), checks=checks))
@@ -365,8 +389,9 @@ if __name__ == '__main__':
     groups.add_argument("--terminal", action="store_true", help="measure Ledger valuation and cutoff")
     groups.add_argument("--period", action="store_true", help="measure Ledger periods and GoAWK patterns")
     groups.add_argument("--ledger-prices", action="store_true", help="require three matching Ledger price implementations")
+    groups.add_argument("--direct", action="store_true", help="measure jq, GoAWK and Ledger lowering workarounds")
     groups.add_argument("--awk-read", action="store_true", help="compare main and redirected file reads")
     groups.add_argument("--prices", action="store_true", help="measure Ledger implicit prices and GoAWK file reopens")
     args = parser.parse_args()
     main(args.replay.resolve(), args.upstream.resolve(), args.previous.resolve(),
-         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices, args.awk_read)
+         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices, args.awk_read, args.direct)
