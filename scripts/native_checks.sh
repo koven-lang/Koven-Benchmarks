@@ -54,6 +54,20 @@ queue)
         python3 -B "$d/wal/$name.py" "$CLI" "$WORK" "$WORK/$name"
         cp "$WORK/$name/receipt.json" "$EVIDENCE/$name.json"
     done
+    "$CLI" build --project "$p/network/project.toml" --entry server.deadlineBatch -o "$WORK/deadlines"
+    {
+        "$WORK/deadlines"
+        for mode in small ready equal spread; do
+            "$WORK/deadlines" "$mode"
+        done
+    } | tee "$EVIDENCE/deadlines.txt"
+    diff -u <(printf '%s\n' 'deadlines ok' '64 0 64' '8192 0 0' '8192 0 8192' '8192 8192 8192') "$EVIDENCE/deadlines.txt"
+    python3 -B "$p/queue_deadline_checks.py" "$up/beanstalkd/beanstalkd" "$WORK/crash/server" | tee "$EVIDENCE/queue-clients.txt"
+    pattern='^(delayed_to_ready|peek_delayed|kickjob_delayed|reserve_job_delayed|touch_not_found|reserve_ttr_deadline_soon|reserve_job_ttr_deadline_soon|reserve_with_timeout_2conns|reserve_job_ready|quit_releases_job|close_releases_job|binlog_bury|binlog_read|peek_buried_kick|ttr_small|delete_reserved_by_other)$'
+    mkdir "$WORK/queue-tests"
+    CC=clang USE_SYSTEMD=no CFLAGS=-std=gnu17 python3 -B "$p/queue_cases.py" "$WORK" "$pattern" \
+        --compiler "$CLI" --out "$WORK/queue-tests" | tee "$EVIDENCE/queue-tests.txt"
+    cp "$WORK"/queue-tests/queue-suite-*/comparison.json "$EVIDENCE/queue-tests.json"
     ;;
 terminal)
     checkout kilo https://github.com/antirez/kilo.git 323d93b29bd89a2cb446de90c4ed4fea1764176e
@@ -177,7 +191,7 @@ goawk|cron|countwords|bbolt)
         go build -o "$up/bin/countwords" "$up/countwords/simple.go"
         "$CLI" build --project "$p/text/project.toml" --entry countwords.run -o "$WORK/countwords"
         sha256sum "$up/bin/countwords" "$WORK/countwords" > "$EVIDENCE/countwords.sha256"
-        python3 -B "$p/countwords_checks.py" "$WORK/countwords" "$up" --limits --corpus --memory | tee "$EVIDENCE/countwords.txt"
+        python3 -B "$p/countwords_checks.py" "$WORK/countwords" "$up" --limits --corpus --memory --nonblocking | tee "$EVIDENCE/countwords.txt"
         exit 0
     fi
     bash "$p/upstream.sh" "$1-cli"

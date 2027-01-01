@@ -36,17 +36,17 @@
 ### 01 算法
 
 - [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、同版 Linux 52/52。[键定义及混合键](coverage.md#sort-键定义及混合键)分别为 84/84、16/110，同版 Linux 为 84/84 和 110/110。
-- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 56/56，另两条链接循环诊断不同。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。[图构造](coverage.md#tsort-的图构造) 16 组双入口通过，[分块输入](coverage.md#tsort-的输入与读错优先级)新增 19 项。仍需区分非阻塞读错原因。
+- [ ] [tsort](tsort_graph_checks.py)　[路径两入口各 63/63](coverage.md#主干文件错误与等待输入)。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。[图构造](coverage.md#tsort-的图构造) 16 组双入口通过，[分块输入](coverage.md#tsort-的输入与读错优先级)新增 19 项。非阻塞读错已区分，继续检查写入失败。
 
 ### 02 数据结构
 
-- [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)在 macOS ARM64 上原有六处差异均已消除。同输入阻塞管道 5/5、非阻塞管道 0/5，继续核对原生 Linux 和读错。
-- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。同进程对照证实已确认记录的单字节损坏可得到完全相同的镜像。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。[旧段回收与孤立短记录](coverage.md#wal-短记录和旧段回收)另验 3 组合法恢复与 19 组拒绝。继续检查物理断电及段回收空间。
+- [ ] [countwords](countwords_checks.py)　十倍语料 32,187 行匹配，同频组可换序。[流式边界](coverage.md#countwords-词长与描述符)在 macOS ARM64 上原有六处差异均已消除。同输入阻塞管道 5/5、[非阻塞管道 5/5](coverage.md#主干文件错误与等待输入)，继续核对原生 Linux 和读错。
+- [ ] [beanstalkd](../drivers/wal/crash.py)　[进程中断](coverage.md#队列日志的进程中断与恢复) 28 组，v5/v7 交叉重启 6 组。5 个未发布记录场景中 Koven 拒绝启动，原版恢复旧状态。同进程对照证实已确认记录的单字节损坏可得到完全相同的镜像。原始日志测试双方 8/9，引号适配另计。[六条重启链](coverage.md#wal-多代恢复与删除记录)与 9 条损坏拒绝通过。原生 Linux 已复测。[旧段回收与孤立短记录](coverage.md#wal-短记录和旧段回收)另验 3 组合法恢复与 19 组拒绝。[任务到期与连接轮转](coverage.md#到期任务与队列连接)已核对，继续检查物理断电及段回收空间。
 
 ### 03 POSIX
 
 - [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[环境与文件描述符](coverage.md#标准输入和环境变量直读)在 macOS 上直接 52/52、命令 244/244。[流式统计](coverage.md#wc-分块统计)另验 21 个边界和一个超长单词。[只输出总计](coverage.md#同机内存对照)时跳过逐文件报表行。继续核对整页偏移、Unicode 列宽和文件名列表上限。
-- [ ] [cat](cat_checks.py)　基础 104/104、[严格路径](coverage.md#cat-路径前缀) 72/72、[大文件与部分写入](cat_large.py) 7/7。分块读取已覆盖 64 MiB 以上的管道和文件。继续核对非阻塞读错、循环链接和超长目标的诊断。
+- [ ] [cat](cat_checks.py)　基础 104/104、[严格路径](coverage.md#主干文件错误与等待输入) 86/86、[大文件与部分写入](cat_large.py) 7/7。分块读取已覆盖 64 MiB 以上的管道和文件。继续核对只读标准输出和已满管道的诊断。
 
 ### 04 线程
 
@@ -55,13 +55,13 @@
 
 ### 05 文本
 
-- [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。[软链目标内部的路径错误](coverage.md#minigrep-软链目标)仍有 2 项差异，待标准库区分 ENOTDIR 与 ENOENT 后复测。
+- [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。[路径 28/28](coverage.md#主干文件错误与等待输入)，另有循环链接与超长名称的宿主错误编号待补。
 - [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。[标准输入](rg_stdin_checks.py)覆盖预定位、短读、参数错误和匹配后退出，[349/349](coverage.md#rg-计数与跨文件分隔符)，路径扩展至 105/105。另见[预读与解码块边界](coverage.md#rg-预读与解码块边界)。补非 UTF-8 路径、预处理子进程及大输入。
 
 ### 06 序列化
 
 - [ ] [xsv](../drivers/xsv/run.sh)　连接 1,014、展开 238、切片 44 和统计 250 项已核对。[原生文件处理](coverage.md#xsv-原生目录和索引) 88/88、索引与错误 51/51、上游分区与拆分 18/18。分块另验 28/28，分区写入保护 14/14。[原地更新写入器](coverage.md#五个程序的定向回放)已复验别名顺序与失败保护。下一步对照超长文件名、循环链接和部分写入诊断，检查超出整表上限的输入。
-- [ ] [jq](../drivers/jq_files.sh)　各宿主排序 6,267/6,267。[标准输入及程序名](coverage.md#jq-连续输入和程序名)本机 40/40，字节边界 54/54。[v0.109 原生调用名](coverage.md#调用名与读取边界) 96/96，已移除程序名转接。[模块与相邻定义](coverage.md#jq-模块查找与相邻定义)原测 20/20、定义 39/39，路径 80/84。[用户配置与输入时机](coverage.md#jq-原生配置与输入时机) 71/71，[用户配置与输入时机](coverage.md#jq-原生配置与输入时机) 71/71，仍需处理模块链接后的实际目录。[分块行号](coverage.md#jq-分块行号)本机 94/94。[多输入错误](coverage.md#jq-多输入错误与输出顺序)原 348 项，现扩展到 [585 项](jq_error_checks.py)。[循环与插值](jq_loop_checks.py) 50/50。[值与过滤器绑定](jq_parameter_checks.py)本机 48/48。[多参数、插值与消费顺序](coverage.md#jq-多结果参数与按需读取)跨组去重后 926/926，含前述词法绑定。继续检查嵌套更新路径、递归过滤器、特殊错误和 Linux 差异。
+- [ ] [jq](../drivers/jq_files.sh)　各宿主排序 6,267/6,267。[标准输入及程序名](coverage.md#jq-连续输入和程序名)本机 40/40，字节边界 54/54。[v0.109 原生调用名](coverage.md#调用名与读取边界) 96/96，已移除程序名转接。[模块与相邻定义](coverage.md#jq-模块查找与相邻定义)原测 20/20、定义 39/39，路径 80/84。[用户配置与输入时机](coverage.md#jq-原生配置与输入时机) 71/71，仍需处理模块链接后的实际目录。[分块行号](coverage.md#jq-分块行号)本机 94/94。[多输入错误](coverage.md#jq-多输入错误与输出顺序)原 348 项，现扩展到 [585 项](jq_error_checks.py)。[循环与插值](jq_loop_checks.py) 50/50。[值与过滤器绑定](jq_parameter_checks.py)本机 48/48。[多参数、插值与消费顺序](coverage.md#jq-多结果参数与按需读取)早期去重后 926/926。最新[解构与重试](coverage.md#jq-解构与重试)含 224 项参数验证，待核对开放管道。继续检查嵌套更新路径、递归过滤器、特殊错误和 Linux 差异。
 
 ### 07 密码学
 
@@ -100,7 +100,7 @@
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。[交易备注与默认标签](ledger_parent_note_checks.py) 205/205，含 30 项上游回读。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水序号和金额](coverage.md#ledger-流水序号和金额) 630/630，其中上游原例 142 条。[日期与元数据](coverage.md#ledger-自动分录与元数据) 159/159 和 174/174，去重后上游 329 条，另验 478 条派生与 23 条匿名保护。继续检查自定义函数作用域、字符串累计、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。 [绘图和报价](coverage.md#ledger-绘图和隐含市价)分别为 605/605 和 223/223。[回溯重估与窗口](coverage.md#ledger-回溯重估与交易窗口) 428/428，扩展到[跨币种成交及过滤](coverage.md#ledger-同日成交与隐藏重估) 999/999，[虚拟分录](ledger_virtual_checks.py) 885/885。[周期账户字段](coverage.md#ledger-周期账户查询) 655/655。[混币抵销与首次报价](coverage.md#ledger-混币抵销与首次报价)扩展至 1,119/1,119。继续处理跨报价平仓、复杂表达式与超范围金额。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。[交易备注与默认标签](ledger_parent_note_checks.py) 205/205，含 30 项上游回读。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水序号和金额](coverage.md#ledger-流水序号和金额) 630/630，其中上游原例 142 条。[日期与元数据](coverage.md#ledger-自动分录与元数据) 159/159 和 174/174，去重后上游 329 条，另验 478 条派生与 23 条匿名保护。继续检查自定义函数作用域、字符串累计、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。 [绘图和报价](coverage.md#ledger-绘图和隐含市价)分别为 605/605 和 223/223。[回溯重估与窗口](coverage.md#ledger-回溯重估与交易窗口) 428/428，扩展到[跨币种成交及过滤](coverage.md#ledger-同日成交与隐藏重估) 999/999，[虚拟分录](ledger_virtual_checks.py) 885/885。[周期账户字段](coverage.md#ledger-周期账户查询) 655/655。[混币抵销与首次报价](coverage.md#ledger-混币抵销与首次报价)扩展至 1,119/1,119。[平仓与金额范围](coverage.md#ledger-平仓与金额范围)扩至 1,173/1,173。继续处理固定总价尾数、复杂表达式与超范围金额。
 - [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前
