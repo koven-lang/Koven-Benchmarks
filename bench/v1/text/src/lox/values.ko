@@ -14,8 +14,6 @@ fun nil(): Value = Value(0,0.0,0,0,0,0,0,0)
 fun bool(b: Boolean): Value = Value(1,0.0,if (b) 1 else 0,0,0,0,0,0)
 fun numeric(n: Double): Value = Value(2,n,0,0,0,0,0,0)
 fun truth(v: Value): Boolean = v.tag != 0 && (v.tag != 1 || v.id != 0)
-fun stringAt(list: MutableList<String>, i: Int): String = list[i].clone()
-fun parentAt(parents: MutableList<Int>, i: Int): Int = parents[i]
 fun classKey(id: Int): String = "class/${id}"
 fun property(id: Int, name: String): String = "prop/${id}/" + name
 fun binding(env: Int, name: String): String = "${env}/" + name
@@ -56,13 +54,10 @@ fun remember(inout scalars: MutableMap<Int,Value>, index: Int, value: Value): Un
     }
 }
 
-fun stringValue(vm: Machine, v: Value): String = stringAt(vm.strings,v.id)
-
-fun show(vm: Machine, tree: MutableList<Node>, value: Value): String {
+fun showNonString(tree: MutableList<Node>, value: Value): String {
     if (value.tag == 0) return "nil"
     if (value.tag == 1) return if (value.id == 0) "false" else "true"
     if (value.tag == 2) return general(value.n,6)
-    if (value.tag == 3) return stringValue(vm,value)
     if (value.tag == 4) return "<native fn>"
     val name = nameAt(tree,value.node)
     if (value.tag == 5) return "<fn " + name + ">"
@@ -70,14 +65,11 @@ fun show(vm: Machine, tree: MutableList<Node>, value: Value): String {
     return name
 }
 
-fun frameName(f: Frame): String = f.name.clone()
-
 fun trace(stack: MutableList<Frame>, line: Int): Unit {
     var at = line
     var i = stack.size-1
     while (i >= 0) {
-        val name = frameName(stack[i])
-        report("[line ${at}] in " + name + "()")
+        report("[line ${at}] in " + stack[i].name + "()")
         at = stack[i].line
         i = i-1
     }
@@ -99,12 +91,12 @@ fun slot(vm: Machine, store: MutableMap<String,Value>, name: String, line: Int):
             // VM stack. Alias only occupied slots, never stale object memory.
             if (vm.interrupted.size > 0) {
                 val index = vm.interrupted[key] ?: -1
-                if (index >= 0 && index < vm.active.size) return Ok(stringAt(vm.active,index))
+                if (index >= 0 && index < vm.active.size) return Ok(vm.active[index].clone())
             }
             return Ok(key)
         }
         if (id == 0) break
-        id = parentAt(vm.parents,id)
+        id = vm.parents[id]
     }
     return Err(runtime(vm,line,"Undefined variable '" + name + "'."))
 }
@@ -135,7 +127,7 @@ fun define(inout vm: Machine, inout store: MutableMap<String,Value>, name: Strin
 fun same(vm: Machine, left: Value, right: Value): Boolean {
     if (left.tag != right.tag) return false
     if (left.tag == 2) return left.n == right.n
-    if (left.tag == 3) return stringValue(vm,left) == stringValue(vm,right)
+    if (left.tag == 3) return vm.strings[left.id] == vm.strings[right.id]
     return left.id == right.id
 }
 
@@ -144,7 +136,7 @@ fun binary(inout vm: Machine, line: Int, op: String, left: Value, right: Value):
     if (op == "!=") return Ok(bool(!same(vm,left,right)))
     if (op == "+") {
         if (left.tag == 3 && right.tag == 3) {
-            val joined = stringValue(vm,left) + stringValue(vm,right)
+            val joined = vm.strings[left.id] + vm.strings[right.id]
             return Ok(vm.string(joined))
         }
         if (left.tag != 2 || right.tag != 2) return Err(runtime(vm,line,"Operands must be two numbers or two strings."))

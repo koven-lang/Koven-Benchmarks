@@ -306,7 +306,7 @@ fun scheduleBlock(block: Node, inout work: MutableList<Step>): Unit {
 
 fun unwind(inout vm: Machine, inout store: MutableMap<String,Value>, outer: Int, failed: Boolean): Unit {
     while (vm.env != outer) {
-        val parent = parentAt(vm.parents,vm.env)
+        val parent = vm.parents[vm.env]
         leave(&vm,&store,parent,false,failed)
     }
 }
@@ -379,7 +379,7 @@ fun execute(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Muta
     val op = node.kind.clone()
     if (op == "block") {
         if (step.finish) {
-            val parent = parentAt(vm.parents,vm.env)
+            val parent = vm.parents[vm.env]
             leave(&vm,&store,parent,false,false)
         } else {
             val outer = vm.env
@@ -414,11 +414,11 @@ fun execute(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Muta
     } else {
         val result = evaluate(&vm,&store,tree,node.a)?
         if (op == "print") {
-            val text = show(vm,tree,result)
-            if (vm.binary && result.tag == 3) {
-                val status = stdout.writeBytes(asBytes(text + "\n"))
+            if (result.tag != 3) println(showNonString(tree,result))
+            else if (vm.binary) {
+                val status = stdout.writeBytes(asBytes(vm.strings[result.id] + "\n"))
                 if (status is Err) return Err(74)
-            } else println(text)
+            } else println(vm.strings[result.id])
         } else if (op == "return") {
             vm.returned = result
             vm.returning = true
