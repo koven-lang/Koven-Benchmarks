@@ -7,6 +7,7 @@ import select
 import signal
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 
 from cat_checks import PREFIX
@@ -26,6 +27,158 @@ def limit_output():
     limit = len(PREFIX) + 65536
     resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+
+def self_append(candidate, work):
+    # sbase can feed its own writes back into the input. Test the safety
+    # invariant directly, under both a hard file limit and a timeout.
+    source = work / "same"
+    source.touch()
+    os.link(source, work / "hard")
+    (work / "soft").symlink_to(source.name)
+    original = bytes(range(251)) * 21
+    cases = [
+        (["same"], 0), (["hard"], 0), (["soft"], 0),
+        (["same", "hard", "soft"] * 3, 0),
+        ([], 511), (["-"], 511), (["/dev/stdin"], 511), (["/dev/fd/0"], 511),
+    ]
+    trials = [(args, offset, original) for args, offset in cases]
+    trials.extend((["same", "hard"] * 5, 0, original[:n]) for n in (1, 31, 1023, 1024, 1025))
+    for args, offset, data in trials:
+        source.write_bytes(data)
+        with source.open("rb") as inp, source.open("ab") as out:
+            inp.seek(offset)
+            p = subprocess.run(["cat", *args], executable=candidate, cwd=work, stdin=inp,
+                               stdout=out, stderr=subprocess.PIPE, timeout=5, preexec_fn=limit_output)
+        # A positive identity check refuses the alias. On Darwin the
+        # descriptor device can differ, so copy only the original extent.
+        if p.returncode == 1:
+            expected = data
+            error = b"".join(f"cat: read {'<stdin>' if name == '-' else name}: input file is output file\n".encode()
+                             for name in args or ["-"])
+        elif p.returncode == 0:
+            start = 0 if sys.platform != "darwin" and args and args[0].startswith("/") else offset
+            expected = data + data[start:] * (len(args) or 1)
+            error = b""
+        else:
+            raise ValueError(("self append status", args, p.returncode))
+        if source.read_bytes() != expected or p.stderr != error:
+            raise ValueError(("self append", args, source.stat().st_size, p.stderr[:120]))
+
+    # Equal length alone is not identity, even when a preceding operand
+    # grew stdout to exactly the size of the next input.
+    other = work / "different"
+    for prefix in (b"", original[:31]):
+        source.write_bytes(original)
+        other.write_bytes(prefix)
+        (work / "prefix").write_bytes(original[len(prefix):])
+        with other.open("ab") as out:
+            p = subprocess.run(["cat", "prefix", "same"], executable=candidate, cwd=work,
+                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE,
+                               timeout=5, preexec_fn=limit_output)
+        if p.returncode or p.stderr or other.read_bytes() != original * 2 or source.read_bytes() != original:
+            raise ValueError(("equal length", len(prefix), p.returncode, p.stderr[:120]))
+    print("self append", len(trials), "bounded and 2 equal-size controls passed")
+
+
+def short_limit():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (135, 135))
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+
+def append_during_copy(candidate, work):
+    source = work / "same"
+    # Concurrent appends can make sequential stat calls disagree.
+    for name in ("same", "hard", "-"):
+        source.write_bytes(b"x" * 3000)
+        with source.open("rb") as inp, source.open("ab") as out, source.open("ab") as writer:
+            with subprocess.Popen(["cat", name], executable=candidate, cwd=work, stdin=inp, stdout=out,
+                                  stderr=subprocess.PIPE, preexec_fn=limit_output) as proc:
+                try:
+                    for _ in range(1800):
+                        os.write(writer.fileno(), b"y")
+                    _, err = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        label = "<stdin>" if name == "-" else name
+        size = source.stat().st_size
+        refused = (1, f"cat: read {label}: input file is output file\n".encode(), 4800)
+        copied = proc.returncode == 0 and not err and 7800 <= size <= 9600
+        if (proc.returncode, err, size) != refused and not copied:
+            raise ValueError(("concurrent append", name, proc.returncode, size, err[:120]))
+    print("3 concurrent append checks bounded")
+
+
+def independent_growth(candidate, work):
+    # A changing input does not establish that stdout aliases it. Preserve
+    # at least the entire initial extent even if the input grows on read.
+    source = work / "same"
+    dest = work / "different"
+    data = b"x" * 6000
+    source.write_bytes(data)
+    with source.open("ab") as writer, dest.open("wb") as out:
+        with subprocess.Popen(["cat", "same"], executable=candidate, cwd=work, stdin=subprocess.DEVNULL,
+                              stdout=out, stderr=subprocess.PIPE, preexec_fn=limit_output) as proc:
+            try:
+                for _ in range(1800):
+                    os.write(writer.fileno(), b"y")
+                _, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    result = dest.read_bytes()
+    if proc.returncode or err or not result.startswith(data) or not source.read_bytes().startswith(result):
+        raise ValueError(("independent append", proc.returncode, len(result), err[:120]))
+
+
+def partial_offset(candidate, work):
+    # A separate input has the same size as stdout after 'prefix'. The
+    # first read must not shrink to the 31 bytes originally in stdout.
+    source = work / "same"
+    source.write_bytes(b"a" * 131)
+    dest = work / "different"
+    dest.write_bytes(b"x" * 31)
+    (work / "prefix").write_bytes(b"p" * 100)
+    with source.open("rb") as inp, dest.open("ab") as out:
+        p = subprocess.run(["cat", "prefix", "/dev/stdin"], executable=candidate, cwd=work,
+                           stdin=inp, stdout=out, stderr=subprocess.PIPE, timeout=5, preexec_fn=short_limit)
+        pos = inp.tell()
+    if (p.returncode != 1 or p.stderr != b"cat: write <stdout>: File too large\n" or
+            dest.read_bytes() != b"x" * 31 + b"p" * 100 + b"a" * 4 or
+            pos != (131 if sys.platform == "darwin" else 0)):
+        raise ValueError(("partial output offset", p.returncode, p.stderr, pos))
+
+
+def redirected_alias(candidate, work):
+    # Pause on stdin after the first copy and retarget the symlink.
+    # A saved pathname must not be treated as a stable file identity.
+    source = work / "same"
+    source.write_bytes(b"a"*31)
+    other = work / "different"
+    other.write_bytes(b"b"*211)
+    replacement = work / "new-link"
+    replacement.symlink_to(other.name)
+    args = ["soft", "-", "different"] + ["hard"]*12
+    with source.open("ab") as dest:
+        with subprocess.Popen(["cat", *args], executable=candidate, cwd=work, stdin=subprocess.PIPE,
+                              stdout=dest, stderr=subprocess.PIPE, preexec_fn=limit_output) as proc:
+            try:
+                # The first alias either contributed 31 bytes or was rejected.
+                deadline = time.monotonic()+5
+                while source.stat().st_size == 31 and not select.select([proc.stderr], [], [], .01)[0]:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("no first operand")
+                os.replace(replacement, work / "soft")
+                _, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    refused = b"cat: read soft: input file is output file\n" + b"cat: read hard: input file is output file\n"*12
+    expected = b"a"*62 + b"b"*211 + b"a"*(31*12)
+    if (proc.returncode, err, source.read_bytes()) not in (
+            (0, b"", expected), (1, refused, b"a"*31+b"b"*211)):
+        raise ValueError(("retargeted link", proc.returncode, source.stat().st_size, err[:70]))
 
 
 def short_read(exe, work, args):
@@ -66,6 +219,11 @@ def check(candidate, reference):
     os.environ["LC_ALL"] = "C"
     with TemporaryDirectory() as folder:
         work = Path(folder)
+        self_append(candidate, work)
+        append_during_copy(candidate, work)
+        independent_growth(candidate, work)
+        partial_offset(candidate, work)
+        redirected_alias(candidate, work)
         (work / "head").write_bytes(b"before\0")
         (work / "tail").write_bytes(b"after\xff")
         (work / "link").symlink_to("x"*257)

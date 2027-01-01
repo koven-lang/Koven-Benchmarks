@@ -22,14 +22,58 @@ fun missingReason(path: String): String {
     return "No such file or directory"
 }
 
+// Only regular stdout can feed writes back into a regular input.
+// Never use two equal size samples as a file identity test: another
+// writer can append between them, and Darwin stat("/dev/stdout") may
+// report a different device from the file itself.
+fun inputLimit(path: String, source: FileSource?): Result<Long, IoError> {
+    var size = -1L
+    var pos = 0L
+    if (source == null) {
+        val input = stdin.info()?
+        size = input.size ?: return Ok(-1L)
+        pos = input.position ?: 0L
+    } else {
+        val input = source.metadata()?
+        size = input.size ?: return Ok(-1L)
+    }
+    val same = File.isSameFile(if (source == null) "/dev/stdin" else path.clone(),"/dev/stdout")
+    if (same is Ok && same.success)
+        return Err(IoError(IoErrorKind.InvalidInput,"cat",null,"input file is output file"))
+    return Ok(if (pos >= size) 0L else size-pos)
+}
+
 // Keep the inherited descriptor for every "-" operand. A short read is
 // still data. Match sbase's Darwin BUFSIZ to bound read-ahead on write errors.
-fun copyInput(path: String): Result<Unit, IoError> {
+fun copyInput(path: String, regular: Boolean, inout snapshot: Long): Result<Unit, IoError> {
     val source: FileSource? = if (path == "-") null else File.source(path)?
-    while (true) {
-        val bytes = if (source == null) stdin.readBytes(1024)? else source.read(1024)?
+    val extent = if (regular) inputLimit(path,source)? else -1L
+    // A repeated operand may include earlier appends. Check for
+    // feedback on the current open handle, never a saved pathname.
+    var probe = source != null && snapshot > 0L && extent > snapshot && (stdout.info()?).size == extent
+    var left = if (probe) snapshot else extent
+    var first = true
+    while (first || left != 0L) {
+        val count = if (left > 0L && left < 1024L) left.toInt() else 1024
+        val bytes = if (source == null) stdin.readBytes(count)? else source.read(count)?
         if (bytes == null) break
         stdout.writeBytes(bytes)?
+        if (left > 0L) left = left-bytes.size.toLong()
+        if (first && extent == 0L) {
+            // Some virtual files supply data despite a zero stat size.
+            // Recheck after our first write before reading to EOF.
+            val size = if (source == null) (stdin.info()?).size else (source.metadata()?).size
+            if (size == 0L) left = -1L
+        }
+        // An unrelated equal-length input still gets its whole extent.
+        if (left == 0L && source != null && (probe || (snapshot == 0L && extent > 0L))) {
+            val current = (source.metadata()?).size ?: extent
+            if (current > extent && (stdout.info()?).size == current) {
+                if (!probe) snapshot = extent
+            } else if (probe) left = extent-snapshot
+            probe = false
+        }
+        first = false
     }
     return Ok(Unit)
 }
@@ -94,10 +138,12 @@ fun main(args: Array<String>): Result<Unit, IoError> {
         }
         index = index + 1
     }
+    val output = stdout.info()?
+    var snapshot = 0L
     var failed = false
     while (true) {
         val path = if (index == args.size) "-" else args[index].clone()
-        val result = copyInput(path)
+        val result = copyInput(path,output.size != null,&snapshot)
         if (result is Err) {
             val error = result.error
             if (error.operation == "stdout.writeBytes") {
