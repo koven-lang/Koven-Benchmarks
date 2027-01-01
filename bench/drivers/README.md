@@ -87,6 +87,35 @@ python3 -B "$p/wc_host_checks.py" "$WC" "$work/wc"
 python3 -B "$p/wc_command_checks.py" "$WC" "$work/wc" "$work/commands.json"
 ```
 
+## wc 缺失路径与标准输出失败
+
+[路径计时](wc_path_costs.py)使用 GNU coreutils 9.12。将 `WC` 设为原版的绝对路径。
+用同一编译器分别构建旧版和当前源码。两份临时工程仅含 wc 和 runes。
+驱动每次传入 160 个相同路径，路径的第一个分量即缺失。只有退出码 1、
+标准输出为空、错误流与预期逐字节一致时才记入计时。结果仅反映错误处理成本。
+
+```sh
+mkdir -p "$work/old" "$work/current/bench/v1/text/src"
+git archive 670e19ca924709ee1a4bc857b156934eadab1508 \
+  bench/v1/text/project.toml bench/v1/text/src/wc bench/v1/text/src/runes | tar -xf - -C "$work/old"
+cp "$p/text/project.toml" "$work/current/bench/v1/text/"
+cp -R "$p/text/src/wc" "$p/text/src/runes" "$work/current/bench/v1/text/src/"
+for side in old current; do
+  "$CLI" build --project "$work/$side/bench/v1/text/project.toml" --entry wc.run -o "$work/$side/wc"
+done
+python3 -B "$d/wc_path_costs.py" "$WC" "$work/old/wc" "$work/current/wc" "$work/wc-paths.json"
+```
+
+单独核对 [cat、tsort 写失败](../v1/sbase_write_checks.py)。`UP` 指向包含 sbase 目录的上游工作区。
+只在临时子进程中设置输出描述符和文件大小上限。
+
+```sh
+for tool in cat tsort; do
+  "$CLI" build "$p/$tool.ko" -o "$work/$tool"
+  python3 -B "$p/sbase_write_checks.py" "$UP/sbase/$tool" "$work/$tool" "$tool"
+done
+```
+
 ## sort 同值代表行
 
 令 `UP/sbase` 含 `52f075d1` 的源码和已构建的 `sort`。只复制排序入口所需的包和数值转换文件。
