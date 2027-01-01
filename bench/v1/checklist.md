@@ -56,7 +56,7 @@
 ### 05 文本
 
 - [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。[路径 28/28](coverage.md#主干文件错误与等待输入)，另有循环链接与超长名称的宿主错误编号待补。
-- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。[标准输入](rg_stdin_checks.py)覆盖预定位、短读、参数错误和匹配后退出，[464/464](coverage.md#rg-停止行与解码边界)，路径扩展至 105/105。另见[预读与解码块边界](coverage.md#rg-预读与解码块边界)。补非 UTF-8 路径、预处理子进程及大输入。
+- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。[标准输入](rg_stdin_checks.py)覆盖预定位、短读、参数错误和匹配后退出，[464/464](coverage.md#rg-停止行与解码边界)，路径扩展至 105/105。另验[切片和缓冲读取](coverage.md#rg-映射与缓冲输入)各 394 个文件、116 个管道和 2 个控制。另见[预读与解码块边界](coverage.md#rg-预读与解码块边界)。补非 UTF-8 路径、预处理子进程及大输入。
 
 ### 06 序列化
 
@@ -81,7 +81,7 @@
 ### 10 存储
 
 - [ ] [bbolt](bolt_transactions.py)　[六种页宽](coverage.md#bbolt-事务和多代页复用)的离线事务快照 288/288、多代 480/480，参数检查 76/76。Go 桥接原测各 17 个叶测试。[离线 info](bolt_info_checks.py)本机 25/25。[单页定位](coverage.md#bbolt-单页定位与顺序读取代价) 40/40，[多页与重叠区间](coverage.md#bbolt-多页读取与跳读成本)扩至 68/68，仍需直接定位读取和在线事务写入。
-- [ ] [LevelDB](../drivers/leveldb/run.sh)　日志双向互操作 25 组、截断点 99 个、数据库快照 10/10、[两份 WAL 与清单边界](level_restart.py) 7/7。[多层表与比较器诊断](coverage.md#leveldb-多层表和比较器名称) 19/19，目录 37/37。仅按默认比较器读，压缩由原版执行，在线引擎未覆盖。
+- [ ] [LevelDB](../drivers/leveldb/run.sh)　日志双向互操作 25 组、截断点 99 个、数据库快照 10/10、[两份 WAL 与清单边界](level_restart.py) 7/7。[多层表与比较器诊断](coverage.md#leveldb-多层表和比较器名称) 19/19，目录 37/37。[批量 dump](coverage.md#leveldb-批量读取与文件编号)路径 11/11。仅按默认比较器读，压缩由原版执行，在线引擎未覆盖。
 
 ### 11 Web
 
