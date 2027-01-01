@@ -119,7 +119,7 @@ ledger)
     python3 -B "$p/ledger_price_checks.py" --range "${args[@]}" "$EVIDENCE/ledger_range.json"
     python3 -B "$p/ledger_price_checks.py" --lot-limits "${args[@]}" "$EVIDENCE/ledger_lot_limits.json"
     for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory ledger_cash_checks ledger_balance_sort \
-                ledger_market_checks ledger_plot_checks; do
+                ledger_market_checks ledger_plot_checks ledger_virtual_checks; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"

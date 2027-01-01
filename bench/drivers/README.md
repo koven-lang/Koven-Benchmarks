@@ -244,7 +244,7 @@ python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/ti
 
 以普通用户运行。文件用例只在临时目录内比较，刻意制造写入失败和软链别名。
 `awk_stream_checks.py` 分别要求原生和文件转接的 375 个结果与上游完全相同。
-输入及动态 CSV 模式对照 268 项。FIFO 与改名 49 项用命名管道握手，三方逐项核对退出、输出、路径与文件内容。原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
+输入及动态 CSV 模式原有 268 项，新增 3 项数组读取，共 271 项。FIFO 与改名 49 项用命名管道握手，三方逐项核对退出、输出、路径与文件内容。原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
 
 ```sh
 entry=goawk.run
