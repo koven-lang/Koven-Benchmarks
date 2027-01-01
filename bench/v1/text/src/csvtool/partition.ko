@@ -5,7 +5,13 @@ import wire.asBytes
 
 // Open once on the first record for each key. A permission probe would
 // open a FIFO twice, and directory listings cannot test a symlink target.
-value class PartitionWriter(val sink: FileSink, val delim: String, val pending: MutableList<UByte>)
+class PartitionWriter(val sink: FileSink, val delim: String, var pending: MutableList<UByte>) {
+    inout fun writeRow(t: Table, i: Int, header: Boolean): Result<Unit,IoError> =
+        partitionRow(this.sink,&this.pending,t,i,this.delim,header)
+    borrow fun finish(): Unit {
+        val ignored = flushPartition(this.sink,this.pending)
+    }
+}
 
 fun openPartition(path: String): Result<FileSink,IoError> {
     val bytes = path.toBytes()

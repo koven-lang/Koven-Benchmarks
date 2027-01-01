@@ -151,6 +151,44 @@ def limit_output():
     resource.setrlimit(resource.RLIMIT_FSIZE, (16384, 16384))
 
 
+def flush_order(app):
+    # The Rust HashMap has no fixed drop order. Keep Koven's prior
+    # last-use order when two names denote one inode.
+    for last in ("A", "B"):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            out.mkdir()
+            (out / "A.csv").touch()
+            os.link(out / "A.csv", out / "B.csv")
+            other = "B" if last == "A" else "A"
+            rows = ["A,1", "B,2", other + ",3", last + ",4"]
+            data = ("k,v\n" + "\n".join(rows) + "\n").encode()
+            want = ("k,v\n" + "".join(row + "\n" for row in rows if row.startswith(last))).encode()
+            p = subprocess.run([app, "partition", "1", "out"], input=data, cwd=folder,
+                               capture_output=True, timeout=5)
+            if (p.returncode or p.stdout or p.stderr or not (out / "A.csv").samefile(out / "B.csv")
+                    or (out / "A.csv").read_bytes() != want):
+                raise ValueError(("aliased partitions", last, p))
+
+
+def repeated_write_failure(app):
+    # A's second row overflows an existing buffer. B must still flush,
+    # and the failure must stop the reader before the next key opens.
+    with tempfile.TemporaryDirectory() as folder:
+        out = Path(folder) / "out"
+        out.mkdir()
+        (out / "C.csv").write_bytes(b"keep")
+        data = b"k,v\nA,1\nB,2\nA," + b"3" * 35000 + b"\nC,4\n"
+        result = subprocess.run([app, "partition", "1", "out"], cwd=folder, input=data,
+                                preexec_fn=limit_output, capture_output=True, timeout=10)
+        first = b"k,v\nA,1\nA," + b"3" * 35000
+        if (result.returncode != 1 or result.stdout or not result.stderr
+                or (out / "A.csv").read_bytes() != first[:16384]
+                or (out / "B.csv").read_bytes() != b"k,v\nB,2\n"
+                or (out / "C.csv").read_bytes() != b"keep"):
+            raise ValueError(("failed repeat write", app, result))
+
+
 def write_limit(app, size=40009):
     # size includes the header and the first record for key A. B and C
     # distinguish an error during the record from one on final flush.
@@ -204,6 +242,10 @@ if __name__ == "__main__":
                 or want["created"] != (size == 32768) or bool(got["stderr"]) != bool(want["stderr"])
                 or dict(got, stderr=want["stderr"]) != want):
             raise ValueError(("partition buffer boundary", size, want, got))
+    flush_order(candidate)
+    repeated_write_failure(reference)
+    repeated_write_failure(candidate)
+    print("last-use order and repeat-write boundaries passed")
     fifo(reference)
     fifo(candidate)
     print("FIFO single reader", "passed")

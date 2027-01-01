@@ -26,10 +26,10 @@ fun safe(s: String, ranges: Array<Int>): String {
     return if (name == "") "empty" else name
 }
 
-fun prefix(s: String, n: Int): String {
-    if (n >= s.byteLength()) return s.clone()
+fun prefix(own s: String, n: Int): String {
+    if (n >= s.byteLength()) return s
     val data = asBytes(s)
-    if (n >= data.size) return s.clone()
+    if (n >= data.size) return s
     return markedText(Array<UByte>(n) { i -> data[i] })
 }
 
@@ -106,7 +106,7 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         paths.add(filename(pattern,"0"))
         heads.add(-1)
     }
-    var writers: MutableMap<String, PartitionWriter> = mutableMapOf()
+    var writers: MutableList<PartitionWriter> = mutableListOf()
     var blocked = ""
     while (i < end) {
         val k = if (byKey) prefix(t.get(i,col),limit) else "${((i-first)/size)*size}"
@@ -126,37 +126,39 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
                     blocked = outputError(path,opened.error)
                     break
                 }
-                writers.put(k.clone(),PartitionWriter(opened.success,joinDelimiter(path),mutableListOf()))
+                writers.add(PartitionWriter(opened.success,joinDelimiter(path),mutableListOf()))
             }
             used[name] = 1
             paths.add(file)
-            groups[k.clone()] = paths.size - 1
-            if (!writing) {
-                heads.add(i)
-                tails.add(i)
-            }
-        } else if (!writing) {
+            groups[k] = paths.size - 1
+            if (!writing) heads.add(i)
+            tails.add(i)
+        } else {
+            // In writing mode only the last row for each key schedules a flush.
             val last = tails[groupId]
-            next[last] = i
+            next[last] = if (writing) -1 else i
             tails[groupId] = i
         }
         if (writing) {
-            val writer = writers.remove(k) ?: die("Missing partition writer")
-            val (sink,delim,pending) = writer
-            var buffer = pending
-            val row = partitionRow(sink,&buffer,t,i,delim,groupId < 0 && first == 1)
+            val index = if (groupId < 0) writers.size-1 else groupId
+            val row = writers[index].writeRow(t,i,groupId < 0 && first == 1)
             if (row is Err) {
                 blocked = row.error.description.clone()
                 break
             }
-            writers.put(k,PartitionWriter(sink,delim,buffer))
+            next[i] = index
         }
         i = i + 1
     }
-    // csv::Writer flushes on drop, including after a later open failure.
-    // The failed writer has already been removed. Never retry a partial write.
-    for ((key,w) in writers) {
-        val ignored = flushPartition(w.sink,w.pending)
+    // Preserve the original last-use order for aliased output paths.
+    // A failed writer has no scheduled flush, so partial writes are not retried.
+    if (writing) {
+        var row = first
+        while (row < i) {
+            val index = next[row]
+            if (index >= 0) writers[index].finish()
+            row = row+1
+        }
     }
     if (blocked != "") die(blocked)
     // A later chunk may be another name for the input or its index.
