@@ -236,6 +236,9 @@ jq)
         python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
     done
     python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"
+    python3 -B "$p/jq_path_checks.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_path_checks.json"
+    python3 -B "$p/jq_definition_checks.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_definition_checks.json"
+    python3 -B "$p/jq_module_checks.py" "$WORK/extended/ref/jq" "$ref" "$WORK/jq" "$EVIDENCE/jq_module_checks.json"
     python3 -B "$p/jq_input_checks.py" "$WORK/jq" "$ref" | tee "$EVIDENCE/jq_input.txt"
     python3 -B "$p/jq_entry_checks.py" "$WORK/extended/ref/jq" "$ref" "$WORK/jq" "$EVIDENCE/jq_entry_checks.json"
     ;;
