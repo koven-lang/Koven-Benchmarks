@@ -26,6 +26,8 @@
 3. **减少转接**。优先复用已恢复的表达式、借用和控制流能力，区分缺失的标准库接口与复写实现不足。
 4. **扩大兼容和计时**。复用上游增量测试，按主机和工作负载补齐性能数据。
 
+[第八批 Linux 验证](coverage.md#独立仓第八批原生-linux-验证)已复跑原生分区、流式统计和输入保护。
+
 ## 逐程序核对
 
 ### 01 算法
@@ -95,7 +97,7 @@
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水排序](coverage.md#流水排序和辅助日期) 111/116，日期相关 126/159。继续检查流水排序、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水序号和金额](coverage.md#ledger-流水序号和金额) 630/630，其中上游原例 142 条。日期 128/159，元数据 135/174。继续检查日期与元数据、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。
 - [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前
