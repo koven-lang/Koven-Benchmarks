@@ -108,6 +108,9 @@ jobs:
       - name: jq input boundaries and diagnostics
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh jq
+      - name: Ripgrep stdin, read offsets and match modes
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        run: bash scripts/native_checks.sh rg
       - name: B2sum public vectors, CLI and input streams
         if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
         run: bash scripts/native_checks.sh b2sum

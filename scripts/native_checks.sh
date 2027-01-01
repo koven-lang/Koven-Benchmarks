@@ -101,6 +101,9 @@ sort)
     python3 -B "$p/tsort_graph_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort-graph.txt"
     python3 -B "$p/tsort_stream_checks.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/tsort.txt"
     python3 -B "$p/tsort_paths.py" "$up/sbase/tsort" "$WORK/tsort" "$EVIDENCE/tsort-paths.json"
+    for check in tsort_input_checks tsort_read_checks; do
+        python3 -B "$p/$check.py" "$WORK/tsort" "$up/sbase/tsort" | tee "$EVIDENCE/$check.txt"
+    done
     clang -std=c11 -Wall -Wextra -Werror -I "$up/sbase" "$d/sort_representative.c" -o "$WORK/host-sort"
     "$CLI" build --project "$p/text/project.toml" --entry linesort.run -o "$WORK/sort"
     sha256sum "$up/sbase/sort" "$WORK/host-sort" "$WORK/sort" > "$EVIDENCE/sort.sha256"
@@ -211,6 +214,17 @@ b2sum)
     "$CLI" build "$p/b2sum.ko" -o "$WORK/b2sum"
     python3 -B "$p/b2_cli_checks.py" "$WORK/b2sum" "$up" "$EVIDENCE/b2sum.json"
     ;;
+rg)
+    checkout ripgrep https://github.com/BurntSushi/ripgrep.git 669cb4c755db20b26c3af3d923c042ae224c7496
+    (cd "$up/ripgrep" && cargo build --locked --release --bin rg --target-dir "$WORK/rg-target")
+    ref="$WORK/rg-target/release/rg"
+    "$CLI" build --project "$p/project.toml" --entry rg.run -o "$WORK/rg"
+    sha256sum "$ref" "$WORK/rg" > "$EVIDENCE/rg.sha256"
+    python3 -B "$p/rg_byte_checks.py" "$WORK/rg" "$ref" "$EVIDENCE/rg_byte_checks.json"
+    for check in rg_stdin_checks rg_path_checks rg_mode_checks rg_unicode_checks; do
+        python3 -B "$p/$check.py" "$WORK/rg" "$ref" | tee "$EVIDENCE/$check.txt"
+    done
+    ;;
 jq)
     bash "$p/upstream.sh" jq-cli
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
@@ -294,6 +308,7 @@ mapreduce)
     sha256sum "$up/mapreduce.md" "$up/mapreduce.rs" "$up/bin/mapreduce" "$WORK/mapreduce" > "$EVIDENCE/mapreduce.sha256"
     python3 -B "$p/mapreduce_oracle.py" "$up" "$WORK/mapreduce" "$EVIDENCE/mapreduce.json" --trials 1
     python3 -B "$p/mapreduce_oracle.py" "$up" "$WORK/mapreduce" "$EVIDENCE/mapreduce_pressure.json" --pressure --trials 2
+    python3 -B "$d/mapreduce_streams.py" "$up" "$WORK/mapreduce" "$EVIDENCE/mapreduce_streams.json"
     "$CLI" build "$previous/mapreduce.ko" -o "$WORK/mapreduce-old"
     sha256sum "$WORK/mapreduce-old" >> "$EVIDENCE/mapreduce.sha256"
     python3 -B "$d/mapreduce_costs.py" "$up" "$WORK/mapreduce-old" "$WORK/mapreduce" "$WORK/mapreduce-costs"

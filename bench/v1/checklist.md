@@ -36,7 +36,7 @@
 ### 01 算法
 
 - [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、同版 Linux 52/52。[键定义及混合键](coverage.md#sort-键定义及混合键)分别为 84/84、16/110，同版 Linux 为 84/84 和 110/110。
-- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 56/56，另两条链接循环诊断不同。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。[图构造](coverage.md#tsort-的图构造) 16 组双入口通过，继续核对 Linux 块大小和大输入。
+- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 56/56，另两条链接循环诊断不同。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。[图构造](coverage.md#tsort-的图构造) 16 组双入口通过，[分块输入](coverage.md#tsort-的输入与读错优先级)新增 19 项。仍需区分非阻塞读错原因。
 
 ### 02 数据结构
 
@@ -50,13 +50,13 @@
 
 ### 04 线程
 
-- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。[分段移交](coverage.md#mapreduce-分段移交)已去掉每段一次克隆，继续分离写线程与分词成本。
+- [ ] [mapreduce](mapreduce_oracle.py)　三模式共 288 次事件与求和通过。[三模式压力回放](coverage.md#mapreduce-分段与输出) 36/36，另验 6 项非法输入。已比较 Rust、逐字符构建和字节切片。[分段移交](coverage.md#mapreduce-分段移交)已去掉每段一次克隆，[多批次和分块读取](coverage.md#分块读取与线程结果) 27/27，拒绝 21/21。继续减少非 ASCII 空白的逐字节开销。
 - [ ] [pigz](gzip_checks.py)　macOS 已复跑原配方。已补大小写不敏感卷上的文件名、链接和强制覆盖保护。Linux 大小写敏感卷及管线已复验。[本机输入身份保护](coverage.md#pigz-强制覆盖) 30 项。[分块输出](coverage.md#文件流与元页)已在本机验首块可解码、并行顺序和重叠写。继续验证 Linux 描述符以及逐成员解压。
 
 ### 05 文本
 
 - [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。[软链目标内部的路径错误](coverage.md#minigrep-软链目标)仍有 2 项差异，待标准库区分 ENOTDIR 与 ENOENT 后复测。
-- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。补非 UTF-8 路径、预处理子进程和退出状态的原生检查。
+- [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。[路径与选项](coverage.md#ripgrep-路径与选项)含类型、忽略文件及链接 72/72。[标准输入](rg_stdin_checks.py)已覆盖预定位、短读和匹配后退出。补非 UTF-8 路径、预处理子进程及大输入。
 
 ### 06 序列化
 

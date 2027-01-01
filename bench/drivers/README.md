@@ -236,6 +236,7 @@ python3 -B "$d/matrix_calls.py" "$CLI" "$work/previous-matrix.ko" "$work/matrix-
 git show c5f6d7fea0ddb1ec09a4f834ea2f26b32ebb673c:bench/v1/mapreduce.ko > "$work/previous.ko"
 "$CLI" build "$work/previous.ko" -o "$work/builder"
 "$CLI" build "$p/mapreduce.ko" -o "$work/slice"
+python3 -B "$d/mapreduce_streams.py" "$UP" "$work/slice" "$work/mapreduce_streams.json"
 python3 -B "$p/mapreduce_oracle.py" "$UP" "$work/slice" "$work/pressure.json" --pressure --trials 2
 python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/timing"
 ```
