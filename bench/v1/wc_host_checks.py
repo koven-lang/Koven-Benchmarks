@@ -1,4 +1,4 @@
-"""Compare wc with GNU 9.12 before and after supplying host metadata."""
+"""Compare wc with GNU 9.12 using the inherited environment and optional hints."""
 from collections import Counter
 from pathlib import Path
 import os
@@ -66,7 +66,10 @@ def page_offsets(ref, app, cwd):
         data = b"x"*size
         for option in ("-c", "-m", "-lwc"):
             expected = run(ref, [option], data, env, cwd, offset)
-            actual = run(app, [f"--regular-stdin={size}", option], data, env, cwd, offset)
+            actual = run(app, [option], data, env, cwd, offset)
+            hinted = run(app, [f"--regular-stdin={size}", option], data, env, cwd, offset)
+            if actual != hinted:
+                raise ValueError((size, option, actual, hinted))
             if expected[0] or expected[2] or actual[0] or actual[2]:
                 raise ValueError((size, option, expected, actual))
             if expected != actual:
@@ -105,17 +108,96 @@ def check(ref, app):
             hinted[group] += adapted == expected
             if expected[0] or expected[2] or actual[0] or actual[2]:
                 raise ValueError((group, args, expected, actual))
-            if adapted != expected:
-                # Linux may reopen /dev/stdin at zero without advancing fd 0.
-                # Keep these differences visible and out of the match count.
-                if offset is not None and adapted[3] == offset:
-                    print("inherited offset unchanged", sys.platform, offset)
-                print(group, args, data, posix, offset, expected, adapted)
+            if actual != expected or adapted != expected:
+                print(group, args, data, posix, offset, expected, actual, adapted)
         page_offsets(ref, app, cwd)
     for group, count in totals.items():
         print(group, "direct", direct[group], "hinted", hinted[group], "/", count)
-    if totals != hinted or sum(totals.values()) != 52:
+    if totals != direct or totals != hinted or sum(totals.values()) != 52:
         raise ValueError("wc host parity")
+
+
+def inherited_widths(app):
+    # Replay GNU 9.12 on macOS for both locale names without --utf8.
+    # Neighboring printable characters catch overly broad zero-width ranges.
+    zero = (0x20DD, 0xAD, 0x202A, 0x20E3, 0x1AB0, 0x1DFF, 0x202E, 0x2061,
+            0x206F, 0x20D0, 0x20F0, 0xFE20, 0xFE2F)
+    one = (0xAC, 0xAE, 0x1AAD, 0x1E00, 0x2027, 0x202F, 0x205F, 0x2070, 0x20C0, 0x2100)
+    for locale in ("en_US.UTF-8", "C.UTF-8"):
+        for point in zero + one:
+            expected = b"2\n" if point in zero else b"3\n"
+            data = ("a" + chr(point) + "z").encode()
+            result = subprocess.run([app, "-L"], input=data, env={"LC_ALL": locale},
+                                    capture_output=True, timeout=5)
+            if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                raise ValueError((locale, f"U+{point:04X}", expected, result))
+    print("inherited UTF-8 widths", 2*(len(zero)+len(one)))
+
+
+def large_counts(app):
+    # A length-only request needs no complete byte array. Exercise both
+    # a symlink and repeated reads of a pre-positioned descriptor.
+    with TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        with (cwd / "large").open("w+b") as src:
+            size = 67108873
+            src.truncate(size)
+            (cwd / "alias").symlink_to("large")
+            for args, expected in (
+                (["-c"], b"67108872\n"),
+                (["-m"], b"67108872\n"),
+                (["-cm"], b"67108872 67108872\n"),
+                (["-c", "-", "-"], b" 67108872 -\n        0 -\n 67108872 total\n"),
+                (["-c", "large"], b"67108873 large\n"),
+                (["-cm", "alias"], b"67108873 67108873 alias\n"),
+            ):
+                src.seek(1)
+                result = subprocess.run([app, *args], cwd=cwd, stdin=src, env={"LC_ALL": "C"},
+                                        capture_output=True, timeout=15)
+                end = 1 if args[-1] in ("alias", "large") else size
+                if (result.returncode, result.stdout, result.stderr, src.tell()) != (0, expected, b"", end):
+                    raise ValueError((args, result, src.tell()))
+    print("large byte counts", 6)
+
+
+def inherited_inputs(app):
+    # Keep the fixed checks independent of installed locales and GNU wc.
+    locale = "en_US.UTF-8"
+    rows = [({}, b"3\n"),
+            ({"LANG": locale}, b"1\n"),
+            ({"LC_CTYPE": "C", "LANG": locale}, b"3\n"),
+            ({"LC_ALL": "", "LC_CTYPE": locale, "LANG": "C"}, b"1\n"),
+            ({"LC_ALL": "C", "LC_CTYPE": locale}, b"3\n"),
+            ({"LC_ALL": "C.UTF-8", "LC_CTYPE": "C"}, b"1\n")]
+    if sys.platform == "darwin":
+        # macOS rejects these aliases and falls back to byte counting.
+        rows.extend(({"LC_ALL": name}, b"3\n") for name in ("en_US.UTF8", "C.utf8", "zh_CN.utf8"))
+    with TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        for env, count in rows:
+            actual = run(app, ["-m"], "中".encode(), env, cwd, None)
+            if actual != (0, count, b"", None):
+                raise ValueError((env, count, actual))
+        for value in ("", "0", b"\xff"):
+            actual = run(app, ["-w"], b"x\xa0y", {"LC_ALL": "C", "POSIXLY_CORRECT": value}, cwd, None)
+            if actual != (0, b"1\n", b"", None):
+                raise ValueError((value, actual))
+        # The inherited offset controls the bytes counted, the full size controls padding.
+        actual = run(app, ["-lwc"], b"x"*93 + b"y z\n  a", {"LC_ALL": "C"}, cwd, 93)
+        if actual != (0, b"  1   3   7\n", b"", 100):
+            raise ValueError(("regular stdin", actual))
+        # File names can also come from an inherited, pre-positioned descriptor.
+        (cwd / "a").write_bytes(b"a\n")
+        (cwd / "wide").write_bytes(b"a\n"*80)
+        actual = run(app, ["--files0-from=-"], b"ignore\0a\0wide\0", {"LC_ALL": "C"}, cwd, 7)
+        if actual != (0, b"  1   1   2 a\n 80  80 160 wide\n 81  81 162 total\n", b"", 14):
+            raise ValueError(("regular names", actual))
+        # A character crossing the read boundary still counts as one.
+        data = b"x"*65535 + "中".encode()
+        actual = run(app, ["-m"], data, {"LANG": locale}, cwd, 0)
+        if actual != (0, b"65536\n", b"", len(data)):
+            raise ValueError(("split scalar", actual))
+    print("locale priority", len(rows), "POSIX presence 3 regular stdin 3")
 
 
 def fixed_inputs(app):
@@ -126,12 +208,12 @@ def fixed_inputs(app):
             (["--utf8", "-L"], "x\u2028\u2029\ufeffy".encode(), b"2\n"),
             (["--utf8", "--posixly-correct", "-w"], "x\u2060y".encode(), b"1\n")]
     for flags, data, expected in rows:
-        result = subprocess.run([app, *flags], input=data, capture_output=True, timeout=5)
+        result = subprocess.run([app, *flags], input=data, env={"LC_ALL": "C"}, capture_output=True, timeout=5)
         if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
             raise ValueError((flags, data, result))
     invalid = ("", "-1", "no", "2147483648")
     for size in invalid:
-        result = subprocess.run([app, "--regular-stdin=" + size], input=b"", capture_output=True, timeout=5)
+        result = subprocess.run([app, "--regular-stdin=" + size], input=b"", env={"LC_ALL": "C"}, capture_output=True, timeout=5)
         if result.returncode != 1 or result.stdout or b"invalid regular stdin size" not in result.stderr:
             raise ValueError((size, result))
     print("fixed hints", len(rows), "invalid sizes", len(invalid))
@@ -140,5 +222,8 @@ def fixed_inputs(app):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fixed"]:
         fixed_inputs(Path(sys.argv[2]).absolute())
+        inherited_inputs(Path(sys.argv[2]).absolute())
+        inherited_widths(Path(sys.argv[2]).absolute())
+        large_counts(Path(sys.argv[2]).absolute())
     else:
         check(*(Path(p).absolute() for p in sys.argv[1:]))

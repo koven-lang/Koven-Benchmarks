@@ -105,7 +105,13 @@ fun readReason(path: String, err: IoError): String {
             i = i-1
             if (i == 0 || bytes[i].toInt() != 47) continue
             val prefix = path.sliceBytes(0,i)
-            if (prefix is Ok && fileSize(prefix.success) >= 0L) return "Not a directory"
+            if (prefix is Err) break
+            val info = File.metadata(prefix.success)
+            if (info is Ok) {
+                if (info.success.kind != DirectoryEntryKind.Directory) return "Not a directory"
+                break
+            }
+            if (info.error.kind != IoErrorKind.NotFound) break
         }
         return "No such file or directory"
     }

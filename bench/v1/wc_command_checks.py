@@ -89,16 +89,13 @@ def check(ref, app, out):
             regular = group == "regular-stdin"
             hint = ["--regular-stdin"] if regular else []
             reference = run(ref, args, data, cwd, regular, [])
-            # Without metadata Koven sizes stdin as a pipe. Accept only that
-            # exact GNU output or full parity, never an arbitrary direct failure.
-            pipe = run(ref, args, data, cwd, False, []) if regular else reference
             direct = run(app, args, data, cwd, regular, [])
             candidate = run(app, args, data, cwd, regular, hint) if hint else direct
-            if reference[0] not in (0, 1) or pipe[0] != reference[0] or pipe[2] != reference[2]:
+            if reference[0] not in (0, 1):
                 raise ValueError((group, args, reference))
             rows.append(dict(group=group, args=args, hint=hint, stdin=sha256(data).hexdigest(), reference=reference,
                              direct=direct, candidate=candidate, match=reference == candidate,
-                             direct_ok=direct in (reference, pipe)))
+                             direct_ok=direct == reference))
     out.write_text(json.dumps(rows, ensure_ascii=False, indent=2)+"\n")
     bad = [r for r in rows if not r["match"] or not r["direct_ok"]]
     print(Counter(r["group"] for r in rows), "total", len(rows), "unexpected", len(bad))

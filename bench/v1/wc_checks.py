@@ -53,7 +53,7 @@ def compare_previous(exe, previous):
     changed = {(("-w",), b"x\xc2\xa0x"), (("-w",), b"x\xe2\x81\xa0x")}
     pending = changed.copy()
     for argv, data in samples:
-        old, new = [subprocess.run([binary, *argv], input=data, capture_output=True, timeout=5)
+        old, new = [subprocess.run([binary, *argv], input=data, env={"LC_ALL": "C"}, capture_output=True, timeout=5)
                     for binary in (previous, exe)]
         key = (tuple(argv), data)
         expected = old.stdout
