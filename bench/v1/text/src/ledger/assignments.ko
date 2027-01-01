@@ -217,9 +217,8 @@ fun virtualLotDay(raw: String, o: Options): String {
 
 // Keep the commodity and its value separate until both legs of a
 // swap have been collected. Only lots with the same unit price cancel.
-fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, virtual: Boolean, inout totals: MutableMap<String,Long>,
-                  inout costs: MutableMap<String,Long>): Unit {
-    if (units.n == 0L) return
+fun settlementKeyOf(units: Amount, value: Amount, raw: String, o: Options, annotate: Boolean,
+                    gains: MutableMap<String,Style>): String {
     val rate = right(divide(value.n,units.n).toString(),20)
     val day = if (raw.contains(" [")) virtualLotDay(before(after(raw," ["),"]").trim(),o) else ""
     val tag = if (raw.contains(" (")) before(after(raw," ("),")") else ""
@@ -227,10 +226,19 @@ fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, virtual
     val identity = code(units.symbol,code(value.symbol,code(rate,code(day,code(tag,fixed)))))
     // The balance diagnostic displays the uncancelled lot, including
     // its own price rather than the historical value of all units.
-    val key = if (virtual) identity.clone() else {
-        val price = Value(1,value.symbol.clone(),divide(value.n,units.n),priceStyle(o.lotStyles,value.symbol))
-        identity+"\n"+lotAnnotation(Lot(price,fixed == "1",day,tag,"",""))
+    return if (!annotate) identity.clone() else {
+        val format = gains[value.symbol] ?: priceStyle(o.lotStyles,value.symbol)
+        val price = Value(1,value.symbol.clone(),divide(value.n,units.n),format)
+        var extra = ""
+        while (extra.byteLength()+9 < format.precision) { extra = extra+"0" }
+        identity+"\n"+lotAnnotation(Lot(price,fixed == "1",day,tag,extra,""))
     }
+}
+
+fun addVirtualLot(units: Amount, value: Amount, raw: String, o: Options, virtual: Boolean, inout totals: MutableMap<String,Long>,
+                  inout costs: MutableMap<String,Long>): Unit {
+    if (units.n == 0L) return
+    val key = settlementKeyOf(units,value,raw,o,!virtual,o.lotStyles)
     add(&totals,key,units.n)
     add(&costs,key,value.n)
 }

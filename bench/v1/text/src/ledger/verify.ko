@@ -188,6 +188,9 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
     var formats: MutableMap<String,Style> = mutableMapOf()
     val checkLots = manualLots(posts,begin,virtual)
     var costs: MutableMap<String,Long> = mutableMapOf()
+    var positive: MutableMap<String,Long> = mutableMapOf()
+    if (checkLots && virtual)
+        virtualBalance(posts,begin,styles,o,&totals,&formats,&positive)
     var hasVirtual = false
     var explicit = rule.first != 0
     var i = 0
@@ -196,7 +199,7 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         if (p.original.startsWith("[")) hasVirtual = true
         if (i <= begin || p.virtual != virtual || (virtual && !p.original.startsWith("["))) continue
         if (checkLots) {
-            virtualTerms(p,o,&totals,&costs)
+            if (!virtual) virtualTerms(p,o,&totals,&costs)
             explicit = true
             continue
         }
@@ -224,11 +227,12 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
             add(&adjustments,unit,roundedCost-weighted.n)
         }
     }
-    if (checkLots) {
+    if (checkLots && !virtual) {
         for ((key,value) in totals) {
             val unit = before(key,"\0")
-            formats[key.clone()] = styles[unit] ?: unitStyle()
-            formats[unit.clone()] = styles[unit] ?: unitStyle()
+            val format = styles[unit] ?: unitStyle()
+            formats[key.clone()] = format
+            formats[unit] = format
         }
     }
     var count = 0
@@ -244,7 +248,6 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         if (rounded(checkedAdd(n,adjustments[unit] ?: 0L),precision) != 0L) adjusted = false
     }
     if (count == 0 || adjusted || (count == 2 && !explicit && signs == 0)) return true
-    var positive: MutableMap<String,Long> = mutableMapOf()
     if (rule.first > 0) magnitude(existing,virtual,&positive)
     if (checkLots && !virtual) {
         paymentRemainder(posts,begin,o,&totals,&formats)
@@ -252,7 +255,7 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         for (p in posts) {
             if (!p.virtual && p.units.n > 0L) virtualTerms(p,o,&positive,&values)
         }
-    } else magnitude(posts,virtual,&positive)
+    } else if (!checkLots) magnitude(posts,virtual,&positive)
     val group = if (virtual) " of balanced virtual postings" else if (hasVirtual) " of real postings" else ""
     val periodic = lines[span.first-1].trim().startsWith("~")
     val lead = if (periodic) "" else located("balancing transaction",o,lines,span)
