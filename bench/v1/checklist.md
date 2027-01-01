@@ -31,7 +31,7 @@
 ### 01 算法
 
 - [ ] [sort](byte_replay.py)　字节 27/27、数值键 85/85。[同值代表行](coverage.md#sort-同值代表行复查)已定位到宿主排序顺序，macOS 12/52、同版 Linux 52/52。[键定义及混合键](coverage.md#sort-键定义及混合键)分别为 84/84、16/110，同版 Linux 为 84/84 和 110/110。
-- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 51/51。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。继续核对 Linux 块大小和大输入。
+- [ ] [tsort](tsort_graph_checks.py)　路径两入口各 56/56，另两条链接循环诊断不同。[合并流](tsort_stream_checks.py)已直接读取描述符信息，管道和文件各 24/24，终端 4/4。继续核对 Linux 块大小和大输入。
 
 ### 02 数据结构
 
@@ -40,7 +40,7 @@
 
 ### 03 POSIX
 
-- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[宿主信息](coverage.md#wc-标准输入与环境)在 macOS 上直接 14/52，给出提示后 52/52。排查整页文件和 Linux 继承偏移差异。
+- [ ] [wc](wc_checks.py)　已核对 36 条字节、1 条多文件与 33 条 UTF-8 样本。[环境与文件描述符](coverage.md#标准输入和环境变量直读)在 macOS 上直接 52/52、命令 244/244。继续核对整页偏移、Unicode 列宽和跨块分词。
 - [ ] [cat](cat_checks.py)　基础 104/104、严格路径 56/56、[大文件与部分写入](cat_large.py) 7/7。分块读取已覆盖 64 MiB 以上的管道和文件。继续核对非阻塞读错、循环链接和超长目标的诊断。
 
 ### 04 线程
@@ -50,7 +50,7 @@
 
 ### 05 文本
 
-- [ ] [minigrep](../drivers/rust_book.sh)　原样 CLI 16/20。[环境转接](coverage.md#minigrep-环境变量) 23/23，显式参数 14/14。仍需原生读取变量和区分软链目标。
+- [ ] [minigrep](../drivers/rust_book.sh)　[环境变量直读](coverage.md#标准输入和环境变量直读)和转接各 23/23，显式参数 14/14。继续核对软链指向不可遍历的中间路径。
 - [ ] [rg](rg_mode_checks.py)　模式 344、字节 143、诊断与 Unicode 88 项已核对。补非 UTF-8 路径、预处理子进程和退出状态的原生检查。
 
 ### 06 序列化
