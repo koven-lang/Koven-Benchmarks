@@ -6,6 +6,7 @@ import koven.text.*
 import numbers.*
 
 fun closure(inout vm: Machine, id: Int, owner: Int): Value {
+    if (id > vm.retainedNode) vm.retainedNode = id
     if (vm.env > vm.pinned) vm.pinned = vm.env
     val uid = vm.uid()
     return Value(5,0.0,uid,id,vm.env,0,owner,0)
@@ -252,13 +253,17 @@ fun finish(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Mutab
         if (kindAt(tree,node.a) == "get") {
             val receiver = values.removeLast()
             if (receiver.tag != 7) return Err(runtime(vm,line,"Only instances have fields."))
+            vm.retain(value)
             store[property(receiver.id,name)] = value
         } else {
             val key = slot(vm,store,name,line)?
             val i = operand(vm,key)
             if (i >= 0 && i < values.size) values[i] = value
             else if (i >= 0) remember(&vm.scalars,vm.active.size+i,value)
-            else store[key] = value
+            else {
+                vm.retain(value)
+                store[key] = value
+            }
         }
         values.add(value)
     } else if (op == "super") {
@@ -301,7 +306,7 @@ fun scheduleBlock(block: Node, inout work: MutableList<Step>): Unit {
 
 fun unwind(inout vm: Machine, inout store: MutableMap<String,Value>, outer: Int, failed: Boolean): Unit {
     while (vm.env != outer) {
-        val parent = parentAt(vm.parents,vm.env)
+        val parent = vm.parents[vm.env]
         leave(&vm,&store,parent,false,failed)
     }
 }
@@ -333,6 +338,7 @@ fun runBlock(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Mut
 }
 
 fun makeClass(inout vm: Machine, inout store: MutableMap<String,Value>, tree: MutableList<Node>, id: Int, node: Node): Result<Unit,Int> {
+    if (id > vm.retainedNode) vm.retainedNode = id
     val uid = vm.uid()
     // clox defines the class before OP_INHERIT. A failed lookup leaves
     // an empty class visible in the next REPL input, with no methods.
@@ -373,7 +379,7 @@ fun execute(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Muta
     val op = node.kind.clone()
     if (op == "block") {
         if (step.finish) {
-            val parent = parentAt(vm.parents,vm.env)
+            val parent = vm.parents[vm.env]
             leave(&vm,&store,parent,false,false)
         } else {
             val outer = vm.env
@@ -408,11 +414,11 @@ fun execute(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Muta
     } else {
         val result = evaluate(&vm,&store,tree,node.a)?
         if (op == "print") {
-            val text = show(vm,tree,result)
-            if (vm.binary && result.tag == 3) {
-                val status = stdout.writeBytes(asBytes(text + "\n"))
+            if (result.tag != 3) println(showNonString(tree,result))
+            else if (vm.binary) {
+                val status = stdout.writeBytes(asBytes(vm.strings[result.id] + "\n"))
                 if (status is Err) return Err(74)
-            } else println(text)
+            } else println(vm.strings[result.id])
         } else if (op == "return") {
             vm.returned = result
             vm.returning = true
@@ -422,7 +428,7 @@ fun execute(inout vm: Machine, inout store: MutableMap<String,Value>, tree: Muta
 }
 
 fun machine(): Machine = Machine(mutableListOf(),mutableListOf(),mutableListOf(-1),
-    0,0,false,nil(),markNow(),0,mutableListOf(),65536,false,false,mutableListOf(),mutableListOf(),mutableMapOf(),mutableMapOf())
+    0,0,false,nil(),markNow(),0,mutableListOf(),65536,false,false,mutableListOf(),mutableListOf(),mutableMapOf(),mutableMapOf(),0,0)
 
 fun interpret(inout vm: Machine, inout store: MutableMap<String,Value>, tree: MutableList<Node>, root: Int): Result<Unit,Int> {
     var cursor = vm.constants.size

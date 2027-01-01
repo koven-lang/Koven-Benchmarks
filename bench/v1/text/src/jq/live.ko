@@ -1,0 +1,103 @@
+package jq
+import koven.io.*
+import koven.text.*
+import pattern.segment
+import wire.isByte
+import wire.asByte
+import wire.asBytes
+import wire.markedText
+import runes.width
+
+// The descriptor may read ahead, but jq sees only one fgets block at
+// a time. Keep the unread part of the current block between input calls.
+class Pipe(var chunk: Array<UByte>, var next: Int, var size: Int, var eof: Boolean,
+           var rest: Array<Char>, var at: Int, var line: Int, var column: Int, var total: Int) {
+    borrow fun pending(): Boolean = !this.eof || this.at < this.rest.size
+
+    inout fun block(): String {
+        var buf: MutableList<UByte> = mutableListOf()
+        while (buf.size < 4095) {
+            if (this.next == this.chunk.size) {
+                val result = stdin.awaitBytes(65536)
+                if (result is Err) die(2,result.error.description)
+                val bytes = result.success
+                if (bytes == null) {
+                    this.eof = true
+                    break
+                }
+                this.chunk = bytes
+                this.next = 0
+            }
+            val c = this.chunk[this.next]
+            this.next = this.next+1
+            buf.add(c)
+            if (c == 10u) {
+                this.total = this.total+1
+                break
+            }
+        }
+        this.size = this.size+buf.size
+        if (this.size > 67108864) die(2,"file is larger than maxBytes")
+        var cuts: MutableMap<Int,Int> = mutableMapOf()
+        return markedInput(Array<UByte>(buf.size) { i -> buf[i] },&cuts)
+    }
+
+    inout fun read(): String {
+        if (this.size != 0) return this.block()
+        // A NUL can truncate a full block before or inside the first
+        // logical BOM. Join only its possible prefixes, never a second BOM.
+        var text = this.block()
+        val lead = asByte(239).toString()
+        val pair = lead+asByte(187).toString()
+        while (!this.eof && (text == "" || text == lead || text == pair)) {
+            val next = this.block()
+            text = markedText(asBytes(text+next))
+        }
+        if (text.startsWith(Char(65279).toString())) {
+            val chars = text.toCharArray()
+            return segment(chars,1,chars.size)
+        }
+        return text
+    }
+
+    inout fun advance(a: Array<Char>, end: Int): Unit {
+        var i = 0
+        while (i < end) {
+            if (a[i] == '\n') {
+                this.line = this.line+1
+                this.column = 0
+            } else this.column = this.column+(if (isByte(a[i])) 1 else width(a[i].code))
+            i = i+1
+        }
+    }
+}
+
+fun closedPipe(): Pipe = Pipe(arrayOf<UByte>(),0,0,true,arrayOf<Char>(),0,0,0,0)
+
+fun readInput(own pipe: Pipe, inout p: Pool): Pipe {
+    var source = pipe
+    if (source.size == 0) {
+        val label = p.str("<stdin>")
+        p.context.last = label
+    }
+    var a = replace(&source.rest,arrayOf<Char>())
+    var r = Reader(source.at,empty(),"",false,true,source)
+    r.need(&a)
+    if (r.pos < a.size) {
+        val v = r.read(&a,&p,0)
+        // Match framed: check an illegal delimiter before emitting an atom.
+        val value = if (v >= 0 && badDelimiter(a,r.pos)) r.read(&a,&p,0) else v
+        if (value < 0) {
+            val message = fileProblem(a,r.pos,r.reason,r.pipe.line,r.pipe.column)
+            val id = p.str(message)
+            p.data.add(-id)
+            r.pos = a.size
+        } else p.data.add(value)
+        val count = p.data.size
+        record(&p,count,r.pipe.total)
+    }
+    p.context.line = r.pipe.total
+    r.pipe.at = r.pos
+    r.pipe.rest = a
+    return replace(&r.pipe,closedPipe())
+}

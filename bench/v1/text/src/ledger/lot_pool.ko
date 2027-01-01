@@ -1,0 +1,178 @@
+package ledger
+import koven.text.*
+
+// The printed price is not the precision of the quantity that supplied it.
+// Keep the original source and precision even after a later reference.
+value class LotRate(val n: Long, val tail: Long, val digits: Int, val calculated: Boolean, val dated: Boolean, val prior: Int)
+
+class LotPool(var heads: MutableMap<String,Int>, var rates: MutableList<LotRate>,
+              var currencies: MutableMap<String,Style>, var inherited: MutableMap<Int,Boolean>, var uncertain: MutableMap<String,Boolean>) {
+    inout fun resolve(key: String, n: Long, tail: Long, digits: Int, computed: Boolean, dated: Boolean, exact: Boolean): LotRate {
+        val head = this.heads[key] ?: -1
+        val match = findRate(this.rates,head,n,tail,digits,computed,exact || this.uncertain.contains(key))
+        if (match >= 0) return this.rates[match]
+        val at = this.rates.size
+        this.rates.add(LotRate(n,tail,digits,computed,dated,head))
+        this.heads[key.clone()] = at
+        return this.rates[at]
+    }
+}
+
+fun lotPool(): LotPool = LotPool(mutableMapOf(),mutableListOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+
+// Compare the two nine-digit limbs without rounding twice at a
+// midpoint. A rounded tail can carry into the higher limb.
+fun samePrice(a: Long, tail: Long, b: LotRate, places: Int): Boolean {
+    if (places < 9) return rounded(a,places) == rounded(b.n,places)
+    if (places >= 18) return false
+    val left = rounded(tail,places-9)
+    val right = rounded(b.tail,places-9)
+    return left%1000000000L == right%1000000000L &&
+        a+left/1000000000L == b.n+right/1000000000L
+}
+
+fun priceTail(extra: String): Long {
+    if (extra == "") return 0L
+    return amount("0."+extra,"",false).n
+}
+
+// Scan only prices with the same lot identity. An exact hit still wins
+// after multiple rounded hits. Two written prices never match by rounding.
+fun findRate(rates: MutableList<LotRate>, head: Int, n: Long, tail: Long, digits: Int,
+             computed: Boolean, exact: Boolean): Int {
+    var i = head
+    var found = -1
+    var ambiguous = false
+    while (i >= 0) {
+        val index = i
+        val rate = rates[i]
+        i = rate.prior
+        if (n == rate.n && tail == rate.tail) return index
+        if (exact || computed == rate.calculated) continue
+        val places = if (digits < rate.digits) digits else rate.digits
+        if (samePrice(n,tail,rate,places)) {
+            if (found >= 0) ambiguous = true
+            found = index
+        }
+    }
+    return if (ambiguous) -1 else found
+}
+
+fun rateKey(symbol: String, currency: String, day: String, fixed: Boolean): String =
+    code(symbol,code(currency,code(day,if (fixed) "fixed" else "ordinary")))
+
+fun replaceLot(p: Posting, raw: String, weight: Amount): Posting =
+    Posting(p.account.clone(),copyAmount(p.units),copyAmount(weight),p.note.clone(),raw.clone(),p.marker.clone(),
+            p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
+
+// Resolve written prices before settlement: the cost of a named sale
+// comes from the original lot, not the rounded price used to name it.
+fun namedPrice(t: Transaction, p: Posting, o: Options, inout pool: LotPool): Posting {
+    val raw = before(tradeText(p.raw)," @")
+    if (!raw.contains(" {") || !raw.contains(" [") || raw.contains(" (") || raw.contains(" {{")) return copyPost(p)
+    val wide = preciseAnnotation(raw,o,p.line)
+    val a = if (wide == null) settlementPrice(raw,o,p.line) else
+        Amount(wide.symbol.clone(),wide.n/(wide.basis/1000000000L),wide.style)
+    if (a.symbol == "" || a.n < 0L) return copyPost(p)
+    val lot = details(t,p,o)
+    val key = rateKey(p.units.symbol,a.symbol,lot.day,lot.fixed)
+    val tail = priceTail(lot.extra)
+    val selected = pool.resolve(key,a.n,tail,a.style.precision,false,true,false)
+    // Even an unseen intermediate lot (before applying a tag or fixation)
+    // supplies the origin used by --lots-actual.
+    if (selected.calculated && o.has("--lots-actual")) pool.inherited[p.line] = selected.dated
+    val n = selected.n
+    if (n == a.n && selected.tail == tail) return copyPost(p)
+    val marker = if (lot.fixed) " {=" else " {"
+    // Reparse a journal literal, never a grouped display price.
+    val extra = lotTail(selected.tail,1000000000L)
+    val digits = decimal(n,if (extra == "") 0 else 9,false,o.has("--decimal-comma"))+extra
+    val value = digits+" "+commodityName(a.symbol,true)
+    val updated = before(p.raw," {")+marker+value+"}"+after(p.raw,"}")
+    val rate = preciseAnnotation(updated,o,p.line)
+    val cost = if (hasTrade(p.raw)) copyAmount(p.weight)
+        else if (rate != null) Amount(a.symbol.clone(),applyRatio(p.units.n,rate.n,rate.basis),p.weight.style)
+        else Amount(a.symbol.clone(),multiply(p.units.n,n),p.weight.style)
+    return replaceLot(p,updated,cost)
+}
+
+// Register trades only after all written annotations in the transaction.
+// A typed match changes the lot shown, never the actual exchange amount.
+// A fixed cost first creates an ordinary exchange. Its fixed copy can
+// reuse an exact fixed price but must not round into a typed fixed lot.
+fun tradedPrice(t: Transaction, p: Posting, o: Options, styles: MutableMap<String,Style>,
+                inout pool: LotPool): LotRate? {
+    val raw = tradeText(p.raw)
+    val units = before(raw," @")
+    val trade = before(after(raw," @")," =").trim()
+    if (trade == "" || hasDetails(trade) || units.contains(" ((") || p.units.n == 0L ||
+        p.weight.symbol == "" || p.weight.style.precision > 9) return null
+    val wide = wideTrade(p.raw,o,p.line)
+    if (wide != null && !wideLotReport(o)) return null
+    val total = trade.startsWith("@")
+    val source = if (total) rest(trade,1).trim() else trade.clone()
+    val fixed = source.startsWith("=")
+    var day = postDate(t,p,o)
+    if (units.contains(" [")) {
+        val named = details(t,p,o)
+        day = named.day.clone()
+    }
+    val known = styles["\0quote"+p.weight.symbol] ?: unitStyle()
+    val other = pool.currencies[p.weight.symbol] ?: unitStyle()
+    val style = if (known.precision > other.precision) known else other
+    val places = p.units.style.precision+style.precision+6
+    val key = rateKey(p.units.symbol,p.weight.symbol,day,fixedLot(p.raw))
+    // Do not turn a valid total into a range error in an ordinary balance.
+    // Beyond billionths an inexact quotient can cross a rounding midpoint.
+    if (total) {
+        val quantity = abs(p.units.n)
+        val cost = abs(p.weight.n)
+        if (cost/quantity >= 9223372036L) return null
+        if (places > 9 && (!wideLotReport(o) || places > 18) && 1000000000L%(quantity/commonFactor(cost,quantity)) != 0L) {
+            // Omitting an unrepresentable candidate can turn a tie into a
+            // false unique hit. Keep exact lookup available for this shape.
+            pool.uncertain[key.clone()] = true
+            if (fixed) pool.uncertain[rateKey(p.units.symbol,p.weight.symbol,day,true)] = true
+            return null
+        }
+    }
+    val sourceDigits = if (wide != null) wide.style.precision else p.weight.style.precision
+    val digits = sourceDigits+p.units.style.precision+6+(if (total) 0 else p.units.style.precision)
+    var rate = 0L
+    var tail = 0L
+    // Per-unit trades and total costs compete for the same later
+    // annotation. Dropping a wide trade can turn a tie into a false sale.
+    if (wide != null) {
+        val value = displayRate(wide,style.precision+p.units.style.precision)
+        val scale = value.basis/1000000000L
+        rate = value.n/scale
+        tail = value.n%scale*(1000000000L/scale)
+    } else if (total && wideLotReport(o) && places > 9 && places <= 18) {
+        val unit = totalLotRate(p.weight.n,p.units.n,places)
+        rate = unit.n
+        tail = priceTail(unit.extra)
+    } else if (total) rate = abs(unitLotRate(p.weight.n,p.units.n,places))
+    else {
+        val written = styledAmount(source,"",o.has("--decimal-comma"),styles)
+        rate = written.n
+    }
+    if (rate < 0L) return null
+    if (!total && places < 9 && oversizedRate(largeTradeRate(rate,1000000000L,places))) {
+        // An omitted computed price must never turn an ambiguous match
+        // into a unique one. Keep exact matching for this journal key.
+        pool.uncertain[key.clone()] = true
+        if (fixed) pool.uncertain[rateKey(p.units.symbol,p.weight.symbol,day,true)] = true
+        return null
+    }
+    val price = if (total || places >= 9) rate else rounded(rate,places)
+    val matched = pool.resolve(key,price,tail,digits,true,units.contains(" ["),false)
+    if (units.contains(" {")) return null
+    if (fixed) {
+        val fixedKey = rateKey(p.units.symbol,p.weight.symbol,day,true)
+        val saved = pool.resolve(fixedKey,matched.n,matched.tail,matched.digits,matched.calculated,matched.dated,true)
+        if (saved.calculated) return null
+        return saved
+    }
+    if (matched.calculated) return null
+    return matched
+}

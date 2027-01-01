@@ -1,0 +1,75 @@
+package ledger
+import koven.text.*
+import numbers.priceComponent
+
+// A cost is written per original unit. The expression evaluator reads
+// the price per second, even when the register promotes the quantity.
+fun pricedTime(p: Posting, o: Options): Boolean {
+    borrow val unit = p.units.symbol
+    return (unit == "h" || unit == "m" || unit == "s") && o.command == "reg" && unitLotReport(o) &&
+        !o.largerUnits.contains(unit) && !o.smallerUnits.contains(unit) &&
+        (hasTrade(p.raw) || p.raw.contains(" {"))
+}
+
+fun timeUnits(p: Posting, o: Options): Amount {
+    val n = if (p.units.symbol == "s") p.units.n else seconds(p.units).n
+    val style = lotStyleOr(o.lotStyles,"s",unitStyle())
+    return Amount("s",n,style)
+}
+
+fun reportPriceStyle(unit: String, base: Style, o: Options): Style {
+    var style = base
+    if (o.has("--limit") || o.has("--display")) {
+        var units: MutableMap<String,Style> = mutableMapOf()
+        priceDigits(o.opt("--limit"),&units)
+        priceDigits(o.opt("--display"),&units)
+        val literal = units[unit] ?: style
+        if (literal.precision > style.precision)
+            style = Style(literal.precision,style.prefix,style.spaced,style.grouped,style.comma)
+    }
+    return style
+}
+
+fun timeAnnotation(rate: Value, lot: Lot, o: Options, full: Boolean, scale: Int): String {
+    val unit = before(rate.text,"\0")
+    val places = pricePlaces(rate).toInt()+(if (scale == 1) 0 else 7)
+    val raw = priceComponent(component(priceTop(rate),"*",scale.toString()),"/",priceBottom(rate),places)
+        ?: unsupported("time lot precision")
+    val style = reportPriceStyle(unit,rate.style,o)
+    val label = priceLabel(raw,commodityName(unit,true),style)
+    val suffix = (if (lot.fixed) " {=" else " {")+label+"}"
+    return completeAnnotation("s",lot,o,full,code(unit,raw),suffix)
+}
+
+// A running total can cross an hour boundary without a new price.
+// Cache the three denominations separately from the original lot key.
+fun timeQuotes(p: Posting, lot: Lot, o: Options, inout quotes: MutableMap<String,String>): Unit {
+    if (!pricedTime(p,o) || lot.price.kind != 1 || (!o.has("--lots") && !o.has("--lot-prices"))) return
+    val rate = boundAnnotation(lot,p,o)
+    // The hourly multiple of a written time price terminates. It is a
+    // common identity even when seconds have a recurring decimal.
+    val common = code("\0time-key",timeAnnotation(rate,lot,o,false,3600))
+    if (quotes.contains(common)) return
+    val key = timeAnnotation(rate,lot,o,false,1)
+    quotes[code("\0time-precision",common)] = rate.n.toString()
+    quotes[common] = key.clone()
+    for (scale in arrayOf(1,60,3600)) {
+        val symbol = timeAnnotation(rate,lot,o,false,scale)
+        quotes[code("\0time"+scale.toString(),key)] = symbol
+    }
+}
+
+fun lotDisplay(styles: MutableMap<String,Style>, symbol: String, n: Long, o: Options): String {
+    if (o.lotQuotes.size == 0 || !symbol.contains("\0")) return display(styles,symbol,n)
+    if (!symbol.startsWith("s\0") || !o.lotQuotes.contains(code("\0time1",symbol))) return display(styles,symbol,n)
+    val scale = if (o.has("--base") || abs(n) < 60000000000L) 1 else if (abs(n) < 3600000000000L) 60 else 3600
+    val key = code("\0time"+scale.toString(),symbol)
+    val style = styles["s"] ?: unitStyle()
+    return display(styles,get(o.lotQuotes,key),if (scale == 1) rounded(n,style.precision) else n)
+}
+
+fun timeSymbol(rate: Value, lot: Lot, o: Options, full: Boolean): String {
+    val common = code("\0time-key",timeAnnotation(rate,lot,o,false,3600))
+    if (o.lotQuotes.contains(common) && (!full || o.has("--lots"))) return get(o.lotQuotes,common)
+    return timeAnnotation(rate,lot,o,full,1)
+}

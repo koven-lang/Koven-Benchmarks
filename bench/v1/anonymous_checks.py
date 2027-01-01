@@ -42,11 +42,33 @@ def reports(source):
             yield ["bal", "--anon", *flags, *TOTAL], data
 
 
+def print_guards():
+    args = ["print", "--anon", "@Private"]
+    source = (b"2024/01/01 * (PrivateCode) Private ; PrivateNote\n"
+              b"    Assets:Broker    3 HIDDEN {{=USD100}} [2024/01/01] (Private)\n    Assets:Other\n\n")
+    for amount in (b"3 HIDDEN {{USD1}", b"3 HIDDEN (note) @@ ($20)", b"3 HIDDEN (@) $5 (note)",
+                   b"3 HIDDEN (note) @ ($5)", b"3 HIDDEN (@@)", b"3 HIDDEN ((Private))"):
+        yield args, source + b"2024/01/03 Private\n    Assets:Broker    " + amount + b"\n    Assets:Other\n"
+    for extra in (["--price-db", "Private"], ["--format", "%a"], ["--lots"], ["extra"]):
+        yield [*args, *extra], source
+    yield args, source + b"include Private\n"
+
+
 def guards():
+    yield from print_guards()
     for flags in ([], ["--format", "%a"], ["--format", "%/%(account)"],
                   ["--format", "%/%(scrub(display_total))%/%A"], ["--append-format", "%a", *TOTAL],
                   ["--group-by", "payee", *TOTAL], ["--strict", *TOTAL], ["--price-db", "Private", *TOTAL]):
         yield ["bal", "--anon", *flags], BOOK
+    # Anonymous lot reports may print only the amount. No different field,
+    # second format or extra journal may restore information stripped here.
+    lots = ["reg", "--anon", "--lots", "--format", r"%(amount)\n"]
+    for flag in (["--format", r"%(payee)\n"], ["--prepend-format", "%a"],
+                 ["-f", "Private.dat"], ["--price-db", "Private.db"], ["--group-by", "payee"]):
+        yield [*lots, *flag], BOOK
+    for raw in (b"1 HIDDEN ((Private))", b"1 HIDDEN [Private]", b"1 HIDDEN {Private}",
+                b"1 HIDDEN (Private) @ $3", b"1 HIDDEN @@ Private"):
+        yield lots, b"2024/01/01 Private\n    Private    " + raw + b"\n    Equity\n"
     for command in ("print", "reg", "accounts", "payees"):
         yield [command, "--anon"], BOOK
     for data in (b"--format %a\n", b"include Private\n", b"2024/01/01 Private\n    Private  HIDDEN\n",

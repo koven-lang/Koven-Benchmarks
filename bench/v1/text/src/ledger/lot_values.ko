@@ -1,0 +1,101 @@
+package ledger
+import koven.text.*
+
+// A valuation follows all holders of an annotated lot. Plain quantities
+// have no shared lot and retain the posting's own valuation.
+fun valueKey(t: Transaction, p: Posting, lot: Lot): String {
+    if (lot.price.kind == 0 && lot.day == "" && lot.tag == "")
+        return code(t.id.toString(),code(p.line.toString(),p.account))
+    return sharedValueKey(p.units.symbol,lot.price,lot.extra,lot.fixed,lot.day,lot.tag)
+}
+
+fun sharedValueKey(symbol: String, cost: Value, extra: String, fixedPrice: Boolean, day: String, tag: String): String {
+    val price = if (cost.kind == 17) code(before(cost.text,"\0"),"~"+extra)
+                else code(cost.text,code(cost.n.toString(),extra))
+    val fixed = if (fixedPrice) "fixed" else "ordinary"
+    return code(symbol,code(price,code(day,code(tag,fixed))))
+}
+
+fun writtenValue(raw: String): String {
+    if (!raw.contains(" ((")) return ""
+    val units = before(before(tradeText(raw)," @")," =")
+    val text = after(units," ((").trim()
+    if (!text.endsWith("))")) return ""
+    return drop(text,2).trim()
+}
+
+fun noteValuation(t: Transaction, p: Posting, o: Options): String {
+    for (line in p.note.lines()) {
+        val tag = line.trim()
+        if (!lower(tag).startsWith("value:")) continue
+        val body = after(tag,":").trim()
+        if (!body.startsWith(":")) return body
+        val total = rest(body,1).trim()
+        if (total == "market(amount, post.date, exchange)" && hasTrade(p.raw)) {
+            if (p.units.n == 0L || p.units.symbol == p.weight.symbol) return ""
+            return stringOf(Value(1,p.weight.symbol.clone(),divide(p.weight.n,p.units.n),p.weight.style))
+        }
+        var env = initial(o)
+        env["date"] = calendar(postDate(t,p,o))
+        env["amount"] = valOf(p.units)
+        val value = if (valueLiteral(total)) valOf(amount(total,"",false)) else evalExpression(total,&env,0)
+        if (value.kind != 1 || p.units.n == 0L) return total
+        val n = rounded(divide(value.n,p.units.n),value.style.precision)
+        return stringOf(Value(1,value.text.clone(),n,value.style))
+    }
+    return ""
+}
+
+fun defaultValuation(holder: String, symbol: String, o: Options, names: MutableMap<String,String>): String {
+    val account = get(names,code("account-value",holder))
+    if (account != "") return account
+    if (o.has("--account-value-expr")) return o.opt("--account-value-expr")
+    val commodity = get(names,code("value",symbol))
+    if (commodity != "") return commodity
+    if (o.has("--commodity-value-expr")) return o.opt("--commodity-value-expr")
+    return o.opt("--value-expr")
+}
+
+fun collectValuations(entries: MutableList<Entry>, names: MutableMap<String,String>, o: Options,
+                      inout declared: MutableMap<String,Style>): MutableMap<String,String> {
+    var values: MutableMap<String,String> = mutableMapOf()
+    val fallback = names.contains("lot-valuation") || o.has("--value-expr") || o.has("--account-value-expr") || o.has("--commodity-value-expr")
+    for (entry in entries) {
+        for (p in entry.posts) {
+            if (p.units.n == 0L || (!fallback && !p.note.contains(":") && !p.raw.contains(" (("))) continue
+            val explicit = writtenValue(p.raw)
+            var formula = if (explicit != "") explicit.clone() else noteValuation(entry.transaction,p,o)
+            if (formula == "") formula = defaultValuation(p.account,p.units.symbol,o,names)
+            if (formula == "") continue
+            if (valueLiteral(formula)) {
+                val price = amount(formula,"",false)
+                if (!names.contains(code("format",price.symbol))) remember(&declared,price.symbol,price.style)
+            }
+            if (explicit != "") continue
+            val lot = basicLot(entry.transaction,p,o)
+            val key = valueKey(entry.transaction,p,lot)
+            if (!values.contains(key)) values[key.clone()] = formula.clone()
+        }
+    }
+    return values
+}
+
+fun details(t: Transaction, p: Posting, o: Options): Lot {
+    val lot = basicLot(t,p,o)
+    var source = writtenValue(p.raw)
+    if (source == "" && o.lotValues.size > 0) source = get(o.lotValues,valueKey(t,p,lot))
+    if (source == "") return lot
+    return Lot(dup(lot.price),lot.fixed,lot.day.clone(),lot.tag.clone(),lot.extra.clone(),source)
+}
+
+// Render without evaluating an expression. Keep the original separately:
+// two different source expressions may print alike.
+fun showValuation(source: String): String {
+    if (valueLiteral(source)) return "{"+stringOf(valOf(amount(source,"",false)))+"}"
+    val shown = showNode(source,0,"#",true)
+    if (shown != source || source.contains("(") || source.startsWith("{")) return shown
+    for (c in source.toCharArray()) {
+        if (digit(c)) return "{"+shown+"}"
+    }
+    return shown
+}

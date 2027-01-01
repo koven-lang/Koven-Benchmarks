@@ -1,0 +1,144 @@
+package ledger
+import koven.text.*
+import pattern.*
+
+// A single colon stores text. Double colons retain an expression, including
+// its type, for evaluation in the item's scope.
+class TagField(val raw: String, val typed: Boolean, val start: Int)
+
+fun tagFields(note: String): MutableMap<String,TagField> {
+    var fields: MutableMap<String,TagField> = mutableMapOf()
+    var offset = 0
+    for (row in note.lines()) {
+        val start = offset
+        offset = offset+row.byteLength()+1
+        if (!row.contains(":")) continue
+        var line = row.trim()
+        while (line.startsWith(";")) { line = rest(line,1).trim() }
+        var first = true
+        while (line != "") {
+            val word = before(before(line," "),"\t")
+            line = rest(line,word.byteLength()).trim()
+            if (word.byteLength() < 2) continue
+            if (word.startsWith(":") && word.endsWith(":")) {
+                for (tag in split(word,":")) {
+                    if (tag != "") fields[lower(tag)] = TagField("",false,start)
+                }
+            } else if (first && word.endsWith(":")) {
+                val typed = word.endsWith("::")
+                fields[lower(drop(word,if (typed) 2 else 1))] = TagField(line.clone(),typed,start)
+                break
+            }
+            first = false
+        }
+    }
+    return fields
+}
+
+fun tagFunction(name: String): Boolean =
+    name == "has_tag" || name == "has_meta" || name == "tagged" || name == "tag" || name == "meta"
+
+// A typed tag is evaluated where it was written. A date directive
+// below the tag changes the report row but cannot alter that earlier value.
+fun tagDates(prefix: String, post: Boolean, inout scope: MutableMap<String,Value>): Unit {
+    val initial = resolve(scope,"\0header-day")
+    val year = before(initial.text,"/")
+    val day = noteDay(prefix,false)
+    val aux = noteDay(prefix,true)
+    val primary = if (day != "") calendar(date(day,year)) else if (post) resolve(scope,"parent.date") else dup(initial)
+    val secondary = if (aux != "") calendar(date(aux,year)) else resolve(scope,if (post) "parent.aux_date" else "\0header-aux")
+    val useAux = truth(resolve(scope,"\0use-aux")) && secondary.kind != 0
+    scope["primary_date"] = dup(primary)
+    scope["aux_date"] = dup(secondary)
+    scope["date"] = if (useAux) secondary else primary
+}
+
+// Earlier definitions are visible to a typed tag, including an earlier
+// definition of itself. Later comments and child postings are outside it.
+fun fieldValue(field: TagField, note: String, post: Boolean, env: MutableMap<String,Value>, depth: Int): Value {
+    if (!field.typed) return text(field.raw)
+    var scope: MutableMap<String,Value> = mutableMapOf()
+    for (key in arrayOf("today","now","date","payee","code","cleared","pending","uncleared","primary_date",
+                        "aux_date","\0fold","\0header-day","\0header-aux","\0use-aux")) {
+        if (env.contains(key)) scope[key.clone()] = resolve(env,key)
+    }
+    if (env.contains("\0definitions")) {
+        copyDefinitions(env,&scope)
+        if (env.contains("beg_line")) scope["\0tag-line"] = resolve(env,"beg_line")
+    }
+    // A transaction tag is evaluated once in its owner's scope.
+    // A posting's own date or clearing state cannot change its value.
+    for (key in arrayOf("date","cleared","pending","primary_date","aux_date","uncleared")) {
+        val slot = "parent."+key
+        if (env.contains(slot)) {
+            scope[slot.clone()] = resolve(env,slot)
+            if (!post) scope[key.clone()] = resolve(env,slot)
+        }
+    }
+    val earlier = text(cut(note,0,field.start))
+    if (scope.contains("\0header-day")) tagDates(earlier.text,post,&scope)
+    if (post) {
+        for (key in arrayOf("account","amount","cost","virtual","real","\0parent-tags")) {
+            if (env.contains(key)) scope[key.clone()] = resolve(env,key)
+        }
+        // Automatic postings acquire their transaction after deferred notes.
+        if (env.contains("\0detached-tags")) {
+            scope["payee"] = text("")
+            scope["\0parent-tags"] = text("")
+            scope["\0detached-tags"] = flagValue(true)
+        }
+        scope["\0post-tags"] = dup(earlier)
+    }
+    scope["note"] = earlier
+    return evalExpression(field.raw,&scope,depth+1)
+}
+
+// null permits inheritance. A missing value on a matching *mask* instead
+// shadows the parent even when the optional value pattern rejects the row.
+fun itemTag(note: String, post: Boolean, key: ReportMask, literal: Boolean, value: Value, lookup: Boolean,
+            env: MutableMap<String,Value>, depth: Int): Value? {
+    if (!note.contains(":")) return null
+    val fields = tagFields(note)
+    var best = ""
+    var result = nothing()
+    var matched = false
+    for ((name,field) in fields) {
+        if (best != "" && name >= best) continue
+        val source = if (key.fold) foldMask(name) else name.clone()
+        if (find(key.pattern,source.toCharArray(),0,literal,false).start < 0) continue
+        matched = true
+        if (!lookup && value.kind == 0) return flagValue(true)
+        var data = fieldValue(field,note,post,env,depth)
+        if (data.kind == 2 && data.text == "") data = nothing()
+        if (value.kind != 0 && (data.kind == 0 || !accepts(reportMask(value.text,false,key.fold),stringOf(data)))) continue
+        if (!lookup) return flagValue(true)
+        if (literal && data.kind == 0) return null
+        best = name.clone()
+        result = data
+    }
+    if (!matched) return null
+    return if (lookup) result else flagValue(false)
+}
+
+fun reportTag(name: String, key: Value, value: Value, env: MutableMap<String,Value>, depth: Int): Value {
+    val literal = key.kind != 5
+    // --ignore-diacritics applies only to mask lookups.
+    val mask = reportMask(key.text,literal,!literal && env.contains("\0fold"))
+    return maskedTag(name,mask,literal,value,env,depth)
+}
+
+fun maskedTag(name: String, mask: ReportMask, literal: Boolean, value: Value, env: MutableMap<String,Value>, depth: Int): Value {
+    val parent = name.startsWith("parent.")
+    val op = if (parent) rest(name,7) else name.clone()
+    val lookup = op == "tag" || op == "meta"
+    if (!parent && !env.contains("\0tags") && env.contains("\0post-tags")) {
+        val ownNote = resolve(env,"\0post-tags")
+        val found = itemTag(ownNote.text,true,mask,literal,value,lookup,env,depth)
+        if (found != null) return found
+    }
+    val slot = if (env.contains("\0tags")) "\0tags" else if (env.contains("\0parent-tags")) "\0parent-tags" else "note"
+    val note = resolve(env,slot)
+    val inherited = itemTag(note.text,false,mask,literal,value,lookup,env,depth)
+    if (inherited != null) return inherited
+    return if (lookup) nothing() else flagValue(false)
+}

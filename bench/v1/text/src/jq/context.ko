@@ -1,25 +1,37 @@
 package jq
+import koven.io.File
 import koven.text.*
+import koven.system.currentDirectory
 import koven.time.systemNow
+import pattern.segment
 
-class Context(var libraries: MutableList<String>, var cwd: String, var executable: String,
-              var files: MutableList<Int>, var lines: MutableList<Int>, var last: Int, var line: Int, val darwin: Boolean)
+class Context(var libraries: MutableList<String>, var defaults: Boolean, var programDir: String, var jqDir: String,
+              var files: MutableList<Int>, var lines: MutableList<Int>, var last: Int, var line: Int, val darwin: Boolean,
+              var globals: Int, var pending: InputFiles?)
 
-fun environment(darwin: Boolean): Context = Context(mutableListOf(),"","",empty(),empty(),0,0,darwin)
+fun environment(darwin: Boolean): Context = Context(mutableListOf(),false,".",".",empty(),empty(),0,0,darwin,-1,null)
+
+// jq uses dirname(argv[0]) without resolving '.', '..' or links.
+fun parentDirectory(path: String): String {
+    val a = path.toCharArray()
+    var i = a.size
+    while (i > 0 && a[i-1] == '/') { i = i-1 }
+    if (i == 0 && a.size > 0) return "/"
+    while (i > 0 && a[i-1] != '/') { i = i-1 }
+    if (i == 0) return "."
+    while (i > 1 && a[i-1] == '/') { i = i-1 }
+    return segment(a,0,i)
+}
 
 fun searchList(inout p: Pool): Int {
-    if (p.context.libraries.size == 0) {
-        val home = p.str("~/.jq")
-        val lib = p.str("$ORIGIN/../lib/jq")
-        val parent = p.str("$ORIGIN/../lib")
-        return p.array(mutableListOf(home,lib,parent))
-    }
     val n = p.context.libraries.size
     var labels = empty()
     var i = 0
     while (i < n) {
         val name = textAt(p.context.libraries,i)
-        labels.add(p.str(name))
+        // jq keeps the spelling of a missing -L path.
+        val shown = if (!p.context.defaults && File.metadata(name) is Ok) absoluteDisplay(name) else name.clone()
+        labels.add(p.str(shown))
         i = i+1
     }
     return p.array(labels)
@@ -36,13 +48,13 @@ fun lineCount(data: Array<Char>): Int {
 }
 
 fun inputName(p: Pool): Int {
-    if (p.cursor == 0) return 0
+    if (p.cursor == 0 || p.cursor > p.data.size+1) return 0
     if (p.cursor > p.context.files.size) return p.context.last
     return p.context.files[p.cursor-1]
 }
 
 fun inputNumber(p: Pool): Int {
-    if (p.cursor == 0) return 0
+    if (p.cursor == 0 || p.cursor > p.data.size+1) return 0
     if (p.cursor > p.context.lines.size) return p.context.line
     return p.context.lines[p.cursor-1]
 }
@@ -52,6 +64,32 @@ fun record(inout p: Pool, size: Int, line: Int): Unit {
         p.context.lines.add(line)
         val name = p.context.last
         p.context.files.add(name)
+    }
+}
+
+// Resolve only the display value. Keep the original directory for file opens
+// so the OS handles links and .. there. Neither -f nor -L can resolve links here.
+fun absoluteDisplay(directory: String): String {
+    var path = directory.clone()
+    if (!directory.startsWith("/")) {
+        val cwd = currentDirectory()
+        if (cwd is Err) return directory.clone()
+        if (directory == ".") return cwd.success
+        path = cwd.success+"/"+directory
+    }
+    val parts = path.split("/")
+    if (parts is Err) unsupported("program directory")
+    var names: MutableList<String> = mutableListOf()
+    for (part in parts.success) {
+        if (part == "..") {
+            if (names.size > 0) {
+                val removed = names.removeLast()
+            }
+        } else if (part != "" && part != ".") names.add(part.clone())
+    }
+    if (names.size == 0) return "/"
+    return buildString { b ->
+        for (part in names) { b.append("/"+part) }
     }
 }
 
@@ -66,9 +104,12 @@ fun metadataValue(inout p: Pool, name: String): Int {
         val n = inputNumber(p)
         return p.int(n)
     }
-    if (name == "get_prog_origin" || name == "get_jq_origin") {
-        val value = if (name == "get_prog_origin") p.context.cwd.clone() else p.context.executable.clone()
-        if (value == "") unsupported("pass process paths explicitly")
+    if (name == "get_prog_origin") {
+        val origin = absoluteDisplay(p.context.programDir)
+        return p.str(origin)
+    }
+    if (name == "get_jq_origin") {
+        val value = p.context.jqDir.clone()
         return p.str(value)
     }
     return -1

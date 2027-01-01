@@ -31,7 +31,7 @@ fun scalarValue(num: Long, den: Long, precision: Int): Value {
     val g = commonFactor(abs(num),den)
     val n = num/g
     val d = den/g
-    val style = Style(precision,false,false,false,false)
+    val style = Style(precision,false,false,'\0',false)
     if (1000000000L%d == 0L && (precision >= 9 || evalScale(precision)%d == 0L)) {
         val factor = 1000000000L/d
         if (abs(n) <= 9223372036854775807L/factor) return Value(1,"",n*factor,style)

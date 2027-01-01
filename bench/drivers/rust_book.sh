@@ -15,13 +15,19 @@ compile() {
 }
 search="$BOOK/listings/ch12-an-io-project/listing-12-24"
 web="$BOOK/listings/ch21-web-server/no-listing-07-final-code"
-rustc --edition=2024 --test "$search/src/lib.rs" -o "$bin/tests"
-"$bin/tests" | tee "$EVIDENCE/book-unit.txt"
-grep -F '2 passed; 0 failed; 0 ignored' "$EVIDENCE/book-unit.txt"
-compile minigrep "$search"
+if [[ ${1:-} != pool ]]; then
+    rustc --edition=2024 --test "$search/src/lib.rs" -o "$bin/tests"
+    "$bin/tests" | tee "$EVIDENCE/book-unit.txt"
+    grep -F '2 passed; 0 failed; 0 ignored' "$EVIDENCE/book-unit.txt"
+    compile minigrep "$search"
+fi
 compile hello "$web"
 "$K" build --project "$P/network/project.toml" --entry server.pool -o "$bin/pool"
 python3 -B "$P/pool_checks.py" "$BOOK" "$bin/hello" "$bin/pool" "$EVIDENCE/pool.json"
+if [[ ${1:-} == pool ]]; then
+    (cd "$bin" && sha256sum hello pool) > "$EVIDENCE/book-binaries.sha256"
+    exit 0
+fi
 for entry in book testInsensitive run; do
     "$K" build --project "$P/text/project.toml" --entry "minigrep.$entry" -o "$bin/$entry"
 done

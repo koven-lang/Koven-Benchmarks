@@ -1,5 +1,6 @@
 package ledger
 import koven.text.*
+import pattern.segment
 
 // Register and select use the same preferred widths. Register has four
 // separators, while select reserves a cell after every requested column.
@@ -15,7 +16,7 @@ fun optionWidth(flags: MutableMap<String,String>, key: String, fallback: Int): I
 fun widths(flags: MutableMap<String,String>, kinds: MutableList<String>): Columns {
     var columns = optionWidth(flags,"--columns",80)
     if (columns <= 0) return Columns(0,0,0,0,0,0)
-    if (kinds.size == 0 && flags.contains("--meta")) columns = columns-metaWidth(get(flags,"--meta"))
+    if (kinds.size == 0 && flags.contains("--meta")) columns = columns-metaWidth(flags)
     val defaultDate = shortDate("2024/01/01",get(flags,"--date-format")).byteLength()
     val date = optionWidth(flags,"--date-width",defaultDate)
     val period = flags.contains("interval")
@@ -70,8 +71,12 @@ fun widths(flags: MutableMap<String,String>, kinds: MutableList<String>): Column
     return Columns(date,pay,account,amount,total,meta)
 }
 
-fun metaWidth(entry: String): Int {
-    val limit = if (entry.contains(":")) integer(after(entry,":")) else 10
+fun metaWidth(flags: MutableMap<String,String>): Int {
+    if (flags.contains("--prepend-format")) return 0
+    val entry = get(flags,"--meta")
+    val raw = if (flags.contains("--meta-width")) get(flags,"--meta-width") else after(entry,":")
+    if (raw == "") return 0
+    val limit = integer(if (raw.startsWith("+")) rest(raw,1) else raw.clone())
     if (limit < 0 || limit > 10000) unsupported("metadata column width")
     return limit
 }
@@ -106,11 +111,15 @@ fun registerColumns(t: Transaction, p: Posting, o: Options, money: String, sum: 
     val parts = split(styledSum,"\n")
     val column = optionWidth(o.flags,"--prepend-width",0)
     var prefix = right(formatted(o.opt("--prepend-format"),t,p,o,money,sum),column)
-    if (o.has("--meta")) {
+    if (o.has("--meta") && !o.has("--prepend-format")) {
         val meta = o.opt("--meta")
-        val value = tagValue(memo(t,p),before(meta,":"))
-        val width = metaWidth(meta)
-        prefix = left(abbr(value,width,false),width)+prefix
+        val key = if (o.has("--meta-width")) meta.clone() else before(meta,":")
+        val value = stringOf(reportTag("tag",text(key),nothing(),bindings(t,p,o),0))
+        val width = metaWidth(o.flags)
+        val chars = value.toCharArray()
+        val shown = if (width > 1 && width <= 3 && chars.size >= width) segment(chars,0,width-1)
+            else abbr(value,width-1,false)
+        prefix = left(shown,width)
     }
     val suffix = formatted(o.opt("--append-format"),t,p,o,money,sum)
     val styled = if (color && negative) namedStyle(money,"red",o) else money.clone()

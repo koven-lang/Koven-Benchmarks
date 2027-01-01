@@ -185,9 +185,7 @@ fun expression(inout code: MutableList<Op>, a: Array<Char>, start: Int, end: Int
             code.add(Op(0,0,0,0))
             val body = atom(&code,a,at,tail,fork,level)
             val choice = branch(body,head,q.lazy)
-            // Patching the borrowed list here fails during V1 lowering.
-            // Save the replacement with its slot for the local fixup below.
-            code.add(Op(9,choice.a,fork,choice.next))
+            code[fork] = choice
             head = fork
             if (n > 0) {
                 head = body
@@ -266,12 +264,6 @@ public fun compileMode(pattern: String, literal: Boolean, ignore: Boolean, dots:
     }
     var patch = 1
     while (patch < ops.size) {
-        if (ops[patch].kind == 9 && ops[patch].end > 0) {
-            val slot = ops[patch].end
-            val left = ops[patch].a
-            val right = ops[patch].next
-            ops[slot] = Op(9,left,0,right)
-        }
         if (ops[patch].kind == 10 || ops[patch].kind == 11) {
             val kind = ops[patch].kind
             val i = ops[patch].a

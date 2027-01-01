@@ -5,7 +5,11 @@ import pattern.*
 // 0 null, 1 amount, 2 string, 3 date, 4 Boolean, 5 pattern, 6 commodity name, 7 two-commodity change, 8 absolute change.
 // A balance (9) keeps its rendered text and the index of its components
 // in this expression's environment. Never treat the index as an amount.
-// Standalone eval adds reduced scalar (10), sequence (11), instant (12), function (13), scope (14), explicit integer (15) and deferred alias (16).
+// Standalone eval adds reduced scalar (10), sequence (11), instant (12), function (13), scope (14), explicit integer (15), deferred alias (16) and file template (18).
+// Lot prices and scaled report amounts (17) retain a signed quotient and currency. The n field
+// determines printed precision, independent of the exact comparison.
+// A first nonzero quote displays an empty balance (19). It compares
+// equal to zero in any unit, but arithmetic can recover its quote currency.
 class Value(val kind: Int, val text: String, val n: Long, val style: Style)
 fun num(n: Long): Value = Value(1,"",n,unitStyle())
 fun text(s: String): Value = Value(2,s.clone(),0L,unitStyle())
@@ -14,9 +18,11 @@ fun flagValue(b: Boolean): Value = Value(4,"",if (b) 1L else 0L,unitStyle())
 fun nothing(): Value = Value(0,"",0L,unitStyle())
 fun dup(x: Value): Value = Value(x.kind,x.text.clone(),x.n,x.style)
 fun valOf(a: Amount): Value = Value(1,a.symbol.clone(),a.n,a.style)
-fun truth(x: Value): Boolean = if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
+fun truth(x: Value): Boolean = if (x.kind == 19) false else if (x.kind == 17) priceTop(x) != "0" else if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
 
 fun stringOf(x: Value): String {
+    if (x.kind == 19) return "0"
+    if (x.kind == 17) return priceLabel(rateNumber(x),before(x.text,"\0"),x.style)
     if (x.kind == 13) return lambdaText(x.text)
     if (x.kind == 15) return x.n.toString()
     if (x.kind == 14) return "<#SCOPE>"
@@ -143,6 +149,8 @@ fun scanExpression(a: Array<Char>, target: String, standalone: Boolean): Split {
             val rank = if (op == ";") 1 else if (op == "=") 2 else if (op == "->") 3 else if (separator) 4
                 else if (op == " div ") 10 else if (op == " if ") 5
                 else if (standalone && c == '.' && i > 0 && !prefix && memberDot(a,i,start)) 11
+                else if (!standalone && op == "-" && i > start && a[i-1] == '$' &&
+                         quantityStart(a,i+1) && segment(a,start,i).trim() == "$") 0
                 else if (standalone && op == "-" && !prefix && quantityStart(a,i+1) && !completedOperand(a,i,start)) 0
                 else if (precedence(op) > 0) precedence(op)+2 else 0
             if (rank > 0 && !prefix) {
@@ -177,6 +185,8 @@ fun symbolString(s: String): String {
 }
 
 fun compareValues(a: Value, b: Value): Int {
+    if (a.kind == 17 && (b.kind == 1 || b.kind == 17)) return comparePairPrice(a,b)
+    if (b.kind == 17 && a.kind == 1) return -comparePairPrice(b,a)
     if ((a.kind == 10 || b.kind == 10 || a.kind == 15 || b.kind == 15) && scalar(a) && scalar(b)) return scalarCompare(evalFraction(a),evalFraction(b))
     if ((a.kind == 1 || a.kind == 4) && (b.kind == 1 || b.kind == 4)) return if (a.n < b.n) -1 else if (a.n == b.n) 0 else 1
     val x = if (b.kind == 6 && a.kind == 2) symbolString(a.text) else stringOf(a)
@@ -192,6 +202,8 @@ fun apply(op: String, a: Value, b: Value, fold: Boolean): Value {
         return flagValue(accepts(re,stringOf(a)) == (op == "=~"))
     }
     if (precedence(op) == 6) {
+        if ((op == "==" || op == "!=") && (a.kind == 17 || b.kind == 17 || (a.kind == 1 && b.kind == 1)) &&
+            before(a.text,"\0") != before(b.text,"\0")) return flagValue(op == "!=")
         val cmp = compareValues(a,b)
         if (op == "==") return flagValue(cmp == 0)
         if (op == "!=") return flagValue(cmp != 0)
@@ -199,6 +211,11 @@ fun apply(op: String, a: Value, b: Value, fold: Boolean): Value {
         if (op == "<") return flagValue(cmp < 0)
         if (op == ">=") return flagValue(cmp >= 0)
         return flagValue(cmp <= 0)
+    }
+    if (a.kind == 17 || b.kind == 17) {
+        if ((a.kind == 1 || a.kind == 17) && (b.kind == 1 || b.kind == 17))
+            return priceOperation(a,op,b)
+        return apply(op,accountPrice(a),accountPrice(b),fold)
     }
     if (b.kind == 10 && ((a.kind == 3 && (op == "+" || op == "-")) || (a.kind == 2 && op == "*"))) {
         val q = evalFraction(b)
@@ -275,7 +292,8 @@ fun collectBalance(parts: MutableList<Value>, simplify: Boolean, inout env: Muta
     var lines = ""
     var count = 0
     for (part in parts) {
-        if (part.n == 0L) continue
+        if (part.kind == 17 && !truth(part)) continue
+        if (part.kind != 17 && part.n == 0L) continue
         val line = if (env.contains("\0eval")) evalAmountText(part,env,true) else stringOf(part)
         if (line != "") {
             if (lines != "") lines = lines+"\n"
@@ -319,8 +337,10 @@ fun balanceOperation(op: String, x: Value, y: Value, inout env: MutableMap<Strin
     while (env.contains(componentKey(id,i))) {
         val part = resolve(env,componentKey(id,i))
         if (comparison) {
-            if (if (left) part.n >= other.n else part.n <= other.n) less = false
-            if (if (left) part.n <= other.n else part.n >= other.n) more = false
+            val order = if (part.kind == 17 || other.kind == 17) comparePairPrice(part,other)
+                        else if (part.n < other.n) -1 else if (part.n == other.n) 0 else 1
+            if (if (left) order >= 0 else order <= 0) less = false
+            if (if (left) order <= 0 else order >= 0) more = false
         } else if (op == "abs" || op == "floor" || op == "ceiling" || op == "round" || op == "roundto" || op == "truncated") {
             parts.add(builtin(op,part,other,env))
         } else if (other.kind == 9) {
@@ -339,6 +359,12 @@ fun balanceOperation(op: String, x: Value, y: Value, inout env: MutableMap<Strin
     return flagValue(more == (op == ">"))
 }
 
+// A one-component balance may display "0" and still carry a nonzero
+// amount. Use that component for arithmetic, comparison and conversion.
+fun reportComponent(v: Value, env: MutableMap<String,Value>): Boolean =
+    v.kind == 9 && env.contains("\0format-amount") && !env.contains(componentKey(v.n,1)) &&
+        evalPart(v,0,env).kind == 17
+
 fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: Int): Value {
     if (depth > 80 && callFrame(env) != "") die("Expression evaluation depth limit exceeded")
     if (depth > 80) unsupported("expression depth")
@@ -350,15 +376,52 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (lotField(s)) return evalBareLot(s,&env)
         return bareSession(s,env)
     }
+    // A display amount refers back to the expression being evaluated.
+    // Check on lookup so a skipped conditional arm does not recurse.
+    if ((key == "t" || key == "display_amount") && env.contains("\0amount-context")) {
+        val context = resolve(env,"\0amount-context")
+        reportEvalError(context.text)
+        die("Expression recursion depth exceeded (257)")
+    }
     if (env.contains(key)) return evalBinding(key,env)
+    if (env.contains("\0defined-at") && callFrame(env) != "" && env.contains("\0caller:"+key))
+        return resolve(env,"\0caller:"+key)
+    if (env.contains("\0definitions") && env.contains("\0def:"+s)) return journalVariable(s,env,depth)
+    if (!env.contains("\0eval") && env.contains("parent.date")) {
+        if (s == "actual_date") return resolve(env,"primary_date")
+        if (s == "effective_date") return resolve(env,"aux_date")
+        if (s == "parent.actual_date") return resolve(env,"parent.primary_date")
+        if (s == "parent.effective_date") return resolve(env,"parent.aux_date")
+        if (s == "parent.d" || s == "parent.value_date") return resolve(env,"parent.date")
+    }
     if (s == "display_account" && env.contains("\0display-account")) {
         val expr = resolve(env,"\0display-account")
         return evalExpression(expr.text,&env,depth+1)
     }
     if (s == "should_bold") {
         if (!env.contains("\0bold-if")) return flagValue(false)
+        // Only a lookup on the active evaluation path is recursive.
+        if (env.contains("\0active-bold")) {
+            if (env.contains("\0row-context")) {
+                val context = resolve(env,"\0row-context")
+                reportEvalError(context.text)
+            }
+            die("Expression recursion depth exceeded (257)")
+        }
         val condition = resolve(env,"\0bold-if")
-        return evalExpression(condition.text,&env,depth+1)
+        env["\0active-bold"] = flagValue(true)
+        val answer = evalExpression(condition.text,&env,depth+1)
+        val _ = env.remove("\0active-bold")
+        return answer
+    }
+    if ((s == "filebase" || s == "filepath" || s == "parent.filebase" || s == "parent.filepath") && env.contains("filename")) {
+        val file = resolve(env,"filename")
+        if (file.text == "/dev/stdin") return text("")
+        val bytes = file.text.toBytes()
+        var i = bytes.size
+        while (i > 0 && bytes[i-1].toInt() != 47) { i = i-1 }
+        if (s == "filebase" || s == "parent.filebase") return text(rest(file.text,i))
+        return text(if (i == 0) "" else cut(file.text,0,i-1))
     }
     if (standardColor(s) != "") return text(s)
     val standalone = env.contains("\0eval")
@@ -402,6 +465,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         }
         val edge = if (op == "?") "c" else "l"
         var x = evalStep(edge,left,&env,depth+1)
+        if (reportComponent(x,env)) x = singleAmount(x,env)
         if (standalone && op == ";" && right.trim() == "") return x
         if (op == ".") {
             if (x.kind == 14 && x.text == "options") return evalMember(right.trim(),&env,depth)
@@ -420,13 +484,16 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         }
         if ((op == "&&" || op == "&" || op == " and ") && !expressionTruth(x,env)) return flagValue(false)
         val either = op == "||" || op == "|" || op == " or "
-        if (either && expressionTruth(x,env)) return if (standalone) x else flagValue(true)
+        if (either && expressionTruth(x,env)) return if (standalone || env.contains("\0format-amount")) x else flagValue(true)
         var y = evalStep("r",right,&env,depth+1)
-        if (op == ";" || (standalone && (either || op == "&&" || op == "&" || op == " and "))) return y
+        if (reportComponent(y,env)) y = singleAmount(y,env)
+        if (op == ";" || ((standalone || env.contains("\0format-amount")) &&
+            (either || op == "&&" || op == "&" || op == " and "))) return y
         // Null and an empty string display identically but compare unequal.
         if (standalone && (op == "==" || op == "!=") && (x.kind == 0 || y.kind == 0))
             return flagValue((x.kind == y.kind) == (op == "=="))
-        if (standalone) badTypes(op,x,y,env)
+        if (standalone || (env.contains("\0tag-root") && (op == "<" || op == ">" || op == "<=" || op == ">=") &&
+                ((x.kind == 4 && y.kind == 1) || (x.kind == 1 && y.kind == 4)))) badTypes(op,x,y,env)
         if ((x.kind == 11 || y.kind == 11) && precedence(op) == 6 && op != "=~" && op != "!~")
             return sequenceCompare(x,op,y,env)
         if (standalone && x.kind == 1 && y.kind == 1 && x.text != "" && y.text != "" && x.text != y.text &&
@@ -463,15 +530,49 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (standalone && (op == "+" || op == "-" || op == "==" || op == "!=") &&
             (x.kind == 1 || x.kind == 9) && (y.kind == 1 || y.kind == 9) &&
             (x.kind == 9 || y.kind == 9 || x.text != "" || y.text != "")) return evalMoney(op,x,y,&env)
-        // Only an actual zero quote retains a commodity. The display
-        // zero of a nonzero first quote also matches monetary zero.
-        if ((op == "==" || op == "!=") && x.kind == 1 && y.kind == 1 && x.n == 0L && y.n == 0L &&
-            x.text != y.text && env.contains("\0price") && resolve(env,"\0price").n == 0L) return flagValue(op == "!=")
+        if (x.kind == 19 || y.kind == 19) {
+            val other = if (x.kind == 19) dup(y) else dup(x)
+            if ((op == "==" || op == "!=") && (other.kind == 1 || other.kind == 19))
+                return flagValue((other.n == 0L) == (op == "=="))
+            if (op == "+" && other.kind == 1 && other.n == 0L && other.text == "")
+                return if (x.kind == 19) x else y
+            val scale = op == "*" || op == "/"
+            if (x.kind == 19) x = if (scale) Value(1,x.text.clone(),0L,x.style) else num(0L)
+            if (y.kind == 19) y = if (scale) Value(1,y.text.clone(),0L,y.style) else num(0L)
+        }
+        if (!standalone && (op == "*" || op == "/") && (x.kind == 9 || y.kind == 9) &&
+            (includesPrice(x,env) || includesPrice(y,env))) checkPriceScale(s,op,x,y,env)
+        // Report amounts keep the exact quotient through subsequent operations.
+        // Round only at display time, using the commodity's precision.
+        val scaledAmount = (op == "*" || op == "/") && x.kind == 1 && y.kind == 1 &&
+            env.contains("\0format-amount") &&
+            ((x.text != "" && !x.text.contains("\0") && y.text == "") ||
+             (op == "*" && y.text != "" && !y.text.contains("\0") && x.text == ""))
+        if (!standalone && op == "/" && (x.kind == 17 || y.kind == 17 || scaledAmount) &&
+            (y.kind == 1 || y.kind == 17) && !truth(y)) {
+            val line = renderBody(s,0,false)
+            evalErrorHeader(line,line.byteLength(),0)
+            if (env.contains("filename") && resolve(env,"filename").text == "/dev/stdin")
+                reportEvalError("While handling posting from streamed input:\n")
+            die("Divide by zero")
+        }
+        if (scaledAmount) return priceOperation(x,op,y)
+        if (!standalone && (op == "+" || op == "-") &&
+            (x.kind == 17 || x.kind == 1 || x.kind == 9) && (y.kind == 17 || y.kind == 1 || y.kind == 9) &&
+            (includesPrice(x,env) || includesPrice(y,env)) &&
+            (x.kind == 9 || y.kind == 9 || before(x.text,"\0") != before(y.text,"\0")))
+            return priceBalance(x,op,y,&env)
         if ((x.kind == 9 || y.kind == 9) && (precedence(op) == 6 || op == "+" || op == "-" || op == "*" || op == "/")) {
             return balanceOperation(op,x,y,&env)
         }
         if (((x.kind == 7 || x.kind == 8) && y.kind == 1) || ((y.kind == 7 || y.kind == 8) && x.kind == 1)) {
             return quoteOperation(op,x,y,env)
+        }
+        // Report expressions preserve VOID as the additive identity.
+        if (!standalone && (op == "+" || op == "-")) {
+            if (y.kind == 0) return x
+            if (x.kind == 0 && op == "+") return y
+            if (x.kind == 0 && y.kind == 1) return Value(1,y.text.clone(),-y.n,y.style)
         }
         return apply(op,x,y,env.contains("\0fold"))
     }
@@ -486,8 +587,10 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (s.startsWith("-")) {
         val v = evalStep("u",rest(s,1),&env,depth+1)
         if (standalone && v.kind == 4) return flagValue(!truth(v))
-        if (standalone && v.kind == 0) return v
+        if (v.kind == 0) return v
         if (standalone && (v.kind == 3 || v.kind == 12)) negateDate(s,v,env)
+        if (v.kind == 19) return v
+        if (v.kind == 17) return negatePrice(v)
         if (v.kind == 15) return evalInteger(-v.n)
         if (v.kind == 14) unsupported("scope negation")
         if (v.kind == 10) return Value(10,v.text.clone(),-v.n,v.style)
@@ -498,11 +601,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (standalone && a[0] == '"' && digit(a[a.size-1])) return evalLiteral(s,false,&env)
     if (a[0] == '"' || a[0] == '\'') return text(literal(s))
     if (a[0] == '/' && s.endsWith("/")) return Value(5,cut(s,1,s.byteLength()-1),0L,unitStyle())
-    if (a[0] == '[' && s.endsWith("]")) {
-        val now = if (env.contains("today")) resolve(env,"today") else calendar("2030/06/15")
-        val range = dayRange(cut(s,1,s.byteLength()-1),now.text)
-        return calendar(range.start)
-    }
+    if (a[0] == '[' && s.endsWith("]")) return bracketedDate(s,env)
     if (a[0] == '{' && s.endsWith("}")) {
         val raw = cut(s,1,s.byteLength()-1)
         return if (standalone) evalLiteral(raw,true,&env) else valOf(amount(raw,"",false))
@@ -533,9 +632,18 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (s.contains("(") && s.endsWith(")")) {
         val name = before(s,"(").trim()
         var tail = drop(after(s,"("),1)
+        if (!standalone && env.contains("\0definitions") && env.contains("\0def:"+name)) {
+            val fn = journalBinding(name,env)
+            return callEval(fn,name,tail,&env,depth)
+        }
         if (standalone && (evalNeedsPair(name) || name == "print")) tail = evalArgumentList(tail,depth)
         if (standalone && evalReportCall(name)) return evalReportFunction(name,tail.trim(),&env,depth)
         if (name == "should_bold" && tail.trim() == "") return evalExpression(name,&env,depth+1)
+        val tag = !standalone && (tagFunction(name) || (name.startsWith("parent.") && tagFunction(rest(name,7))))
+        if (tag && tail.contains(",")) {
+            val pending = pendingArgs(tail)
+            if (pending.size > 2) tagFailure(name,s,pending,env,"Too many arguments to function")
+        }
         var args: MutableList<Value> = if (standalone) builtinArgs(name,tail,&env,depth) else mutableListOf<Value>()
         while (!standalone && tail != "") {
             val chars = tail.toCharArray()
@@ -543,14 +651,20 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
             val arg = if (comma.at < 0) tail.clone() else segment(chars,0,comma.at)
             if (name == "ansify_if" && args.size == 1) args.add(colorArgument(arg,&env,depth+1))
             else {
-                val value = evalExpression(arg,&env,depth+1)
+                val value = evalStep("a"+args.size.toString(),arg,&env,depth+1)
                 if (value.kind == 15) args.add(scalarValue(value.n,1L,0))
+                else if (reportComponent(value,env)) args.add(singleAmount(value,env))
                 else args.add(value)
             }
             if (comma.at < 0) break
             tail = segment(chars,comma.at+1,chars.size)
         }
+        if (tag) validateTag(name,s,args,env)
         if (standalone) checkEvalArguments(name,args,env)
+        if (tag) {
+            val second = if (args.size > 1) dup(args[1]) else nothing()
+            return reportTag(name,args[0],second,env,depth)
+        }
         if (standalone && name == "print") {
             printText("\n")
             return flagValue(true)
@@ -558,10 +672,15 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (standalone && (name == "commodity_price" || name == "set_commodity_price"))
             return sessionQuote(name,args,&env)
         if (standalone && args.size == 1) checkRounding(name,args[0],args[0],env)
-        if (standalone && name == "to_balance" && args.size > 0 && args[0].kind == 1) {
+        if (name == "to_balance" && args.size > 0 && ((standalone && args[0].kind == 1) || args[0].kind == 17)) {
             var parts: MutableList<Value> = mutableListOf()
-            if (args[0].n != 0L) parts.add(dup(args[0]))
-            return collectBalance(parts,false,&env)
+            if (truth(args[0])) parts.add(dup(args[0]))
+            val result = collectBalance(parts,false,&env)
+            // A nonzero component below the display threshold still
+            // participates in later arithmetic on this balance.
+            if (parts.size > 0 && args[0].kind == 17 && !reportTruth(args[0]))
+                return Value(9,"0",result.n,result.style)
+            return result
         }
         if (standalone && (name == "strip" || name == "scrub") && args.size > 0 &&
             (args[0].kind == 9 || args[0].kind == 11) && evalHidesLotTags(env))
@@ -588,7 +707,9 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
             if (number != null) return number
             return evalLiteral(s,false,&env)
         }
-        return valOf(amount(s,"",false))
+        val value = valOf(amount(s,"",false))
+        if (value.text != "" && env.contains("\0price-unit"+value.text)) return styledPrice(value,env)
+        return value
     }
     if (standalone && parameterName(s) && !knownEvalName(s)) evalUnknown(s,env)
     if (standalone) return evalReportOption(s,env)
@@ -620,6 +741,25 @@ fun function(name: String, args: MutableList<Value>, env: MutableMap<String,Valu
 }
 
 fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Value {
+    if (x.kind == 17 || y.kind == 17) {
+        if (name == "percent" && (x.kind == 1 || x.kind == 17) && (y.kind == 1 || y.kind == 17)) return pricePercent(x,y)
+        if (name == "min" || name == "max") return if ((compareValues(x,y) < 0) == (name == "min")) dup(x) else dup(y)
+        if (x.kind == 17) {
+            if (name == "truncated" || name == "round" || name == "unround" || name == "roundto" || name == "int" || name == "to_int")
+                return priceRounding(x,y,name)
+            if (name == "abs") return if (priceTop(x).startsWith("-")) negatePrice(x) else dup(x)
+            if (name == "quantity" || name == "clear_commodity") return Value(17,code("",after(x.text,"\0")),pricePlaces(x),unitStyle())
+            if (name == "commodity") return Value(6,before(x.text,"\0"),0L,unitStyle())
+            if (name == "floor" || name == "ceiling") return integralPrice(x,name == "ceiling")
+            // These wrappers neither attach a lot nor change the quotient.
+            if (name == "scrub" || name == "strip" || name == "to_amount") return dup(x)
+            if (name == "quoted" || name == "quoted_rfc" || name == "trim" || name == "to_sequence" || name == "to_mask")
+                return builtin(name,text(stringOf(x)),accountPrice(y),env)
+            if (name == "str" || name == "to_string") return text(stringOf(x))
+            if (name == "to_boolean" || name == "bool") return flagValue(reportTruth(x))
+        }
+        return builtin(name,accountPrice(x),accountPrice(y),env)
+    }
     if (env.contains("\0eval")) {
         if (x.kind == 2 && (name == "int" || name == "to_int")) return stringInteger(name,x.text,env)
         if (x.kind == 2 && name == "to_balance") evalCallError(env,name,x.text,true,"Cannot convert a string to a balance")
@@ -704,6 +844,7 @@ fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Va
     if (name == "to_boolean" || name == "bool") return flagValue(truth(x))
     if (name == "to_sequence") return text("("+s+")")
     if (name == "quoted" || name == "quoted_rfc") return text(quoted(s))
+    if (name == "join") return text(replaceText(s,"\n","\\n"))
     if (name == "to_mask") return Value(5,s,0L,unitStyle())
     if (name == "trim") return text(s.trim())
     if (name == "length") return num(s.toCharArray().size.toLong()*1000000000L)
@@ -716,30 +857,18 @@ fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Va
     if ((name == "scrub" || name == "strip") && x.kind == 1 && x.text.contains("\0") && env.contains("\0eval"))
         return stripEvalLot(x,env)
     if (name == "scrub" || name == "strip" || name == "unround" || name == "to_balance" || name == "to_amount") return dup(x)
-    if (name == "has_tag" || name == "tagged" || name == "tag" || name == "meta") {
-        val note = resolve(env,"note")
-        return tagValue(note.text,x,y,name == "tag" || name == "meta",env.contains("\0fold"))
-    }
     unsupported("function "+name)
 }
 
-fun tagValue(note: String, key: Value, value: Value, lookup: Boolean, fold: Boolean): Value {
-    val re = reportMask(key.text,key.kind != 5,fold)
-    for (line in note.lines()) {
-        val k = before(line,":")
-        val v = after(line,":").trim()
-        if (accepts(re,k) || (line.startsWith(":") && accepts(re,line))) {
-            if (lookup) return text(v)
-            if (value.kind == 0) return flagValue(true)
-            val expected = reportMask(value.text,value.kind != 5,fold)
-            if (accepts(expected,v)) return flagValue(true)
-        }
-    }
-    return if (lookup) nothing() else flagValue(false)
+fun bracketedDate(s: String, env: MutableMap<String,Value>): Value {
+    val now = if (env.contains("today")) resolve(env,"today") else calendar("2030/06/15")
+    val range = dayRange(cut(s,1,s.byteLength()-1),now.text)
+    return calendar(range.start)
 }
 
 fun initial(o: Options): MutableMap<String,Value> {
     var env: MutableMap<String,Value> = mutableMapOf()
+    if (o.definitions.size > 0) bindDefinitions(o.definitions,&env)
     // Reports run with redirected stdout. Only --force-color overrides it.
     val color = if (o.command == "eval") o.has("--color") else o.has("--force-color")
     env["color"] = flagValue(color)
@@ -756,18 +885,44 @@ fun initial(o: Options): MutableMap<String,Value> {
     return env
 }
 
-fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> {
+fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> =
+    bindingsAt(t,p,o,postDate(t,p,o))
+
+fun bindingsAt(t: Transaction, p: Posting, o: Options, day: String): MutableMap<String,Value> {
     var env = initial(o)
-    env["date"] = calendar(postDate(t,p,o))
-    env["datetime"] = text(postDate(t,p,o)+" "+started(t))
-    env["value_date"] = calendar(postDate(t,p,o))
+    env["date"] = calendar(day)
+    env["datetime"] = text(day+" "+started(t))
+    env["value_date"] = calendar(day)
     env["depth"] = num(split(p.account,":").size.toLong()*1000000000L)
     env["payee"] = text(t.payee)
     env["account"] = text(p.account)
     env["display_account"] = text(p.account)
-    env["aux_date"] = calendar(t.effective)
+    val aux = postingAux(t,p)
+    env["aux_date"] = if (aux == "") nothing() else calendar(aux)
+    // A posting without an explicit primary date inherits the parent's
+    // selected date. The parent itself still exposes its original date.
+    env["primary_date"] = calendar(if (postingDay(p,false) == "") dateOf(t,o) else primaryPostDate(t,p))
+    env["uncleared"] = flagValue(p.marker == "")
+    env["parent.date"] = calendar(dateOf(t,o))
+    if (t.note.contains("::") || p.note.contains("::")) {
+        env["\0header-day"] = calendar(t.date)
+        env["\0header-aux"] = if (t.effective != t.date || before(t.header," ").contains("=")) calendar(t.effective) else nothing()
+        env["\0use-aux"] = flagValue(useAuxDate(o))
+    }
+    env["parent.cleared"] = flagValue(t.marker == "*")
+    env["parent.pending"] = flagValue(t.marker == "!")
+    env["parent.uncleared"] = flagValue(t.marker == "")
+    env["payee_changed"] = flagValue(false)
+    env["parent.primary_date"] = calendar(primaryDate(t))
+    val parentAux = transactionAux(t)
+    env["parent.aux_date"] = if (parentAux == "") nothing() else calendar(parentAux)
     env["account_base"] = text(labelFor(p.account,parent(p.account)))
     env["note"] = text(memo(t,p))
+    if (p.note != "") {
+        if (p.generated) env["\0detached-tags"] = flagValue(true)
+        env["\0post-tags"] = text(p.note)
+        env["\0parent-tags"] = text(t.note)
+    }
     env["code"] = text(t.code)
     env["cleared"] = flagValue(p.marker == "*")
     env["pending"] = flagValue(p.marker == "!")
@@ -784,11 +939,15 @@ fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> {
         env["amount"] = quoteDelta(old,price,1000000000L,7)
         env["\0prior"] = old
         env["\0price"] = price
-        env["display_amount"] = if (p.weight.n == 0L) valOf(p.weight) else num(0L)
+        env["display_amount"] = if (p.weight.n == 0L) valOf(p.weight) else Value(19,p.weight.symbol.clone(),0L,p.weight.style)
     }
     env["b"] = valOf(p.weight)
-    env["d"] = calendar(postDate(t,p,o))
+    env["d"] = calendar(day)
     env["commodity"] = Value(6,p.units.symbol.clone(),0L,unitStyle())
+    if (o.command == "reg") {
+        bindOrigin(p,&env)
+        bindCount(1,&env)
+    }
     env["beg_line"] = num(p.line.toLong()*1000000000L)
     env["end_line"] = num(p.line.toLong()*1000000000L)
     env["filename"] = text(o.path)
@@ -799,7 +958,7 @@ fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> {
 
 fun included(t: Transaction, p: Posting, o: Options, filter: String): Boolean {
     var env = bindings(t,p,o)
-    return truth(evalExpression(filter,&env,0))
+    return truth(reportValue(filter,o,filter == o.opt("--limit"),&env))
 }
 
 fun evaluate(o: Options): Unit {

@@ -1,0 +1,246 @@
+package ledger
+import koven.text.*
+import numbers.weightedRatio
+
+// A C directive can give a named cash amount the same value as a
+// unitless number. Keep the symbol for balancing the written journal.
+fun cashConversion(text: String, inout o: Options): Unit {
+    val raw = before(text,";")
+    if (!raw.contains("=")) unsupported("gain conversion")
+    val source = amount(before(raw,"="),"",o.has("--decimal-comma"))
+    val target = amount(after(raw,"="),"",o.has("--decimal-comma"))
+    if (source.symbol == "" || target.symbol != "" || source.n <= 0L || source.n != target.n)
+        unsupported("gain conversion")
+    val key = code("cash",source.symbol)
+    if (o.has(key)) unsupported("duplicate gain conversion")
+    o.flags[key] = (source.style.precision+target.style.precision+6).toString()
+    o.flags["cash-conversion"] = "true"
+}
+
+fun cashUnit(symbol: String, o: Options): Boolean = symbol == "" || o.has(code("cash",symbol))
+
+// If the holding itself is a price currency, Ledger does not revalue
+// it. Its gain is a balance containing the units and the negated cost.
+// Leave ordinary converted reports on the market/quote path.
+fun gainCurrency(book: Book, o: Options): String {
+    if (o.command != "reg" || !simpleMarket(o) || !o.has("--gain") || o.has("--exchange") ||
+        o.has("--equity") || o.has("--format") || o.has("--market") || o.has("--subtotal") || o.has("interval") ||
+        o.has("--average") || o.has("--empty") || o.has("--invert") || o.has("--collapse") ||
+        o.has("--display") || o.has("--sort") || o.has("--head") || o.has("--tail") ||
+        o.has("--plot-total") || o.has("--plot-amount") || o.has("--plopen") || o.has("--revalued-only")) return ""
+    var unit = ""
+    var primary: MutableMap<String,Boolean> = mutableMapOf()
+    for (e in book.entries) {
+        for (p in e.posts) {
+            if (hasTrade(p.raw)) primary[p.weight.symbol.clone()] = true
+            if (!selected(e.transaction,p,o)) continue
+            if (p.virtual || hasDetails(p.raw) || p.raw.contains(" @@") || p.raw.contains(" @=")) return ""
+            if (!hasTrade(p.raw)) continue
+            val paid = cashUnit(p.weight.symbol,o)
+            if (paid == cashUnit(p.units.symbol,o)) return ""
+            val key = if (paid) p.units.symbol.clone() else p.weight.symbol.clone()
+            if (unit != "" && unit != key) return ""
+            unit = key.clone()
+        }
+    }
+    if (unit == "" || (!primary.contains(unit) && !book.names.contains(code("no-market",unit)))) return ""
+    return unit
+}
+
+fun priceLabel(raw: String, symbol: String, style: Style): String {
+    val whole = before(raw,".")
+    var digits = after(raw,".")
+    while (digits.byteLength() < style.precision) { digits = digits+"0" }
+    val negative = whole.startsWith("-")
+    val integer = if (negative) rest(whole,1) else whole.clone()
+    val value = decimalParts(negative,integer.toCharArray(),digits,style.grouped,style.comma)
+    val space = if (style.spaced) " " else ""
+    return if (style.prefix) symbol+space+value else value+space+symbol
+}
+
+fun averageLabel(unit: String, style: Style, day: String, value: Long, displayed: Long,
+                 cost: Long, actual: Long, prior: Long, precision: Int): String {
+    val raw = weightedRatio(value,displayed,cost,actual,prior,precision)
+    if (raw == null) unsupported("average price precision")
+    val date = if (day == "") "" else " ["+day+"]"
+    return " {"+priceLabel(raw,unit,style)+"}"+date
+}
+
+fun gainPair(cash: Long, amount: String): String {
+    if (cash == 0L) return if (amount == "") "0" else amount.clone()
+    val value = decimal(cash,0,false,false)
+    return if (amount == "") value else value+"\n"+amount
+}
+
+class AverageGain(var value: Long, var total: Long, var day: String, var label: String,
+                  var precision: Int, var scale: Int, var full: Boolean)
+
+// Display rounding reconciles the current total less this row with the
+// preceding total. Labels alone can cause a zero-quantity adjustment.
+fun averageGain(t: Transaction, p: Posting, o: Options, unit: String, style: Style, cash: Long,
+                n: Long, cost: Long, precision: Int, scale: Int, full: Boolean,
+                inout state: AverageGain, inout first: Boolean, inout money: String): String {
+    val prior = state.total
+    val total = checkedAdd(prior,n)
+    val value = checkedAdd(state.value,cost)
+    val day = if (cost != 0L && (o.has("--lot-dates") || o.has("--lots"))) postDate(t,p,o) else ""
+    if (day != "" && (state.day == "" || day < state.day)) state.day = day.clone()
+    if (scale > state.scale) state.scale = scale
+    if (precision > state.precision) state.precision = precision
+    val digits = state.precision+state.scale+6
+    val shown = if (full) total else rounded(total,style.precision)
+    val label = if (value == 0L || total == 0L) "" else averageLabel(unit,style,state.day,value,1L,0L,1L,total,digits)
+    val own = if (cost == 0L || n == 0L) "" else averageLabel(unit,style,day,cost,1L,0L,1L,n,precision+scale+6)
+    if (prior != 0L && !o.has("--no-rounding") && label != "" && (label != state.label || label != own)) {
+        val difference = if (state.full || full) shown-total else rounded(shown-total,style.precision)
+        val delta = if (difference == 0L) "0" else stringOf(Value(1,unit.clone(),difference,style))+label
+        val balance = checkedAdd(shown,-n)
+        var prev = ""
+        if (balance == prior && shown == total) {
+            val amount = if (state.full) prior else rounded(prior,style.precision)
+            prev = stringOf(Value(1,unit.clone(),amount,style))+state.label
+        } else if (balance != 0L) {
+            val before = averageLabel(unit,style,state.day,value,shown,cost,total,balance,digits+2*state.scale+6)
+            val amount = if (full || cost == 0L) balance else rounded(balance,style.precision)
+            prev = stringOf(Value(1,unit.clone(),amount,style))+before
+        }
+        val sum = gainPair(cash,prev)
+        registerLine(t,postAs(p,"<Adjustment>",false),o,delta,sum,sum,first,difference < 0L,false)
+        first = false
+    }
+    state.value = value
+    state.total = total
+    state.full = full
+    state.label = label.clone()
+    money = money+own
+    return if (shown == 0L) "" else stringOf(Value(1,unit.clone(),shown,style))+label
+}
+
+// A cost keeps its extended fraction until a native posting in that
+// commodity has joined the running balance. A hidden zero can do this.
+fun gainBalance(keys: MutableList<String>, sums: MutableMap<String,Long>, styles: MutableMap<String,Style>,
+                unit: String, full: Boolean, average: String): String {
+    var text = ""
+    for (key in keys) {
+        val balance = amountFor(sums,code("",key))
+        val style = priceStyle(styles,before(key,"\0"))
+        val shown = if (key == unit && full) balance else rounded(balance,style.precision)
+        if (shown == 0L && !(key == unit && average != "")) continue
+        if (text != "") text = text+"\n"
+        text = text+(if (key == unit && average != "") average.clone() else display(styles,key,shown))
+    }
+    return text
+}
+
+// Ordinary positions can receive their first quote after the posting.
+// Keep their units independently of the displayed gain, which can be zero.
+class GainQuotes(var open: MutableMap<String,Long>, var index: Int, var prior: String)
+
+fun gainQuotes(day: String, book: Book, o: Options, unit: String, cash: Long,
+               inout quotes: GainQuotes, inout state: AverageGain, inout average: String,
+               inout sums: MutableMap<String,Long>, inout keys: MutableList<String>): Unit {
+    while (quotes.index < book.rates.size) {
+        val date = dayOf(book.rates[quotes.index])
+        if (date > day) break
+        quotes.index = quotes.index+1
+        if (date <= quotes.prior || quotes.open.size == 0) continue
+        var rows: MutableList<Entry> = mutableListOf()
+        gainChange(quotes.open,quotes.prior,date,date,book,o,&rows)
+        quotes.prior = date.clone()
+        for (row in rows) {
+            var delta: MutableMap<String,Long> = mutableMapOf()
+            var symbols: MutableList<String> = mutableListOf()
+            for (p in row.posts) {
+                advance(&delta,&symbols,p.units.symbol,p.units.n)
+                advance(&sums,&keys,p.units.symbol,p.units.n)
+                if (p.units.symbol == unit && o.has("--average-lot-prices")) {
+                    state.total = checkedAdd(state.total,p.units.n)
+                    val style = priceStyle(book.styles,unit)
+                    state.label = if (state.total == 0L || state.value == 0L) ""
+                        else averageLabel(unit,style,state.day,state.value,1L,0L,1L,state.total,state.precision+state.scale+6)
+                    average = if (state.total == 0L) "" else display(book.styles,unit,state.total)+state.label
+                }
+            }
+            if (o.has("--no-revalued")) continue
+            val money = totals(delta,symbols,book.styles,"",0,o)
+            val sum = gainPair(cash,gainBalance(keys,sums,book.styles,unit,state.full,average))
+            registerLine(row.transaction,row.posts[0],o,money,sum,sum,true,false,false)
+        }
+    }
+    quotes.prior = day.clone()
+}
+
+fun gainLots(book: Book, o: Options, unit: String): Unit {
+    val style = priceStyle(book.styles,unit)
+    var state = AverageGain(0L,0L,"","",0,0,false)
+    var sums: MutableMap<String,Long> = mutableMapOf()
+    var keys: MutableList<String> = mutableListOf()
+    var cash = 0L
+    var native = false
+    var full = false
+    var average = ""
+    var quotes = GainQuotes(mutableMapOf(),0,"")
+    val end = cutoff(o)
+    for (e in book.entries) {
+        if (e.transaction.date <= end)
+            gainQuotes(e.transaction.date,book,o,unit,cash,&quotes,&state,&average,&sums,&keys)
+        var first = true
+        for (p in e.posts) {
+            if (!selected(e.transaction,p,o)) continue
+            val trade = hasTrade(p.raw)
+            val priced = trade && p.units.symbol == unit
+            val change = if (!trade) 0L else if (priced) -p.weight.n else p.units.n
+            var n = if (priced) p.units.n else -p.weight.n
+            val cost = if (priced) p.weight.n else 0L
+            val quantity = p.units.style.precision
+            val rate = p.weight.style.precision
+            var scale = if (priced) quantity else quantity+rate
+            var other = ""
+            if (!trade) {
+                if (p.units.symbol == unit && p.units.n != 0L) {
+                    native = true
+                    if (quantity > state.scale) state.scale = quantity
+                }
+                if (cashUnit(p.units.symbol,o) || p.units.symbol == unit) continue
+                // Ordinary holdings with a quotation still contribute a
+                // market leg and the offset in the original denomination.
+                add(&quotes.open,p.units.symbol,p.units.n)
+                val market = valuation(p.units,postDate(e.transaction,p,o),book,o)
+                if (market.symbol == p.units.symbol && market.n == p.units.n) continue
+                var legs: MutableMap<String,Long> = mutableMapOf()
+                var units: MutableList<String> = mutableListOf()
+                advance(&legs,&units,market.symbol,market.n)
+                advance(&legs,&units,p.units.symbol,-p.units.n)
+                other = totals(legs,units,book.styles,"",0,o)
+                advance(&sums,&keys,p.units.symbol,-p.units.n)
+                if (market.symbol != unit) advance(&sums,&keys,market.symbol,market.n)
+                n = if (market.symbol == unit) market.n else 0L
+                scale = market.style.precision
+            }
+            val converted = o.opt(code("cash",p.weight.symbol))
+            val step = if (converted == "") 0 else integer(converted)
+            // The price is calculated from cost / units, then weighted
+            // by units again. Each division in Ledger extends by six.
+            val precision = if (priced) rate+step+3*quantity+6 else 0
+            if (!priced && n != 0L) full = trade && !native
+            var money = stringOf(Value(1,unit.clone(),n,style))
+            var symbol = unit.clone()
+            if (o.has("--average-lot-prices") && n != 0L) {
+                average = averageGain(e.transaction,p,o,unit,style,cash,n,cost,precision,scale,full,&state,&first,&money)
+            } else if (priced && showLots(o) && n != 0L) {
+                val price = Value(1,"",divide(cost,n),unitStyle())
+                val lot = Lot(price,false,postDate(e.transaction,p,o),"","","")
+                symbol = annotated(unit,lot,o,false)
+                money = display(book.styles,symbol,n)
+            }
+            if (n != 0L) advance(&sums,&keys,symbol,n)
+            cash = checkedAdd(cash,change)
+            val total = gainBalance(keys,sums,book.styles,unit,full,average)
+            val sum = gainPair(cash,total)
+            val shown = if (trade) gainPair(change,money) else other.clone()
+            registerLine(e.transaction,p,o,shown,sum,sum,first,n < 0L,false)
+            first = false
+        }
+    }
+    gainQuotes(end,book,o,unit,cash,&quotes,&state,&average,&sums,&keys)
+}

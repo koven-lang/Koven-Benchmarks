@@ -9,13 +9,19 @@ cd "$OUT"
 entry=jq.run
 if [[ $(uname -s) == Darwin ]]; then entry=jq.runDarwin; fi
 "$K" build --project "$P/text/project.toml" --entry "$entry" -o jq
-mkdir receipts
+mkdir receipts jq-home
+export HOME="$PWD/jq-home"
 printf '%s\n' "$entry" >receipts/entry.txt
 sha256sum jq "$JQ_REF" > receipts/executables.sha256
-for check in jq_file_checks jq_file_errors jq_atom_checks jq_escape_order jq_filter_checks \
+for check in jq_file_checks jq_file_errors jq_atom_checks jq_line_checks jq_error_checks jq_escape_order jq_filter_checks \
              jq_diagnostics jq_literals jq_decimals jq_decimal_compare; do
     python3 -B "$P/$check.py" "$JQ_REF" "$PWD/jq" "receipts/$check.json"
 done
+python3 -B "$P/jq_program_name.py" "$JQ_REF" "$PWD/jq" receipts/jq_atom_checks.json receipts/jq_program_name.json
+python3 -B "$P/jq_home_checks.py" "$JQ_REF" "$PWD/jq" receipts/jq_home_checks.json
+python3 -B "$P/jq_path_checks.py" "$JQ_REF" "$PWD/jq" receipts/jq_path_checks.json
+python3 -B "$P/jq_definition_checks.py" "$JQ_REF" "$PWD/jq" receipts/jq_definition_checks.json
+python3 -B "$P/jq_module_checks.py" "$JQ_SRC" "$JQ_REF" "$PWD/jq" receipts/jq_module_checks.json
 python3 -B "$P/jq_numeric_upstream.py" "$JQ_SRC" "$JQ_REF" "$PWD/jq" "receipts/jq_numeric_upstream.json"
 python3 -B "$P/jq_entry_checks.py" "$JQ_SRC" "$JQ_REF" "$PWD/jq" "receipts/jq_entry_checks.json"
 python3 -B "$P/jq_order_checks.py" "$JQ_REF" "$PWD/jq" "receipts/jq_order_checks.json"

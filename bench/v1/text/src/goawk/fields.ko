@@ -10,10 +10,10 @@ fun cache(inout vm: Machine, inout store: MutableMap<String,Value>, source: Stri
     val old = global(store,key)
     if (old.tag != 0) return old.id
     val id = vm.regexes.size
-    if (id > 8192) unsupported("regexp cache limit")
+    if (id > 8192) runtimeUnsupported(vm,"regexp cache limit")
     val view = charView(source.toCharArray())
     val error = regexSyntax(view)
-    if (error != "") failPattern("invalid regex "+quoted(view)+": "+error+"\n")
+    if (error != "") failPattern(vm,"invalid regex "+quoted(view)+": "+error+"\n")
     val pattern = segment(view.chars,0,view.chars.size)
     vm.regexes.add(compileAwk(pattern))
     store[key] = Value(5,0.0,id)
@@ -85,24 +85,49 @@ fun separate(own input: Array<Char>, fs: String, paragraph: Boolean, regexes: Mu
     return fields
 }
 
-fun splitFields(inout vm: Machine, inout store: MutableMap<String,Value>, line: String, fs: String, csv: Boolean): MutableList<String> {
-    if (csv && vm.inputMode != "") return csvFields(line,vm.csvSep)
+fun splitFields(inout vm: Machine, inout store: MutableMap<String,Value>, line: String, fs: String): MutableList<String> {
+    if (vm.inputMode != "") {
+        val record = csvRecord(line.toCharArray(),0,vm.csvSep,vm.csvComment)
+        return if (record.next < 0) mutableListOf<String>() else csvFields(record.text,vm.csvSep)
+    }
     val id = if (fs.toCharArray().size > 1) cache(&vm,&store,fs) else -1
     val paragraph = setting(vm,store,"RS") == ""
     return separate(line.toCharArray(),fs,paragraph,vm.regexes,id)
 }
 
-fun setRow(inout vm: Machine, inout store: MutableMap<String,Value>, value: Value): Unit {
+fun setRow(inout vm: Machine, store: MutableMap<String,Value>, value: Value, reparseCsv: Boolean): Unit {
     vm.row = value
-    val raw = text(vm,value)
-    val fs = setting(vm,store,"FS")
-    val fields = splitFields(&vm,&store,raw,fs,true)
+    vm.savedFs = global(store,"FS")
+    vm.haveFields = false
+    vm.assignedFields.clear()
+    vm.reparseCsv = reparseCsv
+}
+
+fun replaceFields(inout vm: Machine, fields: MutableList<String>): Unit {
     vm.fields.clear()
     for (entry in fields) {
         val v = vm.dual(entry.clone())
         vm.fields.add(v)
     }
-    store["NF"] = integer(fields.size)
+}
+
+// FS is saved when $0 changes. The first field access decides whether to
+// split it or use the scanner's fields. getline and $0 assignment reparse CSV.
+fun ensureFields(inout vm: Machine, inout store: MutableMap<String,Value>): Unit {
+    if (vm.haveFields) return
+    vm.haveFields = true
+    if (vm.inputMode == "" || vm.reparseCsv) {
+        val raw = currentLine(vm)
+        val fs = text(vm,vm.savedFs)
+        val fields = splitFields(&vm,&store,raw,fs)
+        replaceFields(&vm,fields)
+    }
+    store["NF"] = integer(vm.fields.size)
+}
+
+fun renderedField(vm: Machine, v: Value, crlf: Boolean): String {
+    val s = if (v.tag == 1) formattedNumber(vm,vm.ofmt,v.n,true) else text(vm,v)
+    return if (vm.outputMode != "") quoteCSV(s,vm.outputSep,crlf) else outputPart(s,crlf)
 }
 
 fun lineOf(vm: Machine, values: MutableList<Value>, sep: String, crlf: Boolean): String {
@@ -110,9 +135,7 @@ fun lineOf(vm: Machine, values: MutableList<Value>, sep: String, crlf: Boolean):
         var i = 0
         for (v in values) {
             if (i > 0) b.append(sep)
-            val s = if (v.tag == 1) formattedNumber(vm,vm.ofmt,v.n,true) else text(vm,v)
-            if (vm.outputMode != "") b.append(quoteCSV(s,vm.outputSep,crlf))
-            else b.append(outputPart(s,crlf))
+            b.append(renderedField(vm,v,crlf))
             i = i+1
         }
     }
@@ -134,6 +157,9 @@ fun limited(n: Double): String {
 
 fun resize(inout vm: Machine, size: Int): Unit {
     while (vm.fields.size < size) { vm.fields.add(Value(2,0.0,0)) }
+    while (vm.assignedFields.size > size) {
+        val flag = vm.assignedFields.removeLast()
+    }
     while (vm.fields.size > size) {
         val drop = vm.fields.removeLast()
     }
@@ -142,15 +168,27 @@ fun resize(inout vm: Machine, size: Int): Unit {
 fun setField(inout vm: Machine, inout store: MutableMap<String,Value>, index: Double, v: Value): Unit {
     val raw = text(vm,v)
     val value = vm.str(raw)
-    if (index > 1000000.0) problem("field index too large: "+limited(index))
+    if (index > 1000000.0) runtimeError(vm,"field index too large: "+limited(index))
     val i = asInt(index)
     if (i == 0) {
-        setRow(&vm,&store,value)
+        setRow(&vm,store,value,true)
         return
     }
+    ensureFields(&vm,&store)
     val j = if (i < 0) vm.fields.size+i else i-1
     if (j < 0) return
-    if (j >= vm.fields.size) resize(&vm,j+1)
+    val prior = vm.fields.size
+    if (j >= prior) resize(&vm,j+1)
+    while (vm.assignedFields.size < j) {
+        val added = vm.assignedFields.size >= prior
+        vm.assignedFields.add(added)
+    }
+    vm.assignedFields.add(true)
+    val flag = vm.assignedFields.size-1
+    if (flag > j) {
+        vm.assignedFields.swap(j,flag)
+        val drop = vm.assignedFields.removeLast()
+    }
     vm.fields.add(value)
     val last = vm.fields.size-1
     vm.fields.swap(j,last)
@@ -161,9 +199,10 @@ fun setField(inout vm: Machine, inout store: MutableMap<String,Value>, index: Do
 fun setScalar(inout vm: Machine, inout store: MutableMap<String,Value>, name: String, v: Value): Unit {
     if (name == "NF" || name == "ARGC") {
         val value = trunc(numberOf(vm,v))
-        if ((name == "NF" || name == "ARGC") && value > 1000000.0) problem(name+" set too large: "+limited(value))
+        if ((name == "NF" || name == "ARGC") && value > 1000000.0) runtimeError(vm,name+" set too large: "+limited(value))
         if (name == "NF") {
-            if (value < 0.0) problem("NF set to negative value: "+limited(value))
+            if (value < 0.0) runtimeError(vm,"NF set to negative value: "+limited(value))
+            ensureFields(&vm,&store)
             resize(&vm,asInt(value))
             refresh(&vm,&store)
         }

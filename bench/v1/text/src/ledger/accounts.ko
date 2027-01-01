@@ -2,10 +2,10 @@ package ledger
 import koven.text.*
 import koven.algorithms.*
 
-class Accounts(val sums: MutableMap<String,Long>, val units: MutableList<String>)
+class Accounts(val sums: MutableMap<String,Long>, val units: MutableList<String>, val sortUnits: MutableMap<String,String>)
 
 fun ownKey(name: String): String = "\0\0own"+name
-// Only exchangeSingle separates the raw amount from its displayed price.
+// Exchange flags this key for account fields, -V uses it only for sorting.
 fun rawKey(name: String): String = "\0\0raw"+name
 
 fun countKey(name: String, local: Boolean): String = (if (local) "\0\0n" else "\0\0count")+name
@@ -38,7 +38,8 @@ fun totalField(name: String, sums: MutableMap<String,Long>, units: MutableList<S
         first = symbol.clone()
         n = value
     }
-    val style = if (first == "") unitStyle() else styles[first] ?: unitStyle()
+    if (scaledPayment(styles,first)) return scaledTotal(first,n,priceStyle(o.lotStyles,first))
+    val style = if (first == "") unitStyle() else styles[before(first,"\0")] ?: unitStyle()
     return Value(1,first,n,style)
 }
 
@@ -47,6 +48,12 @@ fun rawField(name: String, shown: Value, data: Accounts, styles: MutableMap<Stri
     if (!data.sums.contains(key)) return dup(shown)
     return totalField(key,data.sums,data.units,styles,o)
 }
+
+// A display override changes the visible column, not the raw amount or
+// the expression used by --total. The summary has no direct postings.
+fun directDisplay(o: Options): Boolean =
+    o.command == "bal" && (o.opt("--display-total") == "amount" ||
+        (o.opt("--display-total") != "total" && o.opt("--total") == "amount"))
 
 fun accountFields(name: String, ancestor: String, indent: Int, children: Int, data: Accounts, styles: MutableMap<String,Style>,
                   metadata: MutableMap<String,String>, o: Options): MutableMap<String,Value> {
@@ -77,14 +84,18 @@ fun accountFields(name: String, ancestor: String, indent: Int, children: Int, da
     env["display_amount"] = dup(amount)
     env["t"] = dup(amount)
     env["total"] = rawField(name,total,data,styles,o)
+    val shown = if (directDisplay(o)) dup(amount) else dup(total)
     if (o.command == "budget") {
         val a = totalField(budgetKey(name,false),data.sums,data.units,styles,o)
         val b = totalField(budgetKey(name,true),data.sums,data.units,styles,o)
         val neg = if (b.kind == 1) stringOf(Value(1,b.text.clone(),-b.n,b.style)) else stringOf(b)
         env["display_total"] = text("("+stringOf(a)+", "+neg+")")
-    } else env["display_total"] = dup(total)
-    env["scrubbed_display_total"] = dup(total)
-    env["T"] = dup(total)
+    } else {
+        env["display_total"] = dup(shown)
+        env["total_expr"] = if (o.opt("--total") == "amount") dup(amount) else dup(total)
+    }
+    env["scrubbed_display_total"] = dup(shown)
+    env["T"] = shown
     return env
 }
 
@@ -96,11 +107,46 @@ fun sortTotal(name: String, sums: MutableMap<String,Long>, units: MutableList<St
     return 0L
 }
 
+// A balance with several nonzero components has no scalar sort key.
+// Skip that field and let the next key (or account order) break the tie.
+fun absoluteMixed(name: String, data: Accounts): Boolean {
+    val active = data.sums["\0sort-active"+name] ?: -1L
+    return if (active < 0L) multiAmount(name,data) else active > 1L
+}
+
+fun multiAmount(name: String, data: Accounts): Boolean {
+    if (get(data.sortUnits,name) == "\0mixed") return true
+    var seen = false
+    for (s in data.units) {
+        if (amountFor(data.sums,code(name,s)) == 0L) continue
+        if (seen) return true
+        seen = true
+    }
+    return false
+}
+
 fun unpricedKey(name: String, data: Accounts, target: String): Boolean {
     if (data.sums.contains(rawKey(name))) return true
     if (amountFor(data.sums,code(name,target)) != 0L) return false
     return sortTotal(name,data.sums,data.units) != 0L
 }
+
+fun sortCommodity(name: String, symbol: String, absolute: Boolean, data: Accounts): String {
+    if (absolute && data.sortUnits.contains("\0absolute"+name)) return get(data.sortUnits,"\0absolute"+name)
+    if (data.sortUnits.contains(name) && !multiAmount(name,data)) return get(data.sortUnits,name)
+    return before(symbol,"\0")
+}
+
+// Flat rows already carry direct amounts unless depth folded descendants
+// into them. An explicit custom total also keeps the tree's direct amounts.
+fun sortDirect(o: Options): Boolean =
+    (o.has("--total") && o.opt("--total") != "total") ||
+    (o.command == "bal" && o.has("--flat") && (o.has("--depth") || o.has("--collapse") || directDisplay(o)))
+
+// A zero direct balance is still a posting. Only postless accounts fall
+// back to their family total, independently on each side of a comparison.
+fun sortAmountKey(name: String, data: Accounts, direct: Boolean): String =
+    if (direct && data.sums.contains(countKey(name,true))) ownKey(name) else name.clone()
 
 fun compareParts(x: String, y: String, field: String, data: Accounts, own: Boolean, target: String): Int {
     if (field == "account" || field == "name") return if (x < y) -1 else if (x == y) 0 else 1
@@ -111,9 +157,8 @@ fun compareParts(x: String, y: String, field: String, data: Accounts, own: Boole
         a = amountFor(data.sums,countKey(x,field == "n"))
         b = amountFor(data.sums,countKey(y,field == "n"))
     } else {
-        val local = own && field != "total" && field != "display_total"
-        val left = if (local) ownKey(x) else x.clone()
-        val right = if (local) ownKey(y) else y.clone()
+        val left = sortAmountKey(x,data,own)
+        val right = sortAmountKey(y,data,own)
         // Exchange of a sort key has no lot fallback. Raw unpriced
         // amounts sort as null. Explicit display fields are already valued.
         val raw = field == "amount" || field == "total" || field == "abs(amount)" || field == "abs(total)"
@@ -122,12 +167,30 @@ fun compareParts(x: String, y: String, field: String, data: Accounts, own: Boole
             val second = unpricedKey(right,data,target)
             if (first || second) return if (first && second) 0 else if (first) -1 else 1
         }
-        a = sortTotal(left,data.sums,data.units)
-        b = sortTotal(right,data.sums,data.units)
+        val first = totalSymbol(left,data)
+        val second = totalSymbol(right,data)
+        a = amountFor(data.sums,code(left,first))
+        b = amountFor(data.sums,code(right,second))
+        if (target == "" && field.contains("quantity(")) {
+            // A compound balance is not a scalar even if display
+            // formatting combined its lots into one commodity.
+            if (multiAmount(left,data)) a = 0L
+            if (multiAmount(right,data)) b = 0L
+        } else if (target == "" && a != 0L && b != 0L) {
+            val xUnit = sortCommodity(left,first,field.startsWith("abs("),data)
+            val yUnit = sortCommodity(right,second,field.startsWith("abs("),data)
+            if (xUnit != "" && yUnit != "" && xUnit != yUnit) return if (xUnit < yUnit) -1 else 1
+        }
         if (field.startsWith("abs(")) {
             a = abs(a)
             b = abs(b)
         }
+        // A report unit may differ by commodity. Compare quantities
+        // without expanding either rounded numerator back to billionths.
+        val da = data.sums[code("\0sort-scale",first)] ?: 1000000000L
+        val db = data.sums[code("\0sort-scale",second)] ?: 1000000000L
+        if (da != db) return comparePairPrice(ratioPrice(first,a.toString(),da.toString(),0L,unitStyle()),
+                                               ratioPrice(second,b.toString(),db.toString(),0L,unitStyle()))
     }
     return if (a < b) -1 else if (a > b) 1 else 0
 }
@@ -141,9 +204,14 @@ fun totalSymbol(name: String, data: Accounts): String {
     return ""
 }
 
+fun marketField(key: String): Boolean =
+    key == "amount" || key == "total" || key == "amount_expr" || key == "total_expr" ||
+    key == "abs(amount)" || key == "abs(total)" || key == "quantity(amount)" || key == "quantity(total)" ||
+    key == "abs(quantity(amount))" || key == "abs(quantity(total))"
+
 // A tree sort compares the siblings where the two paths first diverge.
 // Keep a parent before its own children even when descending.
-fun accountOrder(a: String, b: String, order: MutableList<String>, data: Accounts, o: Options): Int {
+fun accountOrder(a: String, b: String, order: MutableList<String>, data: Accounts, o: Options, mixed: MutableMap<String,Int>): Int {
     if (a == b) return 0
     var x = a.clone()
     var y = b.clone()
@@ -164,7 +232,7 @@ fun accountOrder(a: String, b: String, order: MutableList<String>, data: Account
         // them. Falling back to numeric comparison here breaks transitivity.
         if (left != right) return if (left < right) -1 else 1
     }
-    val local = o.has("--total") && o.opt("--total") != "total"
+    val local = sortDirect(o)
     for (part in order) {
         val raw = part.trim()
         val neg = raw.startsWith("-")
@@ -172,17 +240,110 @@ fun accountOrder(a: String, b: String, order: MutableList<String>, data: Account
         // quantity strips the commodity before -X converts sort keys.
         // Both unitless keys are unpriced, so proceed to the next key.
         if (o.has("--exchange") && (key.startsWith("quantity(") || key.startsWith("abs(quantity("))) continue
-        val cmp = compareParts(x,y,key,data,local,o.opt("--exchange"))
+        // --display-total changes the display binding only. -T also
+        // changes total_expr, while total still denotes the family.
+        val field = if (key.startsWith("abs(") && key.endsWith(")")) cut(key,4,key.byteLength()-1) else key.clone()
+        val display = field == "T" || field == "display_total"
+        val direct = local && (if (display) directDisplay(o) else if (field == "total_expr")
+            o.opt("--total") == "amount" else !key.contains("total"))
+        val market = o.has("--market") && marketField(key) && rawBalanceOrder(o)
+        val lhs = if (market) rawKey(x) else x.clone()
+        val rhs = if (market) rawKey(y) else y.clone()
+        if (mixed.size > 0 && (display || field == "amount" || field == "a" || field == "t" ||
+            field == "display_amount" || field == "total" || field == "amount_expr" || field == "total_expr")) {
+            val group = if (o.has("--flat")) "" else parent(x)
+            val set = if (market) rawKey(group) else if (direct) ownKey(group) else group.clone()
+            if (mixed.contains(set)) {
+                if (order.size > 1) {
+                    // A compound balance has no scalar key. Other pairs
+                    // of siblings still compare on this field.
+                    val first = sortAmountKey(lhs,data,direct)
+                    val second = sortAmountKey(rhs,data,direct)
+                    if (key.startsWith("abs(")) {
+                        if (absoluteMixed(first,data) || absoluteMixed(second,data)) continue
+                    } else if (multiAmount(first,data) || multiAmount(second,data)) continue
+                } else {
+                    val left = mixed[code(set,x)] ?: 0
+                    val right = mixed[code(set,y)] ?: 0
+                    if (left != right) return left-right
+                }
+            }
+        }
+        val cmp = if (o.command == "bal" && (key == "date" || key == "d"))
+            compareParts(get(data.sortUnits,"\0date"+x),get(data.sortUnits,"\0date"+y),"account",data,false,"")
+        else compareParts(lhs,rhs,key,data,direct,o.opt("--exchange"))
         if (cmp != 0) return if (neg) -cmp else cmp
     }
     return if (x < y) -1 else 1
+}
+
+fun priceRun(group: String, name: String, boundary: Boolean, inout runs: MutableMap<String,Int>): Unit {
+    val prior = runs[group] ?: 0
+    if (boundary) {
+        runs[code(group,name)] = prior+1
+        runs[group.clone()] = prior+2
+    } else if (prior != 0) runs[code(group,name)] = prior
 }
 
 fun orderedNames(names: MutableList<String>, data: Accounts, o: Options): MutableList<String> {
     val order = split(o.opt("--sort"),",")
     var result: MutableList<String> = mutableListOf()
     for (name in names) { result.add(name.clone()) }
-    if (o.has("--sort")) result.sortWith { a,b -> accountOrder(a,b,order,data,o) }
+    if (!o.has("--sort")) return result
+    // A mixed balance separates runs of comparable scalar siblings.
+    // Keep that order stable instead of comparing a mixed key as zero.
+    var mixed: MutableMap<String,Int> = mutableMapOf()
+    if ((showLots(o) || rawBalanceOrder(o)) && !o.has("--anon") && !o.has("--exchange")) {
+        val market = o.has("--market") && rawBalanceOrder(o)
+        val direct = sortDirect(o)
+        val absolute = order.size == 1 && order[0].contains("abs(")
+        for (name in names) {
+            val group = if (o.has("--flat")) "" else parent(name)
+            if (direct) {
+                val key = sortAmountKey(name,data,true)
+                priceRun(ownKey(group),name,if (absolute) absoluteMixed(key,data) else multiAmount(key,data),&mixed)
+            }
+            if (market) {
+                val raw = rawKey(name)
+                priceRun(rawKey(group),name,if (absolute) absoluteMixed(raw,data) else multiAmount(raw,data),&mixed)
+            }
+            priceRun(group,name,if (absolute) absoluteMixed(name,data) else multiAmount(name,data),&mixed)
+        }
+    }
+    // The reference walks the complete tree, then hides unselected
+    // accounts. A zero key compares numerically even between currencies.
+    if (rawBalanceOrder(o) && result.size <= 128) {
+        // Filtered accounts can contribute a scalar zero between two
+        // annotated commodities. Their ordering is not transitive. Match
+        // the host's comparison sequence rather than removing hidden rows.
+        val split = o.has("gnu-sort") && result.size <= 14 && result.size > 1
+        val mid = if (split) (result.size+1)/2 else result.size
+        var i = 1
+        while (i < result.size) {
+            val start = if (i < mid) 0 else mid
+            var j = i
+            while (j > start && accountOrder(result[j],result[j-1],order,data,o,mixed) < 0) {
+                result.swap(j,j-1)
+                j = j-1
+            }
+            i = i+1
+        }
+        if (split) {
+            var merged: MutableList<String> = mutableListOf()
+            var left = 0
+            var right = mid
+            while (left < mid || right < result.size) {
+                if (left == mid || (right < result.size && accountOrder(result[right],result[left],order,data,o,mixed) < 0)) {
+                    merged.add(result[right].clone())
+                    right = right+1
+                } else {
+                    merged.add(result[left].clone())
+                    left = left+1
+                }
+            }
+            return merged
+        }
+    } else result.sortWith { a,b -> accountOrder(a,b,order,data,o,mixed) }
     return result
 }
 
@@ -239,7 +400,8 @@ fun decorated(name: String, ancestor: String, indent: Int, children: Int, data: 
         val fmt = if (name == "" && parts.size > 1) parts[1].clone() else parts[0].clone()
         printText(lead+template(fmt,&env)+tail)
     } else {
-        val amount = if (o.has("--total")) {
+        val amount = if (directDisplay(o)) accountText(ownKey(name),20,data,styles,o)
+            else if (o.has("--total") && o.opt("--display-total") != "total") {
             val custom = evalExpression(o.opt("--total"),&env,0)
             val shown = stringOf(custom)
             if (custom.kind == 1 && custom.n < 0L && o.has("--force-color")) alignStyled(namedStyle(shown,"red",o),20,false)
@@ -258,7 +420,7 @@ fun decorated(name: String, ancestor: String, indent: Int, children: Int, data: 
 fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, children: MutableMap<String,Int>,
                    latest: MutableMap<String,String>, data: Accounts, styles: MutableMap<String,Style>,
                    metadata: MutableMap<String,String>, o: Options): Unit {
-    val custom = o.has("--force-color") || o.has("--bold-if") || o.has("--format") || o.has("--total") || o.has("--display") || o.has("--prepend-format") || o.has("--append-format")
+    val custom = o.has("--display-total") || o.has("--force-color") || o.has("--bold-if") || o.has("--format") || o.has("--total") || o.has("--display") || o.has("--prepend-format") || o.has("--append-format")
     val flat = o.has("--flat") || o.has("legacy")
     var level: MutableMap<String,Int> = mutableMapOf()
     val order = orderedNames(names,data,o)
@@ -288,6 +450,8 @@ fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, chi
         } else if (o.has("--time-report")) {
             val dates = timeLabel(get(latest,code("clock",name)),o)
             println(dates+accountText(name,12,data,styles,o)+"  "+spaces(indent)+label)
+        } else if (accountPlot(o)) {
+            plotAccount(name,ancestor,indent,children[name] ?: 0,data,styles,metadata,o)
         } else if (custom) {
             val count = children[name] ?: 0
             if (!decorated(name,ancestor,indent,count,data,styles,metadata,o)) continue
@@ -304,6 +468,8 @@ fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, chi
         } else if (o.has("--time-report")) {
             println("--------------------------------------------------")
             println(spaces(43))
+        } else if (accountPlot(o)) {
+            plotAccount("","",0,0,data,styles,metadata,o)
         } else {
             if (!o.has("--format")) println(if (o.has("--dc")) spaces(optionWidth(o.flags,"--prepend-width",0))+"-------------- -------------- --------------" else "--------------------")
             if (custom) { val done = decorated("","",0,0,data,styles,metadata,o) }
@@ -313,3 +479,29 @@ fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, chi
 }
 
 fun amountFor(sums: MutableMap<String,Long>, key: String): Long = sums[key] ?: 0L
+
+// A chain of ancestors has no siblings to compare. Flat order also
+// compares each account with its parents, even if they are hidden.
+fun accountBranches(name: String, flat: Boolean, inout deepest: String): Boolean {
+    if (flat && (name.contains(":") || (deepest != "" && deepest != name))) return true
+    if (name == deepest || deepest.startsWith(name+":")) return false
+    if (deepest != "" && !name.startsWith(deepest+":")) return true
+    deepest = name.clone()
+    return false
+}
+
+// Sorting uses the full tree before --depth, selection and display.
+fun hasAccountComparison(entries: MutableList<Entry>, metadata: MutableMap<String,String>, flat: Boolean): Boolean {
+    var deepest = ""
+    for (e in entries) {
+        for (p in e.posts) {
+            if (accountBranches(p.account,flat,&deepest)) return true
+        }
+    }
+    for ((key,value) in metadata) {
+        if (key.startsWith("posted\0") || key.startsWith("defined account\0")) {
+            if (accountBranches(after(key,"\0"),flat,&deepest)) return true
+        }
+    }
+    return false
+}

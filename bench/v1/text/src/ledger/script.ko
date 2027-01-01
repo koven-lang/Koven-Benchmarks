@@ -39,7 +39,7 @@ fun scriptArgs(line: String, path: String): Array<String> {
     }
 }
 
-fun draftScript(inout book: Book, outer: Options): Result<Unit,IoError> {
+fun draftScript(inout book: Book, inout outer: Options): Result<Unit,IoError> {
     val path = outer.opt("--script")
     val input = File.readText(path,67108864)
     if (input is Err) die("Could not open script file '"+path+"'")
@@ -55,8 +55,11 @@ fun draftScript(inout book: Book, outer: Options): Result<Unit,IoError> {
         else o.flags["--lot-matching"] = policy.clone()
         if (!o.has("--now")) o.flags["--now"] = outer.opt("--now")
         o.flags["script-line"] = "true"
-        o.prepare(book.names,book.entries,book.styles)
-        draft(&book,o,&stock)
+        o.prepare(book.names,book.entries,&book.styles)
+        // Commands share the journal, including source notes on copied drafts.
+        swap(&o.parentNotes,&outer.parentNotes)
+        draft(&book,&o,&stock)
+        swap(&o.parentNotes,&outer.parentNotes)
     }
     return stdout.flush()
 }

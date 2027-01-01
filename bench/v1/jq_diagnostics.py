@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from jq_file_errors import cases as rejected
+from jq_file_errors import cases as rejected, setup_links
 
 
 def cases():
@@ -25,6 +25,7 @@ def cases():
 def check(ref, app, out):
     rows = []
     with tempfile.TemporaryDirectory() as t:
+        setup_links(Path(t))
         for group, opts, path, data in cases():
             (Path(t)/path).write_bytes(data)
             results = []
@@ -39,7 +40,7 @@ def check(ref, app, out):
                 print(opts, data, expected, actual)
             rows.append(dict(group=group, args=opts, source=data.hex(), codes=[r[0] for r in results],
                              errors=[sha256(r[2]).hexdigest() for r in results], match=expected == actual))
-    if len(rows) != 71 or len({(tuple(r['args']), r['source']) for r in rows}) != 71:
+    if len(rows) != 79 or len({(tuple(r['args']), r['source']) for r in rows}) != 79:
         raise ValueError("incomplete diagnostic cases")
     out.write_text(json.dumps(rows,indent=2)+'\n')
     print('diagnostic',sum(r['match'] for r in rows),'/',len(rows))

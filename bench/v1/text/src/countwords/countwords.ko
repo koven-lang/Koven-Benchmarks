@@ -7,8 +7,7 @@ import runes.*
 
 class Count(val word: String, val n: Int)
 
-// Keep loop state local to the builder. Capturing a mutable outer cursor
-// currently fails at code generation (repro/builder_capture.ko).
+// The cursor belongs to this token and is not needed after the builder returns.
 fun folded(data: Array<UByte>, start: Int, end: Int, table: Array<Int>): String =
     buildString { b ->
         var i = start
@@ -30,64 +29,92 @@ fun wordKey(data: Array<UByte>, start: Int, end: Int, table: Array<Int>, ascii: 
     return folded(data, start, end, table)
 }
 
-// File.readBytes loses errno. Linux follows /dev/stdin to the directory.
-// Darwin exposes the actual descriptor types in /dev/fd instead.
-fun stdinIsDirectory(): Boolean {
-    val dir = Directory.list("/dev/stdin", 0)
-    if (dir is Ok) return true
-    if (dir.error.kind == IoErrorKind.LimitExceeded && dir.error.description == "directory has more than maxEntries entries") return true
-    val entries = Directory.list("/dev/fd", 8192)
-    if (entries is Ok) {
-        for (entry in entries.success) {
-            if (entry.name == "0") return entry.kind == DirectoryEntryKind.Directory
+fun readChunk(limit: Int): Result<Array<UByte>?, IoError> {
+    // Match Go's pollable stdin. Other read failures are terminal.
+    val input = stdin.awaitBytes(limit)
+    if (input is Err && input.error.kind == IoErrorKind.Other) {
+        if (input.error.reason == IoErrorReason.BadHandle) {
+            stderr.write("read /dev/stdin: bad file descriptor\n")?
+        } else {
+            val info = stdin.info()
+            if (!(info is Ok && info.success.kind == StreamKind.Directory)) return Err(input.error)
+            stderr.write("read /dev/stdin: is a directory\n")?
+        }
+        stderr.flush()?
+        exitProcess(1)
+    }
+    return input
+}
+
+fun appendChunk(inout data: Array<UByte>, start: Int, chunk: Array<UByte>): Int {
+    var used = start
+    var i = 0
+    // Leading ASCII whitespace needs neither buffering nor decoding.
+    if (start == 0) {
+        while (i < chunk.size) {
+            val byte = chunk[i]
+            if (byte != 32u && (byte < 9u || byte > 13u)) break
+            i = i + 1
         }
     }
-    return false
+    while (i < chunk.size) {
+        data[used] = chunk[i]
+        used = used + 1
+        i = i + 1
+    }
+    return used
 }
 
 public fun run(): Result<Unit, IoError> {
-    val input = File.readBytes("/dev/stdin", 67108864)
-    if (input is Err) {
-        if (input.error.kind == IoErrorKind.Other && stdinIsDirectory()) {
-            stderr.write("read /dev/stdin: is a directory\n")?
-            stderr.flush()?
-            exitProcess(1)
-        }
-        return Err(input.error)
-    }
-    val data = input.success
     val table = lowerRanges()
     var counts: MutableMap<String, Int> = mutableMapOf()
+    // Go Scanner's buffer includes the delimiter. Keep the pending word
+    // and its scan position across reads, including short pipe reads.
+    var data = Array<UByte>(65536) { k -> 0u }
+    var used = 0
     var i = 0
-    while (i < data.size) {
-        val first = scalar(data, i)
-        if (space(first)) {
-            i = i + width(first)
-            continue
+    var ascii = true
+    while (true) {
+        val chunk = readChunk(data.size - used)?
+        if (chunk == null) {
+            // Terminate the last word and prevent scalar from reading
+            // stale continuation bytes after a truncated UTF-8 sequence.
+            data[used] = 32u
+            used = used + 1
+        } else {
+            used = appendChunk(&data, used, chunk)
         }
-        val start = i
-        var ascii = first >= 0 && first < 128
-        i = i + width(first)
-        var separator = 0
-        while (i < data.size) {
+        var start = 0
+        while (i < used) {
+            // Wait for a complete scalar unless at EOF or the word limit.
+            if (used - i < 4 && data[i] >= 128u && chunk != null && used - start < data.size) break
             val c = scalar(data, i)
             if (space(c)) {
-                separator = width(c)
-                break
-            }
-            if (c < 0 || c >= 128) ascii = false
+                if (i > start) {
+                    val word = wordKey(data, start, i, table, ascii)
+                    val n = counts[word] ?: 0
+                    counts[word] = n + 1
+                }
+                start = i + width(c)
+                ascii = true
+            } else if (c < 0 || c >= 128) ascii = false
             i = i + width(c)
         }
-        // Go Scanner has a 64 KiB token buffer, including the delimiter.
-        if (i - start >= 65536 || i - start + separator > 65536) {
+        if (chunk == null) break
+        if (used - start == data.size) {
             stderr.write("bufio.Scanner: token too long\n")?
             stderr.flush()?
             exitProcess(1)
         }
-        val word = wordKey(data, start, i, table, ascii)
-        val n = counts[word] ?: 0
-        counts[word] = n + 1
-        i = i + separator
+        if (start > 0) {
+            used = used - start
+            i = i - start
+            var k = 0
+            while (k < used) {
+                data[k] = data[start + k]
+                k = k + 1
+            }
+        }
     }
     var ordered: MutableList<Count> = mutableListOf()
     for ((key, n) in counts) { ordered.add(Count(key.clone(), n)) }

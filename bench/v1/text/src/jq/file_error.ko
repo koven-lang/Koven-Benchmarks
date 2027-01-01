@@ -3,15 +3,16 @@ import koven.text.*
 import wire.isByte
 import koven.io.*
 
-fun optionError(message: String): Nothing {
-    die(2,message+"\nUse jq --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq")
+fun optionError(program: String, message: String): Nothing {
+    diagnostic(2,program+": "+message+"\nUse "+program+" --help for help with command-line options,\nor see the jq manpage, or online docs  at https://jqlang.github.io/jq")
 }
 
 // Count input bytes after the optional BOM. Invalid bytes are represented
 // by marked scalars until a complete JSON string can be unescaped.
-fun fileLocation(a: Array<Char>, end: Int): String {
-    var col = 0
-    var i = if (a.size > 0 && a[0].code == 65279) 1 else 0
+fun fileLocation(a: Array<Char>, end: Int, line: Int, column: Int): String {
+    // A complete file retains the optional BOM. A live block already consumed it.
+    var col = if (column < 0) 0 else column
+    var i = if (column < 0 && a.size > 0 && a[0].code == 65279) 1 else 0
     while (i < end && i < a.size) {
         val c = a[i]
         if (c == '\n') col = 0
@@ -19,13 +20,13 @@ fun fileLocation(a: Array<Char>, end: Int): String {
         else col = col+c.toString().byteLength()
         i = i+1
     }
-    return " at line "+lineAt(a,end).toString()+", column "+col.toString()
+    return " at line "+(line+lineAt(a,end)).toString()+", column "+col.toString()
 }
 
-fun fileProblem(a: Array<Char>, pos: Int, reason: String): String {
-    if (reason != "") return reason+fileLocation(a,pos)
-    if (pos >= a.size) return "Unfinished JSON term at EOF"+fileLocation(a,a.size)
-    return "Invalid JSON"+fileLocation(a,pos+1)
+fun fileProblem(a: Array<Char>, pos: Int, reason: String, line: Int, column: Int): String {
+    if (reason != "") return reason+fileLocation(a,pos,line,column)
+    if (pos >= a.size) return "Unfinished JSON term at EOF"+fileLocation(a,a.size,line,column)
+    return "Invalid JSON"+fileLocation(a,pos+1,line,column)
 }
 
 // File.readBytes reports a directory as Other. A zero-entry listing

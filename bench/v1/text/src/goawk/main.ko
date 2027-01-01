@@ -7,10 +7,10 @@ import pattern.segment
 
 class Options(var name: String, var program: String, var fs: String, var files: MutableList<String>, var vars: MutableList<String>,
               var chars: Boolean, var input: String, var output: String, var header: Boolean, var newline: String, var outPath: String, var relay: String,
-              var noArgVars: Boolean)
+              var noArgVars: Boolean, var fileRelay: Boolean)
 
 fun options(args: Array<String>): Options {
-    var o = Options("<cmdline>",""," ",mutableListOf(),mutableListOf(),false,"","",false,"\n","","",false)
+    var o = Options("<cmdline>",""," ",mutableListOf(),mutableListOf(),false,"","",false,"\n","","",false,false)
     var i = 0
     var scripts: MutableList<String> = mutableListOf()
     while (i < args.size) {
@@ -18,7 +18,9 @@ fun options(args: Array<String>): Options {
         if (s == "-" || !s.startsWith("-")) break
         i = i+1
         if (s == "--") break
-        if (s == "--relay-dir" && i < args.size) {
+        if ((s == "--relay-dir" || s == "--file-relay-dir") && i < args.size) {
+            if (o.relay != "" || args[i] == "") problem("invalid relay directory")
+            o.fileRelay = s == "--file-relay-dir"
             o.relay = args[i].clone()
             i = i+1
         } else if (s == "--bytes-to" && i < args.size) {
@@ -92,7 +94,8 @@ fun init(o: Options, inout vm: Machine, inout store: MutableMap<String,Value>): 
     store["FNR"] = integer(0)
     vm.newline = o.newline.clone()
     vm.outPath = o.outPath.clone()
-    if (o.relay != "" && o.outPath == "") problem("relay requires separate output")
+    if (o.fileRelay && o.outPath != "") problem("file relay owns output")
+    if (!o.fileRelay && o.relay != "" && o.outPath == "") problem("relay requires separate output")
     vm.relay = o.relay.clone()
     val argv = arrayId(&vm,&store,"ARGV")
     val environ = arrayId(&vm,&store,"ENVIRON")

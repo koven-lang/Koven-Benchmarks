@@ -31,7 +31,10 @@ fun wordAt(p: Regex, c: Int): Boolean {
     return word(c)
 }
 
-fun fold(c: Int, p: Regex): Int = if (p.ignore) lower(c,p.table) else c
+// Go SimpleFold leaves dotted capital I alone. ToLower would make
+// it match the ASCII i in the next record after a file append.
+fun fold(c: Int, p: Regex): Int =
+    if (!p.ignore || (p.goAwk && c == 304)) c else lower(c,p.table)
 
 fun unescape(a: Array<Char>, start: Int, end: Int): Int {
     val c = a[start+1]

@@ -99,9 +99,7 @@ fun readPass(src: Array<UByte>, inout pixels: Array<UByte>, image: Image, start:
             x = x+pass.dx
             j = j+1
         }
-        val swap = prior
-        prior = row
-        row = swap
+        swap(&prior,&row)
         offset = offset+width
         y = y+pass.dy
     }

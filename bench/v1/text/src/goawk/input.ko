@@ -12,6 +12,12 @@ fun readFile(path: String): String {
     }
 }
 
+fun readStream(vm: Machine, path: String): String {
+    val contents = loadFile(path)
+    if (contents is Err) runtimeError(vm,inputError(path,contents.error))
+    return contents.success
+}
+
 fun inputError(path: String, error: IoError): String {
     if (error.kind == IoErrorKind.NotFound) return "file "+quoted(charView(path.toCharArray()))+" not found"
     return error.description.clone()
@@ -47,7 +53,18 @@ fun assigned(inout vm: Machine, inout store: MutableMap<String,Value>, option: S
     return true
 }
 
+fun inputFailure(inout vm: Machine, inout store: MutableMap<String,Value>, path: String, file: String,
+                 error: IoError): Result<Unit,String> {
+    if (error.kind == IoErrorKind.NotFound || error.kind == IoErrorKind.PermissionDenied) return Err(inputError(file,error))
+    // A local limit or unknown host error must never run AWK fallback code.
+    if (error.kind != IoErrorKind.Other || !isDirectory(file)) runtimeError(vm,error.description)
+    // Opening a directory succeeds in GoAWK. Reads fail until nextfile.
+    store[":readError"] = vm.str("error reading from input: read "+path+": is a directory")
+    return Ok(Unit)
+}
+
 fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<Boolean,String> {
+    val prior = vm.readers.remove("")
     val argv = arrayId(&vm,&store,"ARGV")
     var path = "-"
     while (true) {
@@ -66,19 +83,21 @@ fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<B
     }
     val previousError = store.remove(":readError")
     if (path == "-" && store.contains(":stdin")) vm.input = arrayOf<Char>()
-    else if (path != "-" && store.contains(emptyFileKey(path))) vm.input = arrayOf<Char>()
     else {
         val file = if (path == "-" && vm.relay != "") vm.relay+"/input" else path.clone()
-        val data = loadFile(file)
-        when (data) {
-            is Ok -> vm.input = data.success.toCharArray()
-            is Err -> {
-                val kind = data.error.kind
-                if (kind == IoErrorKind.NotFound || kind == IoErrorKind.PermissionDenied) return Err(inputError(file,data.error))
-                // A local size limit or unknown host error must never run AWK fallback code.
-                if (kind != IoErrorKind.Other || !isDirectory(file)) problem(data.error.description)
-                // The directory opened successfully. Reads fail until nextfile.
-                store[":readError"] = vm.str("error reading from input: read "+path+": is a directory")
+        // Empty ARGV entries are skipped. Reserve the empty key for the
+        // main scanner, independent from getline on the very same path.
+        if (path != "-" && vm.inputMode == "") {
+            val open = File.source(file)
+            when (open) {
+                is Ok -> vm.readers.put("",checkedReader(vm,open.success))
+                is Err -> inputFailure(&vm,&store,path,file,open.error)?
+            }
+        } else {
+            val data = loadFile(file)
+            when (data) {
+                is Ok -> vm.input = data.success.toCharArray()
+                is Err -> inputFailure(&vm,&store,path,file,data.error)?
             }
         }
         if (path == "-") store[":stdin"] = integer(1)
@@ -88,7 +107,8 @@ fun openNext(inout vm: Machine, inout store: MutableMap<String,Value>): Result<B
     vm.pos = 0
     store["FILENAME"] = vm.str(path.clone())
     store["FNR"] = integer(0)
-    val header = store.remove(":header")
+    // Header names survive files without a header. Only saveHeader replaces them.
+    vm.scan = InputScan(vm.inputMode != "",vm.csvSep,vm.csvComment,vm.header)
     return Ok(true)
 }
 
@@ -98,7 +118,7 @@ fun csvRecord(a: Array<Char>, pos: Int, sep: Char, comment: Char): Record {
     var i = pos
     if (i == 0 && a.size > 0 && a[0].code == 65279) i = i+1
     while (i < a.size) {
-        if (a[i] == '\n' || a[i] == '\r') i = i+1
+        if (a[i] == '\n' || (a[i] == '\r' && (i+1 == a.size || a[i+1] == '\n'))) i = i+1
         else if (comment.code != 0 && a[i] == comment) {
             while (i < a.size && a[i] != '\n') { i = i+1 }
         } else break
@@ -138,15 +158,24 @@ fun paragraph(a: Array<Char>, pos: Int): Record {
     if (i >= a.size) return Record("","",-1)
     val start = i
     while (i < a.size) {
-        if (a[i] == '\n' && i+1 < a.size && a[i+1] == '\n') break
-        if (a[i] == '\r' && i+3 < a.size && a[i+1] == '\n' && a[i+2] == '\r' && a[i+3] == '\n') break
+        if (a[i] == '\n' && i+1 < a.size && (a[i+1] == '\n' ||
+                (a[i+1] == '\r' && i+2 < a.size && a[i+2] == '\n'))) {
+            val end = if (i > start && a[i-1] == '\r') i-1 else i
+            val sep = i
+            while (i < a.size && (a[i] == '\n' || a[i] == '\r')) { i = i+1 }
+            return Record(segment(a,start,end),segment(a,sep,i),i)
+        }
         i = i+1
     }
-    val tail = i
-    while (i < a.size && (a[i] == '\n' || a[i] == '\r')) { i = i+1 }
-    var end = tail
-    while (end > start && (a[end-1] == '\n' || a[end-1] == '\r')) { end = end-1 }
-    return Record(segment(a,start,end),segment(a,end,i),i)
+    // The final paragraph strips at most one LF and one CR. As with
+    // single-byte RS, size+1 requests more bytes until EOF is known.
+    var end = i
+    if (end > start && a[end-1] == '\n') end = end-1
+    if (end > start && a[end-1] == '\r') end = end-1
+    val line = segment(a,start,end)
+    if (start == pos) return Record(line,segment(a,end,i),i+1)
+    val raw = asBytes(segment(a,pos,i))
+    return Record(line.clone(),byteSlice(raw,byteSize(line),raw.size),i+1)
 }
 
 fun record(a: Array<Char>, pos: Int, rs: String, regexes: MutableList<Regex>, id: Int): Record {
@@ -168,20 +197,17 @@ fun record(a: Array<Char>, pos: Int, rs: String, regexes: MutableList<Regex>, id
 
 fun saveHeader(inout vm: Machine, inout store: MutableMap<String,Value>, line: String): Unit {
     val fields = arrayId(&vm,&store,"FIELDS")
-    val previous = indexes(store,fields)
-    for (index in previous) {
-        val label = setting(vm,store,indexKey(fields,index))
-        val old = store.remove(":column:"+label)
-    }
+    // FIELDS is writable. Keep the scanner's name lookup independent.
+    val names = arrayId(&vm,&store,":columns")
+    clearArray(&store,names)
     clearArray(&store,fields)
-    val columns = csvFields(line,vm.csvSep)
+    val columns = csvFields(line,vm.scan.sep)
     var i = 1
     for (name in columns) {
         store[indexKey(fields,i.toString())] = vm.str(name.clone())
-        store[":column:"+name] = integer(i)
+        store[indexKey(names,name)] = integer(i)
         i = i+1
     }
-    store[":header"] = integer(1)
 }
 
 fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result<Value,String> {
@@ -196,15 +222,27 @@ fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result
         if (store.contains(":readError")) return Err(setting(vm,store,":readError"))
         val rs = setting(vm,store,"RS")
         val id = if (rs.toCharArray().size > 1) cache(&vm,&store,rs) else -1
-        val r = nextRow(vm,rs,id)
+        val r = if (vm.readers.contains("")) {
+            var reader = vm.readers.remove("") ?: runtimeUnsupported(vm,"missing main input")
+            val row = fileRecord(&reader,rs,id,vm)
+            vm.readers.put("",reader)
+            if (row is Err) return Err(inputError(setting(vm,store,"FILENAME"),row.error))
+            row.success
+        } else nextRow(vm,rs,id)
         if (r.next < 0) {
             vm.open = false
             continue
         }
+        val first = vm.pos == 0
         vm.pos = r.next
-        if (vm.header && !store.contains(":header")) {
+        if (first && vm.scan.header) {
             saveHeader(&vm,&store,r.text)
             continue
+        }
+        // CSV scanners publish fields even for getline into a variable.
+        if (vm.scan.csv) {
+            val fields = csvFields(r.text,vm.scan.sep)
+            replaceFields(&vm,fields)
         }
         store["FNR"] = num(numberOf(vm,global(store,"FNR"))+1.0)
         store["NR"] = num(numberOf(vm,global(store,"NR"))+1.0)
@@ -216,8 +254,67 @@ fun readRecord(inout vm: Machine, inout store: MutableMap<String,Value>): Result
 
 fun nextRow(vm: Machine, rs: String, id: Int): Record {
     val pos = vm.pos
-    val sep = vm.csvSep
-    val comment = vm.csvComment
-    if (vm.inputMode != "") return csvRecord(vm.input,pos,sep,comment)
+    if (vm.scan.csv) return csvRecord(vm.input,pos,vm.scan.sep,vm.scan.comment)
     return record(vm.input,pos,rs,vm.regexes,id)
+}
+
+// Each scanner keeps its own descriptor, including after the name is rebound.
+// A complete record can be returned before EOF. Only an actual EOF makes
+// the scanner stop observing appends until the script closes the stream.
+class FileReader(val source: FileSource, var data: Array<Char>, var pos: Int, var used: Int, var eof: Boolean,
+                 var filled: Int, var capacity: Int)
+
+fun completeRecord(a: Array<Char>, row: Record, rs: String, id: Int, vm: Machine): Boolean {
+    if (row.next < 0 || row.next > a.size || row.rt == "") return false
+    if (rs == "") return row.rt.contains("\n\n") || row.rt.contains("\n\r\n")
+    if (id < 0) return true
+    // Like GoAWK, allow a nonliteral regex another read if its match
+    // ended less than one pattern length from the end of the buffer.
+    val width = byteSize(rs)
+    if (a.size-row.next >= width || byteSize(segment(a,row.next,a.size)) >= width) return true
+    return literalSeparator(vm,vm.regexes[id])
+}
+
+fun fileRecord(inout reader: FileReader, rs: String, id: Int, vm: Machine): Result<Record,IoError> {
+    var row = record(reader.data,reader.pos,rs,vm.regexes,id)
+    while (!reader.eof && !completeRecord(reader.data,row,rs,id,vm)) {
+        // A blank-only block advances the paragraph scanner without
+        // producing a token. Do not include it in the next record's RT.
+        if (rs == "" && row.next < 0) reader.pos = reader.data.size
+        // Re-decode the unfinished record together with the next bytes:
+        // even a valid UTF-8 scalar can span two reads.
+        val tail = asBytes(segment(reader.data,reader.pos,reader.data.size))
+        // Reproduce the scanner's read-ahead. If an alias truncates
+        // the file between records only the buffered suffix survives.
+        if (reader.filled == reader.capacity || reader.filled-tail.size > reader.capacity/2) reader.filled = tail.size
+        if (reader.filled == reader.capacity) reader.capacity = reader.capacity*2
+        val want = reader.capacity-reader.filled
+        val limit = 67108865-reader.used
+        val chunk = reader.source.read(if (want < limit) want else limit)?
+        if (chunk == null) {
+            reader.eof = true
+            continue
+        }
+        reader.used = reader.used+chunk.size
+        reader.filled = reader.filled+chunk.size
+        if (reader.used > 67108864) runtimeError(vm,"file is larger than maxBytes")
+        val joined = if (tail.size == 0) chunk else Array<UByte>(tail.size+chunk.size) { i ->
+            if (i < tail.size) tail[i] else chunk[i-tail.size]
+        }
+        reader.data = decoded(joined).toCharArray()
+        reader.pos = 0
+        row = record(reader.data,reader.pos,rs,vm.regexes,id)
+    }
+    if (row.next >= 0) reader.pos = row.next
+    else if (reader.eof) reader.pos = reader.data.size
+    return Ok(row)
+}
+
+fun checkedReader(vm: Machine, own source: FileSource): FileReader {
+    // Reject oversized files before any record can enable an AWK fallback.
+    // Inspect the same descriptor that supplies the input.
+    val meta = source.metadata()
+    if (meta is Err) runtimeError(vm,meta.error.description)
+    if ((meta.success.size ?: 0L) > 67108864L) runtimeError(vm,"file is larger than maxBytes")
+    return FileReader(source,arrayOf<Char>(),0,0,false,0,65536)
 }

@@ -1,0 +1,197 @@
+package ledger
+import koven.text.*
+
+// For an exchange through a common currency, Ledger subtracts the
+// quantity's scale from the rewritten cost's scale. A total lot price
+// first goes through a division, which contributes six guard digits.
+fun swapPrecision(p: Posting, left: String, right: String, o: Options): Int {
+    val source = p.units.style.precision
+    val payment = p.weight.style.precision
+    val base = settlementPrice(left,o,p.line).style.precision
+    val received = settlementPrice(right,o,p.line).style.precision
+    val held = base+source+(if (left.contains(" {{")) source+6 else 0)
+    val paid = received+payment+(if (right.startsWith("@")) 0 else source)+
+        (if (right.contains(" {{")) payment+6 else 0)
+    val digits = if (held > paid) held else paid
+    return if (digits > source) digits-source else digits
+}
+
+// Trade and lot prices never declare a commodity's layout. Keep the
+// settlement digits, but use the style of real amounts or a declaration.
+fun counterLayout(p: Posting, names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Unit {
+    if (p.implied || p.virtual || p.units.symbol == p.weight.symbol) return
+    val key = p.weight.symbol.clone()
+    if (!styles.contains(key) || names.contains(code("format",key))) return
+    val prior = priceStyle(styles,key)
+    val style = priceStyle(o.lotStyles,key)
+    styles[key] = Style(prior.precision,style.prefix,style.spaced,style.grouped,style.comma)
+}
+
+// A simple inferred payment may keep the precision of the entered unit
+// price only if the entire fractional amount fits at that scale. Never
+// round the account value to find out, even at the signed amount limit.
+fun tradeOffset(source: Posting, p: Posting, o: Options, inout styles: MutableMap<String,Style>): Unit {
+    if (source.implied || source.virtual || source.generated || !hasTrade(source.raw) || hasDetails(source.raw) ||
+        source.weight.symbol != p.units.symbol || p.units.symbol == "" || source.weight.n != -p.units.n ||
+        p.units.n%1000000000L == 0L || o.largerUnits.size != 0 || o.smallerUnits.size != 0 ||
+        o.has("--basis") || o.has("--gain") || o.has("--market") || o.has("--exchange") || o.has("--price") ||
+        o.has("--amount") || o.has("--dc") || o.has("--average-lot-prices") || o.has("--average") ||
+        o.has("--percent") || o.has("--deviation") || o.has("--invert") || o.has("--total") ||
+        o.settlements.contains(p.units.symbol) || (o.command == "reg" && !scalarRegister(o))) return
+    val qty = source.units.style.precision
+    val cost = source.weight.style.precision
+    val digits = if (source.raw.contains(" @@") && cost > qty) cost-qty else cost
+    if (digits > 9) return
+    val style = priceStyle(o.lotStyles,p.units.symbol)
+    val base = style.precision
+    if (base > 9) return
+    // Ordinary quantities already exact at the currency scale use the
+    // existing commodity formatting (including a declared suffix).
+    if (base > 0 && p.units.n%evalScale(9-base) == 0L) return
+    // A higher-precision quote must not change the style of ordinary
+    // receipts. Keep the layout already selected by the format directive.
+    if (base > 0 && o.command == "reg") {
+        val unit = priceStyle(styles,p.units.symbol)
+        styles[p.units.symbol.clone()] = Style(base,unit.prefix,unit.spaced,unit.grouped,unit.comma)
+    }
+    val exact = digits > base && p.units.n%evalScale(9-digits) == 0L
+    val keep = exact && (base == 0 || abs(p.units.n) < evalScale(9-base)/2L)
+    val places = if (keep && !(o.has("--round") && base > 0)) digits else -1
+    val key = code("\0swap"+p.line.toString(),p.units.symbol)
+    styles[key] = Style(places,style.prefix,style.spaced,style.grouped,style.comma)
+    styles["\0swap"] = unitStyle()
+    styles[code("\0cash"+p.line.toString(),p.units.symbol)] = style
+    // A carry on a posting or its running total can exceed the billionths
+    // range. Accumulate all rows in the same declared report unit.
+    if (o.has("--round") && base > 0)
+        styles["\0payment-scale"+p.units.symbol] = style
+}
+
+fun tradePayment(p: Posting, styles: MutableMap<String,Style>): Boolean =
+    p.implied && styles.contains(code("\0cash"+p.line.toString(),p.units.symbol))
+
+// Both the lot balance and the scrubbed running total consume the
+// same rounded quantity. The original posting remains exact.
+fun paymentInput(n: Long, style: Style, o: Options): Long =
+    if (o.has("--round") && style.precision > 0) rounded(n,style.precision) else n
+
+fun scaledPayment(styles: MutableMap<String,Style>, symbol: String): Boolean =
+    styles.contains("\0payment-scale"+symbol)
+
+fun paymentUnits(n: Long, digits: Int): Long {
+    val step = evalScale(9-digits)
+    val units = n/step
+    if (abs(n%step)*2L < step) return units
+    return if (n < 0L) units-1L else units+1L
+}
+
+// The scale change only widens the rounded report. Keep checking each
+// underlying account independently in the original billionths.
+fun checkPayment(inout sums: MutableMap<String,Long>, name: String, symbol: String, n: Long): Unit {
+    add(&sums,code("\0payment-source"+name,symbol),n)
+}
+
+fun scaledTotal(symbol: String, n: Long, style: Style): Value =
+    ratioPrice(symbol,n.toString(),evalScale(style.precision).toString(),-10L,style)
+
+fun paymentResidue(n: Long, digits: Int): Long {
+    val step = evalScale(9-digits)
+    val tail = n%step
+    if (abs(tail)*2L < step) return tail
+    return if (tail < 0L) tail+step else tail-step
+}
+
+fun paymentValue(symbol: String, n: Long, style: Style, places: Int): Value {
+    val digits = if (places > 0) places else style.precision
+    val base = Style(digits,style.prefix,style.spaced,style.grouped,style.comma)
+    return ratioPrice(symbol,n.toString(),"1000000000",-10L,base)
+}
+
+// The amount and the residual can have different display scales.
+// A lot price does not declare its currency's prefix, spacing or scale.
+fun swapStyles(entries: MutableList<Entry>, names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Unit {
+    for (entry in entries) {
+        for (p in entry.posts) {
+            // A rule appends its postings after the original exchange.
+            // Only the implied payment keeps the quote's fractional scale.
+            val extended = p.implied && entry.posts.size > 2 && entry.posts[2].generated &&
+                styles.contains("\0auto-cost"+p.units.symbol) && !styles.contains("\0quote"+p.units.symbol)
+            if ((entry.posts.size == 2 || extended) && p.implied && !p.virtual) {
+                val other = if (entry.posts[0].implied) 1 else 0
+                counterLayout(entry.posts[other],names,o,&styles)
+                tradeOffset(entry.posts[other],p,o,&styles)
+                if (extended && tradePayment(p,styles)) {
+                    styles[p.units.symbol.clone()] = priceStyle(o.lotStyles,p.units.symbol)
+                    styles["\0settle"+p.units.symbol] = unitStyle()
+                }
+            }
+            val unit = swapCurrency(p,o)
+            if (unit == "") continue
+            val trade = tradeText(p.raw)
+            val left = before(trade," @")
+            val right = after(trade," @")
+            val style = priceStyle(o.lotStyles,unit)
+            // When -X cannot exchange a basis, its currency may have
+            // no native posting at all. Never replace a known style.
+            if (o.has("--basis") && o.has("--exchange") && !styles.contains(unit))
+                styles[unit.clone()] = style
+            for (row in entry.posts) {
+                if (!row.implied || row.virtual || row.units.symbol != unit || row.units.n%1000000000L == 0L) continue
+                val key = code("\0swap"+row.line.toString(),unit)
+                if (styles.contains(key)) continue
+                var digits = swapPrecision(p,left,right,o)
+                if (style.precision > 0 || (digits < 9 && rounded(row.units.n,digits) != row.units.n)) digits = -1
+                styles[key] = Style(digits,style.prefix,style.spaced,style.grouped,style.comma)
+                styles["\0swap"] = unitStyle()
+            }
+        }
+    }
+}
+
+fun swapScale(p: Posting, symbol: String, styles: MutableMap<String,Style>): Int {
+    if (!p.implied || p.units.symbol != symbol) return 0
+    val marker = styles[code("\0swap"+p.line.toString(),symbol)] ?: unitStyle()
+    return marker.precision
+}
+
+// A balance with two entries stays a balance even after cancellation.
+// Only the zero discarded at the initial promotion is absent.
+fun singleComponent(sums: MutableMap<String,Long>, symbols: MutableList<String>, symbol: String, n: Long): Boolean {
+    if (symbols.size == 1) return true
+    if (symbols.size != 2 || n == 0L) return false
+    val other = if (symbols[0] == symbol) 1 else 0
+    return sums.contains(code("\0discarded",symbols[other]))
+}
+
+// When a scalar first becomes a balance, Ledger drops an exactly zero
+// component. Its next insertion keeps its own precision. Once there is
+// a balance, later cancellations keep the component in the map.
+fun registerOffset(name: String, units: MutableList<String>, symbol: String, digits: Int, inout sums: MutableMap<String,Long>): Unit {
+    val prefix = "\0discarded"+name
+    if (units.size == 1 && units[0] != symbol && amountFor(sums,code(name,units[0])) == 0L) {
+        sums[code(prefix,units[0])] = 1L
+        val old = sums.remove(offsetDigits(name,units[0])) ?: 0L
+    }
+    val fresh = sums.remove(code(prefix,symbol)) ?: 0L
+    if (fresh == 0L) trackOffset(name,symbol,digits,&sums)
+    else if (digits != 0) sums[offsetDigits(name,symbol)] = digits.toLong()
+}
+
+// Only a single inferred counterposting keeps these extra places.
+// Account, ancestor and report totals can reach that threshold separately.
+fun trackOffset(name: String, symbol: String, digits: Int, inout sums: MutableMap<String,Long>): Unit {
+    val key = offsetDigits(name,symbol)
+    if (sums.contains(key) || (digits != 0 && sums.contains(code(name,symbol)))) sums[key] = -1L
+    else if (digits != 0) sums[key] = digits.toLong()
+}
+
+fun swapCurrency(p: Posting, o: Options): String {
+    if (p.virtual || !p.raw.contains(" {") || !hasTrade(p.raw)) return ""
+    val raw = tradeText(p.raw)
+    val left = before(raw," @")
+    val right = after(raw," @")
+    if (!left.contains(" {") || !right.contains(" {")) return ""
+    val unit = settlementPrice(left,o,p.line).symbol.clone()
+    if (unit == "" || unit == p.weight.symbol || settlementPrice(right,o,p.line).symbol != unit) return ""
+    return unit
+}

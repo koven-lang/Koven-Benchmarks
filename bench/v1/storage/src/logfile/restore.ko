@@ -16,15 +16,13 @@ fun replay(strict: Boolean): Replay =
 // The key and value are hex strings, so '=' cannot occur in either.
 fun remember(inout seen: MutableMap<ULong,String>, sequence: ULong, own operation: String): Unit {
     if (seen.contains(sequence)) {
-        borrow val prior = seen.requireValue(sequence)
-        if (prior != operation) writeError("Corruption: conflicting versions")
+        if (seen.requireValue(sequence) != operation) writeError("Corruption: conflicting versions")
     } else seen[sequence] = operation
 }
 
 fun apply(inout latest: MutableMap<String,Version>, own key: String, own value: String, deleted: Boolean, sequence: ULong): Unit {
     if (latest.contains(key)) {
-        borrow val old = latest.requireValue(key)
-        if (old.sequence >= sequence) return
+        if (latest.requireValue(key).sequence >= sequence) return
     }
     latest[key] = Version(sequence,deleted,value)
 }

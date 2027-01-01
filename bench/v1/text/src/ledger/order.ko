@@ -3,18 +3,22 @@ import koven.text.*
 import koven.time.systemNow
 import koven.algorithms.*
 
-class LastRow(var transaction: Int, var day: String, var payee: String)
-class OrderKey(val text: String, val n: Long, val sign: Int)
-class Order(val id: Int, val index: Int, val keys: MutableList<OrderKey>)
+class LastRow(var transaction: Int, var day: String, var payee: String, var tags: String, var context: String, var lookups: MutableMap<String,String>)
+class OrderKey(val text: String, val n: Long, val sign: Int, val predicate: Boolean, val numeric: Boolean)
+class Order(val id: Int, val index: Int, val run: Int, val sequence: Int, val keys: MutableList<OrderKey>, val contextLine: Int)
 
 fun ordering(x: Order, y: Order): Int {
+    if (x.run != y.run) return x.run-y.run
+    val position = x.sequence-y.sequence
     var i = 0
     while (i < x.keys.size) {
-        val c = compareKeys(x.keys,y.keys,i)
+        // Compare the incoming posting against the earlier posting even
+        // when the heap visits the pair in reverse diagnostic order.
+        val c = if (position < 0) -compareKeys(y.keys,x.keys,i) else compareKeys(x.keys,y.keys,i)
         if (c != 0) return c
         i = i+1
     }
-    return if (x.id == y.id) x.index-y.index else x.id-y.id
+    return position
 }
 
 fun compareKeys(a: MutableList<OrderKey>, b: MutableList<OrderKey>, i: Int): Int {
@@ -22,9 +26,20 @@ fun compareKeys(a: MutableList<OrderKey>, b: MutableList<OrderKey>, i: Int): Int
 }
 
 fun compareOne(a: OrderKey, b: OrderKey): Int {
+    // Sort values simplify false to integer zero but retain true as a
+    // Boolean. A later key matters only when earlier keys compare equal.
+    if (a.predicate && b.predicate && a.n != b.n) {
+        reportEvalError("While comparing if ${a.n} is less than ${b.n}:\n")
+        if (a.n == 0L) die("Cannot compare an integer to a boolean")
+        die("Cannot compare a boolean to an integer")
+    }
     val sign = a.sign
-    if (a.text < b.text) return -sign
-    if (a.text > b.text) return sign
+    // Ledger compares an uncommoditized number with a priced quantity
+    // by value. A null exchange key and an empty string are not numbers.
+    if (!a.numeric || !b.numeric || (a.text != "" && b.text != "")) {
+        if (a.text < b.text) return -sign
+        if (a.text > b.text) return sign
+    }
     if (a.n < b.n) return -sign
     if (a.n > b.n) return sign
     return 0
@@ -43,49 +58,115 @@ fun postPayee(t: Transaction, p: Posting, o: Options): String {
     return if (alias == "") tag else alias
 }
 
-fun collectOrder(t: Transaction, posts: MutableList<Posting>, book: Book, o: Options,
+fun collectOrder(t: Transaction, posts: MutableList<Posting>, o: Options, ordered: Boolean,
                  inout order: MutableList<Order>): Unit {
-    val sorts = split(o.opt("--sort"),",")
     var i = 0
     for (p in posts) {
         val index = i
         i = i+1
-        if (!selected(t,p,o) || (p.units.n == 0L && !o.has("--empty") && !o.has("--amount"))) continue
-        if (o.has("--exchange") && fixedLot(p.raw) && p.weight.n == 0L &&
+        // An ordered valuation still needs the date of a hidden zero.
+        if (!selected(t,p,o) || (!ordered && p.units.n == 0L && !o.has("--empty") && !o.has("--amount"))) continue
+        if (o.has("--exchange") && fixedHolding(p.raw) && p.weight.n == 0L &&
             !o.has("--empty") && !o.has("--amount")) continue
-        var keys: MutableList<OrderKey> = mutableListOf()
-        for (part in sorts) {
-            val raw = part.trim()
-            if (raw == "") continue
-            val sign = if (raw.startsWith("-")) -1 else 1
-            val term = if (sign == -1) rest(raw,1) else raw.clone()
-            if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign))
-            else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign))
-            else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign))
-            else {
-                var env = bindings(t,p,o)
-                if (o.has("--exchange")) env["display_amount"] = valOf(p.weight)
-                val v = evalExpression(term,&env,0)
-                // An amount expression can scale the posting while retaining
-                // its fixed price. Other amounts use the posting date's quote.
-                if (v.kind == 1 && v.text != "" && o.has("--exchange")) {
-                    val base = Amount(before(v.text,"\0"),v.n,v.style)
-                    val day = postDate(t,p,o)
-                    val converted = if (base.symbol == p.units.symbol && fixedLot(p.raw))
-                        fixedOrder(base,p,day,book,o) else valuation(base,day,book,o)
-                    // A single-target exchange with no quote yields a null
-                    // sort key. Multiple targets can retain the source unit.
-                    val target = o.opt("--exchange")
-                    if (converted.symbol == base.symbol && !target.contains(",") &&
-                        !target.contains(":") && !target.contains("=") &&
-                        canonicalName(book.names,"commodity",exchangeTarget(target)) != canonicalName(book.names,"commodity",base.symbol)) {
-                        keys.add(OrderKey("",0L,sign))
-                    } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign))
-                } else keys.add(OrderKey(v.text.clone(),v.n,sign))
-            }
-        }
-        order.add(Order(t.id,index,keys))
+        order.add(Order(t.id,index,0,order.size,mutableListOf(),0))
     }
+}
+
+// A report-wide sort runs first. --sort-xacts sorts each contiguous
+// transaction left in that stream, never joining separated fragments.
+fun sortRun(order: MutableList<Order>, i: Int, within: Boolean): Int {
+    if (!within) return 0
+    if (i == 0 || order[i-1].id != order[i].id) return i
+    return order[i-1].run
+}
+
+fun singleOrder(order: MutableList<Order>, i: Int, run: Int): Boolean =
+    run == i && (i+1 == order.size || order[i+1].id != order[i].id)
+
+// The reference appends transaction keys to the cached report keys.
+// Only ties in the first pass can be reordered in the second pass.
+fun transactionSort(o: Options): String =
+    if (o.has("--sort")) o.opt("--sort")+","+o.opt("--sort-xacts") else o.opt("--sort-xacts")
+
+// A local sort flushes when the first selected posting of the next
+// transaction arrives, before that transaction is itself sorted.
+fun nextLine(entries: MutableList<Entry>, order: MutableList<Order>, start: Int): Int {
+    var i = start+1
+    while (i < order.size && order[i].id == order[start].id) { i = i+1 }
+    if (i == order.size) return 0
+    return entries[order[i].id].posts[order[i].index].line
+}
+
+// A global sort and the final local group flush after input has ended.
+// Selection still uses the current posting's original bindings.
+fun bindSortContext(o: Options, context: String, inout env: MutableMap<String,Value>): Unit {
+    if (!o.has("--sort") && !o.has("--sort-xacts")) return
+    if (context == "") { val _ = env.remove("\0row-context") }
+    else env["\0row-context"] = text(context)
+}
+
+fun sortPostings(entries: MutableList<Entry>, book: Book, o: Options, within: Boolean, expr: String, inout order: MutableList<Order>): Unit {
+    if (order.size < 2) return
+    val sorts = expressions(expr)
+    var sorted = true
+    var contextLine = 0
+    var i = 0
+    while (i < order.size) {
+        val id = order[i].id
+        val index = order[i].index
+        val run = sortRun(order,i,within)
+        if (within && run == i && !o.has("--sort") && (o.has("--bold-if") || o.has("--amount")))
+            contextLine = nextLine(entries,order,i)
+        val keys: MutableList<OrderKey> = if (within && singleOrder(order,i,run)) mutableListOf()
+                   else postingOrderKeys(entries[id].transaction,entries[id].posts[index],sorts,book,o,contextLine)
+        order[i] = Order(id,index,run,i,keys,contextLine)
+        if (i > run && ordering(order[i],order[i-1]) < 0) sorted = false
+        i = i+1
+    }
+    if (!sorted) order.sortWith { x, y -> ordering(x,y) }
+}
+
+fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, book: Book, o: Options, contextLine: Int): MutableList<OrderKey> {
+    var keys: MutableList<OrderKey> = mutableListOf()
+    for (part in sorts) {
+        val raw = part.trim()
+        if (raw == "") continue
+        // A leading minus reverses a complete key, but in -amount < 50
+        // it belongs to the comparison's left operand.
+        val sign = if (raw.startsWith("-") && scanExpression(raw.toCharArray(),"",false).at < 0) -1 else 1
+        val term = if (sign == -1) rest(raw,1) else raw.clone()
+        if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign,false,false))
+        else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign,false,false))
+        else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign,false,false))
+        else {
+            var env = bindings(t,p,o)
+            // Sorting precedes running totals. Both posting getters fall
+            // back to the raw amount, before any display transformation.
+            env["total"] = resolve(env,"amount")
+            env["O"] = resolve(env,"amount")
+            if (o.has("--exchange")) env["display_amount"] = valOf(p.weight)
+            bindSortContext(o,if (contextLine == 0) "" else postingContext(o,contextLine,book.lines),&env)
+            checkSortName(term,env,false)
+            val v = evalExpression(term,&env,0)
+            // An amount expression can scale the posting while retaining
+            // its fixed price. Other amounts use the posting date's quote.
+            if (v.kind == 1 && v.text != "" && o.has("--exchange")) {
+                val base = Amount(before(v.text,"\0"),v.n,v.style)
+                val day = postDate(t,p,o)
+                val converted = if (base.symbol == p.units.symbol && fixedHolding(p.raw))
+                    fixedOrder(base,p,day,book,o) else valuation(base,day,book,o)
+                // A single-target exchange with no quote yields a null
+                // sort key. Multiple targets can retain the source unit.
+                val target = o.opt("--exchange")
+                if (converted.symbol == base.symbol && !target.contains(",") &&
+                    !target.contains(":") && !target.contains("=") &&
+                    canonicalName(book.names,"commodity",exchangeTarget(target)) != canonicalName(book.names,"commodity",base.symbol)) {
+                    keys.add(OrderKey("",0L,sign,false,false))
+                } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign,false,true))
+            } else keys.add(OrderKey(v.text.clone(),v.n,sign,v.kind == 4,v.kind == 1))
+        }
+    }
+    return keys
 }
 
 // Keep the running total over the selected sequence even where --display,
@@ -104,7 +185,7 @@ fun advance(inout sums: MutableMap<String,Long>, inout units: MutableList<String
 // history used for rounding is independent of this output window.
 class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int, var count: Int, var started: Boolean,
                      var lot: String, var zeroLot: Boolean, var lotUnits: MutableList<String>, var annotated: Boolean,
-                     var title: String) {
+                     var title: String, var ordinal: Int, var quotes: Int, var textTotal: String?, var period: PeriodAccounts) {
     // Empty groups have no heading or separator. Print at the first row
     // that has passed the display predicate and the transaction window.
     inout fun beginRow(): Unit {
@@ -119,7 +200,11 @@ class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int
             this.prior = id
             this.count = this.count+1
         }
-        if (this.size < 0) return false
+        if (this.size < 0) {
+            // Positive --head stops on the first visible row of the next transaction.
+            if (this.tail == 0 && this.head > 0 && this.count > this.head) this.period.buffered = true
+            return false
+        }
         return shown(this.count-1,this.size,this.head,this.tail)
     }
 }
@@ -129,17 +214,25 @@ class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int
 fun positionCost(p: Posting, o: Options): Amount {
     val raw = tradeText(p.raw)
     if (before(raw," @").contains(" {")) return costBasis(p,o)
-    if (hasTrade(p.raw)) return tradeCost(raw,p.units,"",o.has("--decimal-comma"))
+    if (hasTrade(p.raw)) return tradeCost(raw,p.units,"",o.has("--decimal-comma"),null,o.commaFrom,p.line)
     return copyAmount(p.units)
 }
 
 fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, o: Options, inout window: RegisterWindow,
                   inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>, inout last: LastRow): Unit {
+    // The last selected posting supplies metadata even if display
+    // hides it. Intermediate quotes must not replace that source.
+    if (t.header != "revaluation" && (o.has("--market") || o.has("--exchange"))) last.tags = p.note.clone()
     val switched = quoteSwitch(t,p)
     // Keep the holding for later prices even when its current value
     // is zero. A change of denomination still has a nonzero raw amount.
     if (!switched && (o.has("--exchange") || o.has("--market")) && p.weight.n == 0L &&
         p.units.symbol != p.weight.symbol && !o.has("--empty") && !o.has("--amount")) return
+    // A price adjustment belongs to its own synthetic account, and
+    // never advances the running index of the selected journal postings.
+    if (t.header == "revaluation") window.quotes = window.quotes+1
+    else window.ordinal = window.ordinal+1
+    val position = RegisterPosition(if (t.header == "revaluation") 0 else window.ordinal,window.quotes)
     var a = if (switched) Amount("",0L,unitStyle()) else unit(p,o)
     val totalAmount = o.opt("--amount") == "total"
     if (totalAmount) {
@@ -147,26 +240,57 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         val previous = sums[key] ?: 0L
         if (previous != 0L) a = Amount(a.symbol.clone(),previous,a.style)
     } else if (o.has("--amount")) {
-        var env = bindings(t,p,o)
-        val v = evalExpression(o.opt("--amount"),&env,0)
+        var env = registerBindings(t,p,o,position,last)
+        env["\0amount-context"] = if (env.contains("\0row-context")) resolve(env,"\0row-context") else text("")
+        val v = reportValue(o.opt("--amount"),o,false,&env)
+        if (v.kind == 0 || v.kind == 2 || window.textTotal != null) {
+            val prior = if (symbols.size == 0) nothing() else totalField("",sums,symbols,styles,o)
+            renderTextAmount(t,p,o,v,prior,position,&env,&window,&last)
+            return
+        }
         if (v.kind != 1) unsupported("non-numeric amount")
-        // symbolFor applies the requested lot fields after evaluation.
-        a = Amount(before(v.text,"\0"),v.n,v.style)
+        // Opening rows already carry the requested lot fields, with
+        // no source text left for symbolFor after a scalar transform.
+        val symbol = before(v.text,"\0")
+        val keep = o.has("--equity") && symbol == before(a.symbol,"\0")
+        a = Amount(if (keep) a.symbol.clone() else symbol,v.n,v.style)
     }
     if (o.has("--invert") && t.header != "group") a = Amount(a.symbol.clone(),-a.n,a.style)
-    if (o.has("--round")) {
+    val swap = styles.contains("\0swap") && !o.has("--amount") && !o.has("--dc")
+    val digits = if (swap) swapScale(p,a.symbol,styles) else 0
+    val cash = digits != 0 && tradePayment(p,styles)
+    val scale = priceStyle(o.lotStyles,a.symbol)
+    if (cash && o.has("--round") && !scaledPayment(styles,a.symbol))
+        a = Amount(a.symbol.clone(),paymentInput(a.n,scale,o),a.style)
+    if (o.has("--round") && digits == 0) {
         val key = a.symbol.clone()
         val style = styles[key] ?: a.style
         a = Amount(key,rounded(a.n,style.precision),style)
     }
     val symbol = symbolFor(t,p,a,o)
+    val timed = symbol.startsWith("s\0") && o.lotQuotes.contains(code("\0time1",symbol)) && pricedTime(p,o)
+    if (timed) {
+        val secondsStyle = lotStyleOr(o.lotStyles,"s",unitStyle())
+        val value = if (a.symbol == "s") a.n else seconds(a).n
+        a = Amount("s",value,secondsStyle)
+    }
     val reduced = unitConversion(p.units,a,styles)
     val quote = t.header == "revaluation" && !switched && registerQuote(o)
     val exact = unroundedRegister(o) || historicalRegister(o) || reduced || o.settlements.contains(symbol)
     val converted = reduced || (exact && p.units.symbol != symbol)
     val revalued = exact && t.header == "revaluation"
-    if (exact && !converted && !revalued) add(&sums,nativeKey(symbol),a.n)
-    advance(&sums,&symbols,symbol,a.n)
+    // Plotting a net zero still needs to distinguish a native amount
+    // offset by a priced holding from an entirely closed position.
+    val trackNative = exact || (o.has("--plot-total") && registerQuote(o))
+    if (trackNative && !reduced && p.units.symbol == symbol && t.header != "revaluation")
+        add(&sums,nativeKey(symbol),a.n)
+    if (swap || (symbols.size > 0 && o.has("--format"))) registerOffset("",symbols,symbol,digits,&sums)
+    val scaled = scaledPayment(styles,symbol)
+    if (scaled) checkPayment(&sums,"",symbol,p.units.n)
+    val delta = if (scaled) paymentUnits(a.n,scale.precision) else a.n
+    advance(&sums,&symbols,symbol,delta)
+    // An explicit zero still contributes to the running average's divisor.
+    if (a.n == 0L && o.has("--amount") && !totalAmount && !o.has("--empty") && !o.has("--average") && !wantPrices(o)) return
     var second = ""
     var costFirst = false
     // A trade cost keeps its extended digits until a native amount
@@ -191,7 +315,10 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     if (styles.contains("\0settle"+symbol)) add(&sums,settledCount("",symbol),1L)
     val periodic = o.has("interval")
     var divisor = 1L
-    if (o.has("--average")) {
+    var opening = ""
+    if (o.has("--average") && o.has("--equity")) {
+        opening = openingAverage(p,symbol,a.n,styles,o,&sums,symbols)
+    } else if (o.has("--average")) {
         val key = code(if (periodic) p.account.clone() else "",symbol)
         if (periodic) {
             add(&sums,"avg:"+key,a.n)
@@ -204,7 +331,9 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     val fmt = styles[symbol] ?: a.style
     // Apply the threshold after advancing the balance. A simultaneous
     // first quote still needs one row to show the denomination change.
-    if (quote && !p.implied && quoteChange(a.n,fmt.precision) == 0L) return
+    if (timed && !o.has("--empty") && rounded(a.n,fmt.precision) == 0L) return
+    if (quote && !p.implied && quoteChange(a.n,fmt.precision) == 0L &&
+        !(unroundedRegister(o) && amountFor(sums,nativeKey(symbol)) != 0L)) return
     // A conversion that displays as zero contributes to the next total
     // but never updates the previous visible balance, even under --empty.
     if (exact) {
@@ -219,22 +348,37 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     if (!exact && registerQuote(o) && !switched) {
         // A later sale compares its expected prior display with this
         // balance, while the running sum retains sub-cent amounts.
-        sums[code("\0visible",symbol)] = rounded(amountFor(sums,code("",symbol)),fmt.precision)
+        if (!quote && p.units.symbol != symbol && !pricedPosting(p,styles)) {
+            if (!o.has("--empty")) return
+        } else sums[code("\0visible",symbol)] = amountFor(sums,code("",symbol))
     }
     if (t.header == "forecast-hidden" || !matchFilters(o.filters,t,p,o,1) || !matchFilters(o.filters,t,p,o,2)) return
     // A revaluation shows its precise balance on this row only. It does
     // not add an unconverted holding to later display totals.
     val target = if (revalued) p.weight.symbol.clone() else ""
     val precise = if (revalued) amountFor(sums,code("",target)) else 0L
-    var sum = totalLines(sums,symbols,styles,"",0,o,false,target,precise)
-    val shown = if (converted || (quote && !unroundedRegister(o))) quoteChange(a.n,fmt.precision)
-        else if (exactBasis || styles.contains("\0lotScale"+symbol) || styles.contains("\0settle"+symbol) || o.has("--unround") || symbol == "" || symbol == "s") a.n
+    val restore = o.largerUnits.size > 0 && !o.has("--base")
+    var sum = if (restore) unitRegisterTotal(sums,symbols,styles,o)
+              else totalLines(sums,symbols,styles,"",0,o,false,target,precise)
+    val payment = if (cash) paymentValue(symbol,p.units.n,scale,digits) else nothing()
+    val hidden = cash && !o.has("--unround") &&
+        (if (o.has("--round") && scale.precision > 0) delta == 0L else !reportTruth(payment))
+    if (hidden && !o.has("--empty")) return
+    // A following ordinary payment compares against this last visible
+    // balance, not its own incoming amount.
+    if (cash && !hidden && !o.has("--round") && !o.has("--unround"))
+        sums[displayKey(symbol)] = amountFor(sums,code("",symbol))
+    val shown = if (cash) a.n else if (converted || (quote && !unroundedRegister(o))) quoteChange(a.n,fmt.precision)
+        else if (exactBasis || styles.contains("\0lotScale"+symbol) || styles.contains("\0settle"+symbol) || o.has("--unround") || symbol == "" ||
+            (symbol == "s" && abs(a.n) >= 60000000000L && !o.has("--base")) ||
+            (symbol.startsWith("s\0") && abs(a.n) >= 60000000000L && !o.has("--base"))) a.n
         else if (sums.contains(displayKey(symbol))) quoteChange(a.n,fmt.precision)
         else rounded(a.n,fmt.precision)
     var running = sums[code("",symbol)] ?: 0L
     var negativeTotal = false
     val computed = o.has("--average") || o.has("--deviation") || o.has("--percent")
-    if (computed) {
+    if (opening != "") sum = opening
+    else if (computed) {
         if (o.has("--average") && periodic) running = sums["avg:"+code(p.account,symbol)] ?: 0L
         if (divisor > 1L) running = running/divisor
         if (o.has("--deviation")) running = checkedAdd(a.n,-running)
@@ -245,16 +389,34 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     }
     var money = if (p.implied && o.settlements.contains(symbol)) settlementText(o.settlements,o,symbol,false)
                 else if (totalAmount) sum.clone() else if (exactBasis) stringOf(valOf(quoteAmount(a,o)))
-                else display(styles,symbol,shown)
+                else lotDisplay(styles,symbol,shown,o)
+    if (p.implied && o.largerUnits.contains(symbol) && styles.contains("\0settle"+symbol))
+        money = counterText(symbol,shown,fmt,amountFor(sums,code("\0digits",symbol)).toInt())
+    if (cash) {
+        money = if (hidden) "0" else if (o.has("--unround") && digits < 0) stringOf(Value(1,symbol.clone(),a.n,scale))
+                else stringOf(payment)
+    } else if (digits != 0) {
+        val base = priceStyle(o.lotStyles,symbol)
+        money = if (digits > 0) counterText(symbol,a.n,base,digits)
+                else stringOf(Value(1,symbol.clone(),if (o.has("--unround")) a.n else rounded(a.n,base.precision),base))
+    }
+    val rawMoney = if (restore && o.has("--format")) money.clone() else ""
+    if (restore) {
+        val larger = largerAmount(symbol,a.n,styles,o)
+        if (larger != null) money = display(styles,larger.symbol,larger.n)
+    }
     if (second != "") money = if (costFirst) second+"\n"+money else money+"\n"+second
+    if (window.period.fields.size > 0 && !collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
     val checkBold = o.has("--bold-if") && !o.has("--format") && !o.has("--plot-total") && !o.has("--plot-amount")
     var bold = false
     if (o.has("--display") || o.has("--total") || checkBold) {
-        var env = bindings(t,p,o)
+        var env = registerBindings(t,p,o,position,last)
         val n = sums[code("",symbol)] ?: 0L
         env["total"] = if (switched && p.weight.n == 0L && sum == "0") valOf(p.weight)
-            else if (switched) totalField("",sums,symbols,styles,o) else Value(1,symbol.clone(),n,a.style)
+            else if (switched) totalField("",sums,symbols,styles,o)
+            else if (scaled) scaledTotal(symbol,n,scale) else Value(1,symbol.clone(),n,a.style)
         if (o.has("--display") && !truth(evalExpression(o.opt("--display"),&env,0))) return
+        if (window.period.fields.size > 0 && collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
         if (!window.includes(t.id)) return
         // Evaluate against the numeric running total before any display transformation.
         if (checkBold) bold = truth(evalExpression("should_bold",&env,0))
@@ -263,7 +425,10 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
             sum = stringOf(custom)
             negativeTotal = custom.kind == 1 && custom.n < 0L
         }
-    } else if (!window.includes(t.id)) return
+    } else {
+        if (window.period.fields.size > 0 && collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
+        if (!window.includes(t.id)) return
+    }
     // Ordinary postings affect the balance and the window even when hidden.
     // Match the synthetic transaction, never the account or payee text.
     if (onlyRevaluations(o) && t.header != "revaluation") return
@@ -283,12 +448,35 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     val changed = !first && last.payee != payee
     if (o.has("--format")) {
         val full = if (window.annotated) totals(sums,window.lotUnits,styles,"\0\0lots",0,o) else ""
-        printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed))
+        var rawSum = if (restore) totals(sums,symbols,styles,"",0,o) else ""
+        if (rawSum == "0" && o.largerUnits.contains(symbol)) rawSum = stringOf(Value(1,symbol.clone(),0L,fmt))
+        val places = amountFor(sums,offsetDigits("",symbol)).toInt()
+        // A single amount keeps its commodity even when it cancels.
+        // Pass the numeric balance to expression fields, including after
+        // an ordinary receipt follows an inferred payment.
+        val scalar = !window.annotated && singleComponent(sums,symbols,symbol,running) && symbol != "" && !symbol.contains("\0") &&
+            !restore && !exact && !o.has("--dc") && !o.has("--price") && !o.has("--collapse") &&
+            !o.has("--equity") && !o.has("projection") && !o.has("--exchange") && !o.has("--market") && plainRegister(o)
+        val total = if (scaled && (symbols.size == 1 || scalar)) scaledTotal(symbol,running,scale)
+            else if (cash && symbols.size == 1) paymentValue(symbol,running,scale,places)
+            else if (scalar) paymentValue(symbol,running,fmt,places) else nothing()
+        if (window.period.fields.size > 0) {
+            window.period.display(styles,o,&last.lookups)
+        }
+        printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed,rawMoney,rawSum,payment,total,position,last))
     }
     else if (o.has("--plot-total") || o.has("--plot-amount")) {
-        val total = if (o.has("--plot-total") && (!computed || registerExchange(o) || switched))
-            plotQuantity(sums,symbols,styles,o) else running
-        plotPoint(day,if (o.has("--plot-total")) total else a.n)
+        // Plot quantities as numbers, without scaling a rounded payment
+        // back into billionths. A rounding carry can exceed Long there.
+        val number = if (o.has("--plot-total")) {
+            if (t.header != "revaluation" && amountFor(sums,"\0\0closed-component") != 0L) "0"
+            else if (registerQuote(o) && nettedCurrency(sums,symbols)) "0"
+            else if (!computed || registerExchange(o) || switched) plotQuantity(sums,symbols,styles,o)
+            else decimal(running,0,false,false)
+        } else if (second != "") "0"
+        else if (scaled) rateNumber(scaledTotal(symbol,delta,scale))
+        else decimal(a.n,0,false,false)
+        plotPoint(day,number)
     }
     else {
         // Keep --prepend-format and --append-format independent of default styling.
@@ -311,17 +499,29 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
 fun adjustSettlements(t: Transaction, p: Posting, styles: MutableMap<String,Style>, o: Options,
                       inout window: RegisterWindow, inout sums: MutableMap<String,Long>, symbols: MutableList<String>, inout last: LastRow): Unit {
     val reduced = unitConversion(p.units,p.weight,styles)
-    val converted = registerQuote(o) && p.units.symbol != p.weight.symbol
-    val exact = unroundedRegister(o) || historicalRegister(o) || reduced || converted
+    val market = registerQuote(o) || historicalRegister(o)
+    val exact = market || reduced || unroundedRegister(o)
     val split = fractionalPosting(p,styles,sums,o)
     for (symbol in symbols) {
         val display = displayKey(symbol)
         val declared = sums.contains(display)
         val valued = exact && t.header != "revaluation" && p.weight.symbol == symbol && !split
         val key = if (valued) code("\0visible",symbol) else if (declared) display.clone() else settlementKey("",symbol)
-        if (!sums.contains(key)) continue
-        val previous = sums[key] ?: 0L
+        val cash = symbol == p.units.symbol && tradePayment(p,styles) &&
+            sums.contains(offsetDigits("",symbol)) && !o.has("--round") && !o.has("--unround")
+        val counter = cash || (symbol == p.units.symbol && sums.contains(code("\0digits",symbol)))
+        if (!counter && !sums.contains(key)) {
+            // A hidden conversion can introduce a component after a visible row.
+            var prior = false
+            if (valued && market) {
+                for (unit in symbols) {
+                    if (sums.contains(code("\0visible",unit))) { prior = true; break }
+                }
+            }
+            if (!prior) continue
+        }
         val raw = sums[code("",symbol)] ?: 0L
+        val previous = if (cash && declared) amountFor(sums,display) else if (counter) raw else sums[key] ?: 0L
         // The display filter must predict exactly the amount that
         // renderPosting will add, including explicit posting rounding.
         val delta = if (valued && o.has("--round")) {
@@ -329,27 +529,40 @@ fun adjustSettlements(t: Transaction, p: Posting, styles: MutableMap<String,Styl
             rounded(p.weight.n,format.precision)
         } else if (valued) p.weight.n else if (p.units.symbol != symbol) 0L else p.units.n
         val current = checkedAdd(raw,delta)
-        if (!valued) sums[key] = current
+        if (!valued && !counter) sums[key] = current
         if (!window.started) continue
-        val style = if (valued || declared) (styles[symbol] ?: unitStyle()) else priceStyle(o.lotStyles,symbol)
+        val style = if (!cash && (valued || declared)) (styles[symbol] ?: unitStyle()) else priceStyle(o.lotStyles,symbol)
         val native = valued && !reduced && p.units.symbol == symbol
-        val shown = if (native) delta else if (valued) quoteChange(delta,style.precision) else rounded(delta,style.precision)
+        val shown = if (native || cash) delta else if (valued) quoteChange(delta,style.precision) else rounded(delta,style.precision)
         if (valued && shown == 0L) continue
         // Historical display corrections compare rounded totals even
         // when the running balance includes original cash postings.
         val keepNative = !historicalRegister(o) || o.has("--unround")
-        val full = keepNative && (native || (valued && amountFor(sums,nativeKey(symbol)) != 0L))
-        val total = if (full) current else rounded(current,style.precision)
-        val expected = checkedAdd(total,-shown)
-        val before = if (declared && split && symbol == p.units.symbol) rounded(previous,style.precision) else previous
-        val difference = checkedAdd(expected,-before)
-        // A purely converted difference is tested at display precision.
-        // If visible, --unround still prints the exact adjustment.
-        if (valued && !full && quoteChange(difference,style.precision) == 0L) continue
-        val amount = if (valued && !reduced && o.has("--unround")) difference else rounded(difference,style.precision)
+        val balance = amountFor(sums,nativeKey(symbol))
+        val full = keepNative && (!market || unroundedRegister(o)) && (native || (valued && balance != 0L))
+        val cancelled = market && native && current != 0L && balance == -delta && balance != 0L
+        val total = if ((full && !cancelled) || cash) current else rounded(current,style.precision)
+        val before = if (!cash && declared && split && symbol == p.units.symbol) rounded(previous,style.precision) else previous
+        val difference = if (cash) {
+            // Hidden payments advance the exact account but leave the
+            // displayed row unchanged. Compare just the discarded tails
+            // so neither rounded endpoint needs to fit in an account.
+            val residue = paymentResidue(delta,style.precision)-paymentResidue(current,style.precision)
+            checkedAdd(checkedAdd(raw,-previous),residue)
+        } else checkedAdd(checkedAdd(total,-shown),-before)
+        if (cash && abs(difference) <= evalScale(9-style.precision)/2L) continue
+        val expected = checkedAdd(before,difference)
+        // When the last cash leg cancels, a nonzero computed prior balance
+        // uses commodity precision. An exact zero negates the old balance.
+        if (valued && (!full || (cancelled && expected != 0L)) && quoteChange(difference,style.precision) == 0L) continue
+        // When the previous item stood alone and the new offset cancels
+        // it, the correction retains the unrounded fractional amount.
+        val retained = declared && symbol == p.units.symbol && amountFor(sums,offsetDigits("",symbol)) > 0L
+        val cancel = expected == 0L && (retained || (counter && amountFor(sums,settledCount("",symbol)) == 1L))
+        val amount = if (cancel || (valued && !reduced && o.has("--unround"))) difference else rounded(difference,style.precision)
         if (amount == 0L || (!valued && difference == amount/2L)) continue
         val value = Amount(symbol.clone(),difference,style)
-        val adj = Posting("<Adjustment>",copyAmount(value),value,"","","",false,false,"",p.line,true,false)
+        val adj = Posting("<Adjustment>",copyAmount(value),value,"","","",false,false,"",p.line,true,false,null)
         if (!matchFilters(o.filters,t,adj,o,1) || !matchFilters(o.filters,t,adj,o,2)) continue
         if (o.has("--display")) {
             var env = bindings(t,adj,o)
@@ -362,6 +575,22 @@ fun adjustSettlements(t: Transaction, p: Posting, styles: MutableMap<String,Styl
         }
         if (!window.includes(t.id)) continue
         window.beginRow()
+        if (!o.has("--format") && (o.has("--plot-amount") || o.has("--plot-total"))) {
+            // Plot raw quantities, including sub-cent corrections on an
+            // unrounded cash balance. The adjustment never changes sums.
+            var number = if (o.has("--plot-total")) expected else difference
+            if (o.has("--plot-total")) {
+                for (unit in symbols) {
+                    if (unit == symbol) continue
+                    val other = amountFor(sums,code("",unit))
+                    if (other == 0L) continue
+                    if (number != 0L) { number = 0L; break }
+                    number = other
+                }
+            }
+            plotPoint(postDate(t,p,o),decimal(number,0,false,false))
+            continue
+        }
         val sum = totalLines(sums,symbols,styles,"",0,o,false,symbol,expected)
         val money = stringOf(Value(1,symbol.clone(),amount,style))
         val day = postDate(t,p,o)
@@ -400,12 +629,18 @@ fun renderEntry(t: Transaction, posts: MutableList<Posting>, i: Int, styles: Mut
         val a = unit(posts[i],o)
         val symbol = displayLot(t,posts[i],o)
         val key = code("\0\0lots",symbol)
+        val style = styles[a.symbol] ?: a.style
+        val n = if (scaledPayment(styles,symbol)) paymentUnits(a.n,priceStyle(o.lotStyles,symbol).precision)
+                else if (tradePayment(posts[i],styles)) paymentInput(a.n,priceStyle(o.lotStyles,a.symbol),o)
+                else if (o.has("--round")) rounded(a.n,style.precision) else a.n
+        // A lot-aware total tracks its own first payment, independent of
+        // the ordinary total, which may have coalesced several lots.
+        if (styles.contains("\0swap") && !o.has("--amount") && !o.has("--dc"))
+            registerOffset("\0\0lots",window.lotUnits,symbol,swapScale(posts[i],symbol,styles),&sums)
         if (!sums.contains(key)) {
             window.lotUnits.add(symbol.clone())
             window.lotUnits.sort()
         }
-        val style = styles[a.symbol] ?: a.style
-        val n = if (o.has("--round")) rounded(a.n,style.precision) else a.n
         add(&sums,key,if (o.has("--invert")) -n else n)
         if (symbol != a.symbol) window.annotated = true
     }
@@ -420,12 +655,25 @@ fun renderEntry(t: Transaction, posts: MutableList<Posting>, i: Int, styles: Mut
         advance(&sums,&symbols,symbol,if (o.has("--invert")) -a.n else a.n)
         return
     }
+    // A hidden trade still changes the exact balance. Keep the previous
+    // visible row for the next adjustment, even if --empty prints a zero.
+    if (tradePayment(posts[i],styles) && !o.has("--round") && !o.has("--unround")) {
+        val symbol = posts[i].units.symbol.clone()
+        val scale = priceStyle(o.lotStyles,symbol)
+        val digits = swapScale(posts[i],symbol,styles)
+        if (digits < 0 && abs(posts[i].units.n) <= evalScale(9-scale.precision)/2L) {
+            val marker = displayKey(symbol)
+            if (!sums.contains(marker)) sums[marker] = amountFor(sums,code("",symbol))
+            renderPosting(t,posts[i],styles,o,&window,&sums,&symbols,&last)
+            return
+        }
+    }
     // A declared precision hides a rounded zero, but not its contribution.
     // Even --empty must leave the last nonzero row's marker untouched.
     val targets = declared && o.has("--exchange") && (multiExchange(o) ||
         (roundedRegister(o) && o.opt("--exchange").contains(",")))
     val split = fractionalPosting(posts[i],styles,sums,o)
-    if ((declared || split) && !o.has("--unround") && !o.has("--amount") && (!o.has("--exchange") || targets || split) && !o.has("--basis") &&
+    if ((declared || split) && !tradePayment(posts[i],styles) && !o.has("--unround") && !o.has("--amount") && (!o.has("--exchange") || targets || split) && !o.has("--basis") &&
         !o.has("--gain") && !o.has("--price") && posts[i].units.symbol == posts[i].weight.symbol) {
         val a = unit(posts[i],o)
         val symbol = a.symbol.clone()
@@ -448,10 +696,16 @@ fun renderEntry(t: Transaction, posts: MutableList<Posting>, i: Int, styles: Mut
     // --invert replaces the default amount and total expressions.
     // An explicit display expression disables the default rounding
     // filter, unless --revalued requests it independently.
+    val valuation = registerQuote(o) || historicalRegister(o)
+    val plot = o.has("--plot-total") || o.has("--plot-amount")
     if (((!o.has("--display-total") && !o.has("lot-order")) || o.has("--revalued")) &&
         !o.has("--invert") && !o.has("--no-rounding") && !o.has("--average") && !o.has("--deviation") &&
-        !o.has("--percent") && !o.has("--total") && !o.has("--plot-total") && !o.has("--plot-amount")) {
+        !o.has("--percent") && !o.has("--total") &&
+        (if (valuation) !o.has("--no-revalued") else !plot)) {
         adjustSettlements(t,posts[i],styles,o,&window,&sums,symbols,&last)
+    }
+    if (posts[i].implied && o.largerUnits.contains(posts[i].units.symbol) && styles.contains("\0settle"+posts[i].units.symbol)) {
+        sums[code("\0digits",posts[i].units.symbol)] = counterDigits(posts,i,o).toLong()
     }
     window.started = true
     renderPosting(t,posts[i],styles,o,&window,&sums,&symbols,&last)
@@ -488,21 +742,10 @@ fun lotCorrection(t: Transaction, p: Posting, book: Book, o: Options,
 // A period subtotal uses the closing date for valuation but keeps the
 // original annotation (including lot date and tag) for identity.
 fun unquotedLot(t: Transaction, p: Posting, day: String, book: Book, o: Options): String {
-    if (p.units.symbol == p.weight.symbol || fixedLot(p.raw) || (!hasTrade(p.raw) && !p.raw.contains(" {"))) return ""
+    if (p.units.symbol == p.weight.symbol || fixedHolding(p.raw) || (!hasTrade(p.raw) && !p.raw.contains(" {"))) return ""
     val quoted = valuation(p.units,day,book,o)
     if (quoted.symbol != p.units.symbol) return ""
     return before(annotated(p.units.symbol,details(t,p,o),o,true),"\n")
-}
-
-// An adjustment can leave a single component in a different unit.
-fun plotQuantity(sums: MutableMap<String,Long>, symbols: MutableList<String>,
-                styles: MutableMap<String,Style>, o: Options): Long {
-    val value = totalField("",sums,symbols,styles,o)
-    return if (value.kind == 1) value.n else 0L
-}
-
-fun plotPoint(day: String, number: Long): Unit {
-    println(shortDate(day,"%Y-%m-%d")+" "+decimal(number,0,false,false))
 }
 
 // The adjustment is the new display total less the current display
@@ -549,8 +792,11 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
                    styles: MutableMap<String,Style>, o: Options, inout window: RegisterWindow,
                    sums: MutableMap<String,Long>, symbols: MutableList<String>, inout last: LastRow, filtered: Boolean): Unit {
     val zero = Amount("",0L,unitStyle())
-    val row = Posting(account.clone(),copyAmount(zero),zero,"","","",kind != "",false,kind.clone(),0,true,false)
+    val row = Posting(account.clone(),copyAmount(zero),zero,"","","",kind != "",false,kind.clone(),0,true,false,null)
     val sum = totals(sums,symbols,styles,"",0,o)
+    if (window.period.fields.size > 0 && !collapseRows(o)) {
+        for (unit in keys) { window.period.record(account,unit,amountFor(change,code("",unit))) }
+    }
     if (!filtered && (o.filters.size > 0 || o.has("--display"))) {
         var env = bindings(t,row,o)
         if (t.header == "group" || account == "<Adjustment>" || account == "<Revalued>") bindSubtotal(change,keys,styles,o,&env)
@@ -558,13 +804,21 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
         if (!matchBound(o.filters,t,row,o,1,&env) || !matchBound(o.filters,t,row,o,2,&env)) return
         if (o.has("--display") && !truth(evalExpression(o.opt("--display"),&env,0))) return
     }
+    if (window.period.fields.size > 0 && collapseRows(o)) {
+        for (unit in keys) { window.period.record(account,unit,amountFor(change,code("",unit))) }
+    }
     if (!window.includes(t.id)) return
     window.beginRow()
     val money = totals(change,keys,styles,"",0,o)
     val day = postDate(t,row,o)
-    if (o.has("--format")) printText(formatted(o.opt("--format"),t,row,o,money,sum))
+    if (o.has("--format") && window.period.fields.size > 0) {
+        window.period.display(styles,o,&last.lookups)
+        printText(formattedTotals(o.opt("--format"),t,row,o,money,sum,"",false,"","",
+                                 nothing(),nothing(),RegisterPosition(1,0),last))
+    } else if (o.has("--format")) printText(formatted(o.opt("--format"),t,row,o,money,sum))
     else if (o.has("--plot-amount") || o.has("--plot-total")) {
-        val n = if (o.has("--plot-total")) plotQuantity(sums,symbols,styles,o)
+        val n = if (o.has("--plot-total") && account == "<Adjustment>" && amountFor(sums,"\0\0closed-component") != 0L) "0"
+                else if (o.has("--plot-total")) plotQuantity(sums,symbols,styles,o)
                 else plotQuantity(change,keys,styles,o)
         plotPoint(day,n)
     } else {
@@ -634,15 +888,16 @@ fun firstQuote(t: Transaction, p: Posting, pending: MutableMap<String,Long>, sty
         advance(&sums,&symbols,price,p.weight.n)
         // Remove the unpriced units, retaining the raw converted balance
         // for the next adjustment without creating a cash holding.
-        if (unroundedRegister(o)) {
-            add(&sums,nativeKey(p.units.symbol),-p.units.n)
-            sums[code("\0visible",price)] = amountFor(sums,paid)
-        }
+        val remaining = amountFor(sums,code("",p.units.symbol))
+        if (unroundedRegister(o) || (o.has("--plot-total") && registerQuote(o)))
+            sums[nativeKey(p.units.symbol)] = remaining
+        sums[code("\0visible",p.units.symbol)] = remaining
+        sums[code("\0visible",price)] = amountFor(sums,paid)
         // A simultaneous net revaluation supplies the visible row.
         if (p.implied) return
     }
     val units = if (priced) copyAmount(delta) else copyAmount(p.units)
-    val q = Posting("<Revalued>",units,delta,"","","",false,false,"",0,true,false)
+    val q = Posting("<Revalued>",units,delta,"","","",false,false,"",0,true,false,null)
     renderPosting(t,q,styles,o,&window,&sums,&symbols,&last)
 }
 
@@ -691,9 +946,18 @@ fun copyOpening(sums: MutableMap<String,Long>, symbols: MutableList<String>,
 // running totals pass from one cumulative register group to the next.
 fun registerFrom(entries: MutableList<Entry>, book: Book, o: Options, title: String,
                  inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Boolean {
+    if (o.has("--equity")) {
+        val opening = openingRegister(entries,book.styles,o)
+        return registerRows(opening,book,o,title,&sums,&symbols)
+    }
+    return registerRows(entries,book,o,title,&sums,&symbols)
+}
+
+fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: String,
+                 inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Boolean {
     // Grouping rewrites the transaction header. Revaluation rows keep their
     // quote dates and their identity even when the report groups ordinary rows.
-    val rollup = o.has("interval") || o.has("--by-payee") || o.has("--dow") ||
+    val rollup = (o.has("--depth") && !o.has("--group-by")) || o.has("interval") || o.has("--by-payee") || o.has("--dow") ||
         o.has("--subtotal") || o.has("--collapse") || o.has("--collapse-if-zero")
     val head = if (o.has("--head")) integer(o.opt("--head")) else 0
     val tail = if (o.has("--tail")) integer(o.opt("--tail")) else 0
@@ -702,22 +966,29 @@ fun registerFrom(entries: MutableList<Entry>, book: Book, o: Options, title: Str
     val aggregate = rollup && (o.has("interval") || !onlyRevaluations(o))
     var order: MutableList<Order> = mutableListOf()
     if (!aggregate) {
-        for (e in entries) { collectOrder(e.transaction,e.posts,book,o,&order) }
-        if (o.has("--sort")) { order.sortWith { x, y -> ordering(x,y) } }
+        val ordered = orderedExchange(book,o)
+        for (e in entries) { collectOrder(e.transaction,e.posts,o,ordered,&order) }
+        if (o.has("--sort")) sortPostings(entries,book,o,false,o.opt("--sort"),&order)
+        if (o.has("--sort-xacts")) sortPostings(entries,book,o,true,transactionSort(o),&order)
     }
     // Count the tail window against the same opening balance without
     // adding its postings to the balance used for actual display.
     var size = 0
-    if (tail != 0) {
+    // A truncated account projection observes postings visited while
+    // buffering rows. Reuse the display pass so filters run in the same order.
+    var period = periodAccounts(book,o)
+    if (tail != 0 || (head != 0 && period.fields.size > 0)) {
         var scratch: MutableMap<String,Long> = mutableMapOf()
         var units: MutableList<String> = mutableListOf()
         copyOpening(sums,symbols,&scratch,&units)
-        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"")
+        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null,period)
         if (aggregate) grouped(entries,book,o,&count,&scratch,&units)
         else registerPass(entries,order,book,o,&count,&scratch,&units)
         size = count.count
+        period = replace(&count.period,newPeriod(mutableMapOf(),false))
+        period.buffered = true
     }
-    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone())
+    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0,null,period)
     if (aggregate) grouped(entries,book,o,&window,&sums,&symbols)
     else registerPass(entries,order,book,o,&window,&sums,&symbols)
     return window.title == ""
@@ -727,6 +998,13 @@ fun registerFrom(entries: MutableList<Entry>, book: Book, o: Options, title: Str
 // in time reprices the holding as an adjustment on the next transaction.
 fun rowDate(e: Entry, index: Int, o: Options): String = postDate(e.transaction,e.posts[index],o)
 
+// Test converted amounts at display precision, keeping exact units in the balance.
+fun pricedPosting(p: Posting, styles: MutableMap<String,Style>): Boolean {
+    if (p.units.symbol == p.weight.symbol) return p.weight.n != 0L
+    val style = styles[p.weight.symbol] ?: p.weight.style
+    return quoteChange(p.weight.n,style.precision) != 0L
+}
+
 fun settlesTarget(e: Entry, index: Int, target: String): Boolean =
     e.posts[index].weight.symbol == target && e.posts[index].units.symbol != target
 
@@ -734,8 +1012,20 @@ fun openUnpriced(e: Entry, index: Int, inout open: MutableMap<String,Long>): Uni
     if (e.posts[index].units.symbol == e.posts[index].weight.symbol) openHolding(e,index,&open)
 }
 
+// A price report tracks the original settlement for later exchange
+// rates. Leave p.units unchanged for field access and predicates.
+fun openPosition(p: Posting, book: Book, o: Options, inout open: MutableMap<String,Long>): Unit {
+    if (o.has("--price")) {
+        if (!priceFollowsMarket(p,o)) return
+        val price = if (hasTrade(p.raw))
+            tradeCost(tradeText(p.raw),p.units,get(book.names,"default-commodity"),o.has("--decimal-comma"),null,o.commaFrom,p.line)
+            else positionCost(p,o)
+        add(&open,price.symbol,price.n)
+    } else if (!fixedHolding(p.raw)) add(&open,p.units.symbol,p.units.n)
+}
+
 fun openHolding(e: Entry, index: Int, inout open: MutableMap<String,Long>): Unit {
-    if (!fixedLot(e.posts[index].raw)) add(&open,e.posts[index].units.symbol,e.posts[index].units.n)
+    if (!fixedHolding(e.posts[index].raw)) add(&open,e.posts[index].units.symbol,e.posts[index].units.n)
 }
 
 // Ledger collects all intermediate dates from the preceding real
@@ -794,7 +1084,7 @@ fun registerChanges(first: String, last: String, open: MutableMap<String,Long>, 
             if (net == 0L) date = ""
             else {
                 val a = quantity(net,target,book.styles)
-                val adjusted = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false)
+                val adjusted = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false,null)
                 merged.add(Entry(renamed(old.transaction,merged.size),mutableListOf(adjusted)))
             }
         } else {
@@ -807,10 +1097,51 @@ fun registerChanges(first: String, last: String, open: MutableMap<String,Long>, 
     return merged
 }
 
+// Build the prior balance only if a correction is pending. A hidden
+// conversion changes the exact component without advancing its display.
+fun rememberDisplay(unit: String, exact: Boolean, sums: MutableMap<String,Long>, symbols: MutableList<String>,
+                    inout rewind: MutableMap<String,Long>): Unit {
+    val seen = amountFor(sums,code("\0visible",unit))
+    if (!exact && seen == amountFor(sums,code("",unit))) return
+    if (rewind.size == 0) rewind = opposite(sums,symbols)
+    rewind[code("",unit)] = -seen
+}
+
+// As in adjustSettlements, subtract the rounded posting from the
+// rounded new total. Only the adjustment row uses this display balance.
+fun rewindBalance(p: Posting, styles: MutableMap<String,Style>, o: Options, inout change: MutableMap<String,Long>,
+                  inout sums: MutableMap<String,Long>, symbols: MutableList<String>): MutableMap<String,Long> {
+    var result: MutableMap<String,Long> = mutableMapOf()
+    if (o.has("--plot-total")) result["\0\0closed-component"] = amountFor(sums,"\0\0closed-component")
+    for (symbol in symbols) {
+        val key = code("",symbol)
+        val style = styles[symbol] ?: unitStyle()
+        val n = if (symbol == p.weight.symbol) p.weight.n else 0L
+        val raw = amountFor(sums,key)
+        val cash = amountFor(sums,nativeKey(symbol))
+        val native = if (symbol == p.units.symbol) n else 0L
+        // Once cash cancels, a remaining converted amount uses its own
+        // scale. An exact zero still subtracts the unrounded cash posting.
+        val full = unroundedRegister(o) && (cash != -native || (cash != 0L && raw == -n))
+        val before = if (full) raw else checkedAdd(rounded(checkedAdd(raw,n),style.precision),-rounded(n,style.precision))
+        val delta = checkedAdd(amountFor(change,key),before)
+        if (full) result[nativeKey(symbol)] = if (native != 0L) native else cash
+        // When the previous display is negated in full it keeps its
+        // cash precision. A visible adjustment is itself a native amount.
+        val precise = full || (unroundedRegister(o) && cash != 0L && before == 0L)
+        val shown = if (precise || quoteChange(delta,style.precision) != 0L) delta else 0L
+        change[key.clone()] = shown
+        if (unroundedRegister(o) && shown != 0L) change[nativeKey(symbol)] = shown
+        result[key] = before
+        sums[code("\0visible",symbol)] = before
+    }
+    return result
+}
+
 fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: Book,
                  o: Options, inout window: RegisterWindow,
                  inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
-    var last = LastRow(-1,"","")
+    var last = LastRow(-1,"","","","",mutableMapOf())
     val quote = registerQuote(o)
     var change: MutableMap<String,Long> = mutableMapOf()
     var keys: MutableList<String> = mutableListOf()
@@ -818,19 +1149,49 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
     val multi = multiExchange(o)
     val cross = ordered && !multi && crossExchange(book,o)
     val historical = historicalRegister(o)
+    val silent = silentValuation(o)
     var previous = -1
     var open: MutableMap<String,Long> = mutableMapOf()
     var prior = ""
+    var priced = false
+    var components = PlotComponents(mutableMapOf(),false,"",false)
+    val plotMarket = (ordered || silent) && o.has("--plot-total") && marketRegister(o) && !o.has("--plopen")
+    var rewind: MutableMap<String,Long> = mutableMapOf()
     var i = 0
     while (i <= order.size) {
         val end = i == order.size
         if (end && (!ordered || prior == "" || prior >= cutoff(o))) break
         val id = if (end) 0 else order[i].id
         val index = if (end) 0 else order[i].index
+        if (!end && o.has("--sort-xacts") && i == order[i].run) {
+            val line = order[i].contextLine
+            last.context = if (line == 0) "" else postingContext(o,line,book.lines)
+        }
         i = i+1
         if (registerGain(o) && entries[id].transaction.header == "revaluation") {
             if (index == 0) renderGain(entries[id],book.styles,o,&window,&sums,&symbols,&last)
             continue
+        }
+        if (silent) {
+            // --no-revalued hides the synthetic rows. The actual postings
+            // still show their entire open balance at the posting date.
+            val day = rowDate(entries[id],index,o)
+            if (prior != "" && prior != day) {
+                val repriced = exchangeDeltas(open,prior,day,book,o)
+                for ((symbol,n) in repriced) {
+                    if (n != 0L) advance(&sums,&symbols,symbol,n)
+                    // A hidden denomination switch has no firstQuote row.
+                    // Restore the native quantity if dates move backwards.
+                    if (o.has("--plot-total") && open.contains(symbol)) {
+                        val held = amountFor(open,symbol)
+                        val at = valuation(quantity(held,symbol,book.styles),day,book,o)
+                        sums[nativeKey(symbol)] = if (at.symbol == symbol) held else 0L
+                    }
+                    sums[code("\0visible",symbol)] = amountFor(sums,code("",symbol))
+                }
+            }
+            openPosition(entries[id].posts[index],book,o,&open)
+            prior = day
         }
         if (historical) {
             val day = rowDate(entries[id],index,o)
@@ -857,7 +1218,7 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                     } else {
                         val t = renamed(events[0].transaction,-2-i)
                         val amount = quantity(n,target,book.styles)
-                        val row = Posting("<Revalued>",copyAmount(amount),amount,"","","",false,false,"",0,false,false)
+                        val row = Posting("<Revalued>",copyAmount(amount),amount,"","","",false,false,"",0,false,false,null)
                         renderPosting(t,row,book.styles,o,&window,&sums,&symbols,&last)
                     }
                 }
@@ -868,6 +1229,7 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
         }
         if (ordered) {
             val day = if (end) cutoff(o) else rowDate(entries[id],index,o)
+            val nonzero = !end && pricedPosting(entries[id].posts[index],book.styles)
             // A single converted balance also follows the displayed
             // quote dates. First quotes and unpriced lots retain their
             // original units until they switch to the target.
@@ -891,9 +1253,35 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                     advance(&correction,&units,event.posts[0].weight.symbol,-event.posts[0].weight.n)
                     if (event.posts[0].units.symbol != event.posts[0].weight.symbol) {
                         advance(&correction,&units,event.posts[0].units.symbol,event.posts[0].units.n)
+                        // Before its first quote the holding is native again.
+                        // A sale in these units must be able to close it.
+                        if (o.has("--plot-total") || unroundedRegister(o))
+                            add(&sums,nativeKey(event.posts[0].units.symbol),event.posts[0].units.n)
                     }
                 }
-                adjustLots(entries[id].transaction,true,correction,units,book.styles,o,&window,&sums,&symbols,&last)
+                // A zero-priced row changes the holding without replacing
+                // the last displayed balance, even under --empty.
+                val anchored = priced || window.quotes > 0
+                if (anchored && units.size > 0 && rewind.size == 0 && !o.has("--no-rounding")) {
+                    if (!nonzero) rewind = opposite(sums,symbols)
+                    for (unit in units) { rememberDisplay(unit,unroundedRegister(o),sums,symbols,&rewind) }
+                }
+                // Undo even hidden fractional changes in the exact balance,
+                // but do not display a correction for an invisible quote.
+                var show = false
+                if (anchored && nonzero && rewind.size == 0) {
+                    for (unit in units) {
+                        val style = book.styles[unit] ?: unitStyle()
+                        if (quoteChange(amountFor(correction,code("",unit)),style.precision) != 0L) show = true
+                    }
+                }
+                // Subtracting the posting from the new balance removes its
+                // own zero component, but leaves any other closed currency.
+                if (plotMarket) {
+                    val retained = components.retains(entries[id].transaction,entries[id].posts[index],day,book,o,true)
+                    sums["\0\0closed-component"] = if (retained) 1L else 0L
+                }
+                adjustLots(entries[id].transaction,show,correction,units,book.styles,o,&window,&sums,&symbols,&last)
             } else if (prior != "" && prior != day) {
                 val deferred = zeroQuoted(open,sums,prior,day,book,o)
                 val until = if (end && deferred && !o.has("--now") && !o.has("--end"))
@@ -904,16 +1292,22 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                     // valuation expression displays it as an adjustment.
                     // At the terminus the remaining change gets its own row.
                     if (deferred && !end) {
-                        if (o.has("--market") && registerExchange(o)) {
+                        // Without a visible prior posting there is no rounding
+                        // correction, even when -V and -X are both active.
+                        if (o.has("--market") && registerExchange(o) && (priced || window.quotes > 0)) {
                             var correction: MutableMap<String,Long> = mutableMapOf()
                             var units: MutableList<String> = mutableListOf()
                             advance(&correction,&units,event.posts[0].weight.symbol,event.posts[0].weight.n)
-                            adjustLots(entries[id].transaction,true,correction,units,book.styles,o,&window,&sums,&symbols,&last)
+                            // The pending rewind already includes this change in its net adjustment.
+                            adjustLots(entries[id].transaction,rewind.size == 0,correction,units,book.styles,o,&window,&sums,&symbols,&last)
                         } else advance(&sums,&symbols,event.posts[0].weight.symbol,event.posts[0].weight.n)
                         continue
                     }
-                    // Synthetic transaction ids must not alias a real row.
-                    val t = renamed(event.transaction,-2-event.transaction.id)
+                    // A revaluation establishes its own display total.
+                    if (rewind.size > 0) rewind = mutableMapOf()
+                    // Each batch restarts at zero. Hidden postings can put
+                    // two batches side by side in the transaction window.
+                    val t = renamed(event.transaction,-2-window.quotes)
                     if (event.posts[0].units.symbol != event.posts[0].weight.symbol) {
                         firstQuote(t,event.posts[0],change,book.styles,o,&window,&sums,&symbols,&last)
                         window.lot = ""
@@ -924,16 +1318,48 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                 }
             }
             if (end) break
-            openHolding(entries[id],index,&open)
+            if (nonzero && !priced) {
+                // The first visible row includes earlier hidden conversions
+                // in every currency. It cannot owe a rounding adjustment.
+                for (unit in symbols) {
+                    if (unit == entries[id].posts[index].weight.symbol) continue
+                    val amount = amountFor(sums,code("",unit))
+                    sums[code("\0visible",unit)] = amount
+                }
+            } else if (nonzero && prior == day && rewind.size == 0 && !o.has("--no-rounding")) {
+                // adjustSettlements handles the posting's own component.
+                for (unit in symbols) {
+                    if (unit != entries[id].posts[index].weight.symbol)
+                        rememberDisplay(unit,false,sums,symbols,&rewind)
+                }
+            }
+            if (nonzero) {
+                priced = true
+                if (rewind.size > 0) {
+                    val balance = rewindBalance(entries[id].posts[index],book.styles,o,&rewind,&sums,symbols)
+                    if (visible("",rewind,symbols))
+                        renderCompound(entries[id].transaction,"<Adjustment>","",rewind,symbols,book.styles,o,&window,balance,symbols,&last,false)
+                    rewind = mutableMapOf()
+                }
+            }
             prior = day
+            if (entries[id].posts[index].units.n == 0L && !o.has("--empty")) continue
+            openHolding(entries[id],index,&open)
         }
-        if (quote || (positionExchange(o) && entries[id].transaction.header == "revaluation")) {
+        // A settlement selected by --price is already included above.
+        // It is not a temporary lot fallback awaiting an ABC quotation.
+        if ((quote && !(silent && o.has("--price"))) ||
+            (positionExchange(o) && entries[id].transaction.header == "revaluation")) {
             val quoted = exchangeEntry(entries[id],index,book,o,&window,&change,&keys,&sums,&symbols,&last)
             if (window.lot == "" && keys.size > 0) {
                 change = mutableMapOf()
                 keys = mutableListOf()
             }
             if (quoted) continue
+        }
+        if (plotMarket) {
+            val retained = components.retains(entries[id].transaction,entries[id].posts[index],prior,book,o,false)
+            sums["\0\0closed-component"] = if (retained) 1L else 0L
         }
         passEntry(entries[id],index,book,o,&window,&sums,&symbols,&last)
     }

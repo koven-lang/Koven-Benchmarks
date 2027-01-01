@@ -5,22 +5,109 @@ import koven.text.*
 // input. Only the terminal raw string can reject the current record.
 value class Receiver(val node: Int, val env: Int, val source: Int, val next: Int, val secondOperand: Boolean)
 value class RangeInput(val env: Int, val lower: Int, val upper: Int)
+value class ParameterFrame(val call: Int, val env: Int, val local: Int, val pos: Int)
 class Emission(var pending: MutableList<Receiver>, var values: MutableList<Int>, var rejected: Boolean,
-               var stopped: Int, var failed: Int, val raw: Boolean, var ranges: MutableList<RangeInput>)
+               var stopped: Int, var failed: Int, val raw: Boolean, var ranges: MutableList<RangeInput>,
+               var parameters: MutableList<ParameterFrame>,
+               var work: MutableList<Task>, var pieces: MutableList<TextPiece>,
+               var fields: MutableList<FieldWork>, var traces: MutableList<Trace>,
+               var arguments: MutableList<Arguments>, var patterns: MutableList<PatternPart>)
+
+fun emission(raw: Boolean): Emission =
+    Emission(mutableListOf(),empty(),false,-1,-1,raw,mutableListOf(),mutableListOf(),mutableListOf(),
+             mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf())
+
+// Materialize an inner stream without rejecting NUL strings. Object fields
+// use the same producer as the CLI so a failed reduction emits no accumulator.
+fun generatedValues(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int): MutableList<Int> {
+    var out = emission(false)
+    generate(t,id,&p,x,env,-1,&out)
+    var values = empty()
+    append(&values,out.values)
+    return values
+}
+
+// Eager evaluation can return a valid prefix together with a later exception
+// or label break. A consumer that stops on the prefix cancels both.
+value class Pending(val error: Int, val special: Int)
+
+fun suspendPending(inout p: Pool): Pending {
+    val pending = Pending(p.error,p.special)
+    p.error = -1
+    p.special = -1
+    return pending
+}
+
+fun restorePending(inout p: Pool, pending: Pending): Unit {
+    p.error = pending.error
+    p.special = pending.special
+}
 
 fun finished(p: Pool, out: Emission): Boolean = out.rejected || out.stopped >= 0 || halted(p)
 
 // Each bound can itself be a stream. Keep earlier bounds until the
 // whole downstream pipeline has consumed this value.
-fun rangeArgument(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+fun rangeArgument(t: MutableList<Node>, id: Int, x: Int, env: Int, next: Int,
                   lower: Int, upper: Int, inout out: Emission): Unit {
     val pos = if (lower < 0 || arity(t,id) == 1) 0 else if (upper < 0) 1 else 2
     val at = out.pending.size
-    out.pending.add(Receiver(id,out.ranges.size,x,next,true))
+    val frame = out.ranges.size
+    receive(&out,Receiver(id,frame,x,next,true))
     out.ranges.add(RangeInput(env,lower,upper))
-    generate(t,argAt(t,id,pos),&p,x,env,at,&out)
-    val frame = out.ranges.removeLast()
-    val removed = out.pending.removeLast()
+    schedule(&out,argAt(t,id,pos),x,env,at)
+}
+
+// Resume the remaining parameters for each value before requesting the
+// next one. Filters close over the caller, while values extend the definition.
+fun parameterStream(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+                    def: Int, scope: Int, pos: Int, inout out: Emission): Unit {
+    var local = scope
+    var i = pos
+    while (i < arity(t,id)) {
+        val param = nameAt(t,argAt(t,def,i))
+        val code = argAt(t,id,i)
+        if (param.startsWith("$")) {
+            // Bare x/0 still evaluates the argument on the body's current dot.
+            val filter = p.bind(local,parameterFilter(param),-2,code,env)
+            val at = out.pending.size
+            val frame = out.parameters.size
+            receive(&out,Receiver(def,frame,x,next,false))
+            out.parameters.add(ParameterFrame(id,env,filter,i))
+            schedule(&out,code,x,env,at)
+            return
+        }
+        local = p.bind(local,signature(param,0),-2,code,env)
+        i = i+1
+    }
+    // A path consumer needs the body expression, not its resulting values.
+    if (next >= 0 && out.pending[next].node == -3) {
+        val target = out.pending[next]
+        val path = out.traces[target.source]
+        out.work.add(Task.TracePath(Trace(left(t,def),x,local,path.prefix,path.near,path.expected),target.next))
+    } else schedule(&out,left(t,def),x,local,next)
+}
+
+// These builtins consume a stream of arguments one at a time. Resolve
+// user-defined filters before installing a builtin receiver.
+fun argumentStream(name: String): Boolean =
+    name == "debug" || name == "getpath" || affixTest(name) ||
+    name == "format" || name == "index" || name == "rindex" || name == "indices" ||
+    name == "nth" || name == "flatten" || name == "strptime" || name == "strftime" ||
+    name == "strflocaltime" || name == "join" || name == "split" || name == "ltrimstr" ||
+    name == "rtrimstr" || name == "bsearch" ||
+    name == "contains" || name == "inside" || name == "has" || name == "in"
+
+fun streamCount(inout p: Pool, v: Int, name: String): Int {
+    var count = integer(p,v)
+    if (name == "nth") {
+        if (count < 0) {
+            val err = p.fail("nth doesn't support negative indices")
+            return 0
+        }
+        if (count > 1000000) unsupported("index limit")
+        count = count+1
+    }
+    return count
 }
 
 fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: Emission): Unit {
@@ -30,11 +117,85 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
         else out.values.add(v)
         return
     }
+    // A try inside the producer cannot handle downstream errors.
+    out.work.add(Task.Cross(next))
     val step = out.pending[next]
     val id = step.node
     val env = step.env
     val tail = step.next
     val x = step.source
+    if (id == -13) {
+        val loop = out.traces[x]
+        if (step.secondOperand) loopTest(t,loop,tail,truth(v),&out)
+        else {
+            val value = pathSuffix(&p,loop,v)
+            if (value >= 0) nextLoopPath(t,Trace(loop.id,value,env,v,loop.near,value),tail,&out)
+        }
+        return
+    }
+    if (id == -12) {
+        out.work.add(Task.Value(v,tail))
+        return
+    }
+    if (id == -11) {
+        val path = out.traces[x]
+        val value = pathSuffix(&p,path,v)
+        if (step.secondOperand) out.pending[next] = Receiver(-11,value,x,tail,true)
+        else if (truth(value)) {
+            out.pending[next] = Receiver(-11,1,x,tail,false)
+            out.work.add(Task.Value(v,tail))
+        }
+        return
+    }
+    if (id == -10) {
+        val path = out.traces[x]
+        pathResult(t,&p,path,v,tail,&out)
+        return
+    }
+    if (id == -9) {
+        val part = out.patterns[x]
+        val item = patternIndex(&p,part.value,v,part.expected)
+        if (item < 0) return
+        val prefix = if (part.prefix >= 0) plusPath(&p,part.prefix,v) else -1
+        val expected = if (prefix >= 0) item else -1
+        matchPattern(t,&p,PatternPart(part.id,item,-1,part.rest,false,prefix,expected),env,tail,step.secondOperand,&out)
+        return
+    }
+    if (id == -8) {
+        schedule(&out,x,v,env,tail)
+        return
+    }
+    if (id == -7) {
+        // JOIN rows and ordering keys are private arrays.
+        val item = if (env < 0) v else index(&p,env,v)
+        if (item >= 0) out.values.add(item)
+        return
+    }
+    if (id == -6) {
+        acceptOperand(t,&p,v,step,&out)
+        return
+    }
+    // The update's result becomes the next accumulator immediately.
+    // foreach also passes it to the extractor before requesting more.
+    if (id == -5) {
+        val source = out.pending[x]
+        out.pending[x] = Receiver(source.node,source.env,v,tail,false)
+        if (kindAt(t,source.node) == "foreach") {
+            if (arity(t,source.node) == 3) schedule(&out,argAt(t,source.node,2),v,env,tail)
+            else out.work.add(Task.Value(v,tail))
+        }
+        return
+    }
+    if (id == -4) {
+        acceptPath(t,&p,step,v,next,&out)
+        return
+    }
+    // take() stops the same stream as first/limit, without a call node.
+    if (id == -2) {
+        out.values.add(v)
+        if (out.values.size == x) out.stopped = next
+        return
+    }
     // A node-less receiver belongs to IN. Its continuation is the
     // left filter, or -1 to compare immediately with the saved value.
     if (id < 0) {
@@ -50,120 +211,157 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
             }
         } else {
             val at = out.pending.size
-            out.pending.add(Receiver(-1,env,v,-1,false))
-            generate(t,tail,&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
-            if (p.error >= 0 && (out.failed < 0 || out.failed > next)) out.failed = next
+            receive(&out,Receiver(-1,env,v,-1,false))
+            schedule(&out,tail,x,env,at)
         }
         return
     }
     val kind = kindAt(t,id)
-    if (kind == "def") {
-        val param = nameAt(t,argAt(t,id,0))
-        val local = p.bind(env,param.clone(),v,-1,-1)
-        generate(t,left(t,id),&p,x,local,tail,&out)
+    if (kind == "array") {
+        // Array elements are private until the entire producer succeeds.
+        out.values.add(v)
+    } else if (kind == "object") {
+        acceptField(t,&p,v,step,&out)
+    } else if (kind == "format") {
+        acceptText(t,id,&p,x,v,env,tail,&out)
+    } else if (kind == "def") {
+        val frame = out.parameters[env]
+        val param = nameAt(t,argAt(t,id,frame.pos))
+        val local = p.bind(frame.local,param.clone(),v,-1,-1)
+        parameterStream(t,frame.call,&p,x,frame.env,tail,id,local,frame.pos+1,&out)
     } else if (kind == "bind") {
-        val local = destructure(t,right(t,id),&p,v,env)
-        generate(t,t[id].c,&p,x,local,tail,&out)
+        bindBody(t,right(t,id),&p,v,next,0,&out)
     } else if (kind == "if") {
-        generate(t,if (truth(v)) right(t,id) else t[id].c,&p,x,env,tail,&out)
-    } else if (kind == "foreach") {
-        val local = destructure(t,right(t,id),&p,v,env)
-        val updates = eval(t,argAt(t,id,1),&p,x,local)
-        if (updates.size == 0) out.pending[next] = Receiver(id,env,0,tail,false)
-        for (acc in updates) {
-            out.pending[next] = Receiver(id,env,acc,tail,false)
-            if (arity(t,id) == 3) generate(t,argAt(t,id,2),&p,acc,local,tail,&out)
-            else deliver(t,&p,acc,tail,&out)
-            if (finished(p,out)) break
+        schedule(&out,if (truth(v)) right(t,id) else t[id].c,x,env,tail)
+    } else if (kind == "foreach" || kind == "reduce") {
+        val at = out.pending.size
+        if (step.secondOperand) {
+            // A fresh source traversal belongs to this initializer alone.
+            receive(&out,Receiver(id,env,v,tail,false))
+            schedule(&out,left(t,id),x,env,at)
+        } else bindBody(t,right(t,id),&p,v,next,0,&out)
+    } else if (kind == "op" && precedence(nameAt(t,id)) == 5) {
+        if (nameAt(t,id) == "|=") modify(t,&p,next,step,v,&out)
+        else assign(t,&p,next,step,v,&out)
+    } else if (kind == "negative") {
+        if (p.kind(v) != 3) {
+            val error = p.fail(describe(p,v)+" cannot be negated")
+        } else {
+            val value = if (isNan(p,v)) v else p.num(-p.n(v))
+            out.work.add(Task.Value(value,tail))
         }
     } else if (kind == "each") {
-        for (item in iterate(&p,v)) {
-            deliver(t,&p,item,tail,&out)
-            if (finished(p,out)) break
+        emitValues(iterate(&p,v),tail,&out)
+    } else if (kind == "call" && keyedOrder(nameAt(t,id))) {
+        if (step.secondOperand) {
+            val keys = p.list(v)
+            emitValues(orderResult(nameAt(t,id),&p,x,keys),tail,&out)
+        } else {
+            // Each key is a private array. Nested keys use the same work stack.
+            val at = out.pending.size
+            val start = out.values.size
+            receive(&out,Receiver(-7,-1,start,tail,false))
+            schedule(&out,argAt(t,id,0),v,env,at)
         }
-    } else if (kind == "call" && nameAt(t,id) == "select") {
-        if (truth(v)) deliver(t,&p,x,tail,&out)
+    } else if (kind == "call" && (nameAt(t,id) == "INDEX" || nameAt(t,id) == "JOIN")) {
+        tableValue(t,&p,step,v,&out)
+    } else if (kind == "call" && (nameAt(t,id) == "fromstream" || nameAt(t,id) == "truncate_stream")) {
+        streamEvent(t,&p,step,next,v,&out)
+    } else if (kind == "call" && nameAt(t,id) == "pick") {
+        val item = getPath(&p,env,v)
+        if (item >= 0) out.pending[next] = Receiver(id,env,setPath(&p,x,v,0,item),tail,false)
+    } else if (kind == "call" && nameAt(t,id) == "debug") {
+        val written = inputEvent(&p,"debug",v)
+    } else if (kind == "call" && nameAt(t,id) == "getpath") {
+        val value = getPath(&p,x,v)
+        out.work.add(Task.Value(value,tail))
+    } else if (kind == "call" && arity(t,id) == 1 && (nameAt(t,id) == "select" || argumentStream(nameAt(t,id)))) {
+        val value = two(&p,nameAt(t,id),x,v)
+        out.work.add(Task.Value(value,tail))
     } else if (kind == "call" && nameAt(t,id) == "range") {
         val bounds = out.ranges[env]
-        if (bounds.lower < 0) rangeArgument(t,id,&p,x,bounds.env,tail,v,-1,&out)
-        else if (bounds.upper < 0 && arity(t,id) == 3) rangeArgument(t,id,&p,x,bounds.env,tail,bounds.lower,v,&out)
+        if (bounds.lower < 0) rangeArgument(t,id,x,bounds.env,tail,v,-1,&out)
+        else if (bounds.upper < 0 && arity(t,id) == 3) rangeArgument(t,id,x,bounds.env,tail,bounds.lower,v,&out)
         else {
-            var value = p.n(bounds.lower)
+            val value = p.n(bounds.lower)
             val end = p.n(if (bounds.upper < 0) v else bounds.upper)
             val delta = if (bounds.upper < 0) 1.0 else p.n(v)
-            var count = 0
-            while ((delta > 0.0 && value < end) || (delta < 0.0 && value > end)) {
-                if (count >= 1000000 || value+delta == value) unsupported("range limit")
-                val item = p.num(value)
-                deliver(t,&p,item,tail,&out)
-                if (finished(p,out)) break
-                value = value+delta
-                count = count+1
-            }
+            out.work.add(Task.Range(value,end,delta,0,tail))
         }
+    } else if (kind == "call" && looping(nameAt(t,id))) {
+        loopResult(t,&p,v,step,&out)
+    } else if (kind == "call" && quantifier(nameAt(t,id))) {
+        // Stop a predicate and its source together on a decisive value.
+        if (step.secondOperand) schedule(&out,argAt(t,id,arity(t,id)-1),v,env,tail)
+        else if (nameAt(t,id) == "isempty" || truth(v) != truth(x)) {
+            out.pending[next] = Receiver(id,env,boolean(!truth(x)),tail,false)
+            out.stopped = next
+        }
+    } else if (kind == "call" && nameAt(t,id) == "last") {
+        // Keep only the latest result until the producer finishes cleanly.
+        out.pending[next] = Receiver(id,env,v,tail,false)
     } else if (kind == "call" && step.secondOperand) {
         // Drive this count's stream before requesting another count. A
         // downstream match can cancel both producers, leaving inputs unread.
-        val count = integer(p,v)
+        val count = streamCount(&p,v,nameAt(t,id))
         if (count > 0) {
             val at = out.pending.size
-            out.pending.add(Receiver(id,env,count,tail,false))
-            generate(t,argAt(t,id,arity(t,id)-1),&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
-            if (out.stopped == at) out.stopped = -1
+            receive(&out,Receiver(id,env,count,tail,false))
+            schedule(&out,argAt(t,id,arity(t,id)-1),x,env,at)
         }
     } else if (kind == "call") {
-        // A bounded receiver stops its own producer only after every
-        // downstream consumer has seen the last permitted value.
-        out.pending[next] = Receiver(id,env,x-1,tail,false)
-        deliver(t,&p,v,tail,&out)
-        if (x == 1 && !finished(p,out)) out.stopped = next
+        // Keep the final count at one. A downstream stop or error can
+        // skip this Stop, then ?// can retry through the same receiver.
+        if (x == 1) out.work.add(Task.Stop(next))
+        else out.pending[next] = Receiver(id,env,x-1,tail,false)
+        if (x == 1 || nameAt(t,id) != "nth") out.work.add(Task.Value(v,tail))
     } else if (nameAt(t,id) == "and" || nameAt(t,id) == "or") {
         if (step.secondOperand || truth(v) == (nameAt(t,id) == "or")) {
-            deliver(t,&p,boolean(truth(v)),tail,&out)
+            out.work.add(Task.Value(boolean(truth(v)),tail))
         } else {
             val at = out.pending.size
-            out.pending.add(Receiver(id,env,x,tail,true))
-            generate(t,right(t,id),&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
+            receive(&out,Receiver(id,env,x,tail,true))
+            schedule(&out,right(t,id),x,env,at)
         }
     } else if (nameAt(t,id) == "//") {
         if (truth(v)) {
             out.pending[next] = Receiver(id,env,1,tail,false)
-            deliver(t,&p,v,tail,&out)
+            out.work.add(Task.Value(v,tail))
         }
-    } else if (nameAt(t,id) == "|") generate(t,right(t,id),&p,v,env,tail,&out)
+    } else if (nameAt(t,id) == "|") schedule(&out,right(t,id),v,env,tail)
     else if (step.secondOperand) {
         val value = if (kind == "index") index(&p,v,x) else binary(&p,nameAt(t,id),v,x)
-        deliver(t,&p,value,tail,&out)
+        if (value < 0 && kind == "index" && nameAt(t,id) == "?") p.error = -1
+        else out.work.add(Task.Value(value,tail))
     } else {
         // A Cartesian operator requests its left filter for each right value.
         val at = out.pending.size
-        out.pending.add(Receiver(id,env,v,tail,true))
-        generate(t,left(t,id),&p,x,env,at,&out)
-        val removed = out.pending.removeLast()
+        receive(&out,Receiver(id,env,v,tail,true))
+        schedule(&out,left(t,id),x,env,at)
     }
-    // Errors cross receiver boundaries on their way back to the producer.
-    // A try inside that producer cannot handle downstream errors.
-    if (p.error >= 0 && (out.failed < 0 || out.failed > next)) out.failed = next
-}
-
-fun generate(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
-             inout out: Emission): Unit {
-    if (id < 0 || x < 0 || finished(p,out)) return
-    if (p.depth >= 512 || p.steps >= 2000000) unsupported("generator limit")
-    p.depth = p.depth+1
-    p.steps = p.steps+1
-    produce(t,id,t[id],&p,x,env,next,&out)
-    p.depth = p.depth-1
 }
 
 fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int, next: Int,
             inout out: Emission): Unit {
+    if (n.kind == "array") {
+        val at = out.pending.size
+        val start = out.values.size
+        receive(&out,Receiver(id,env,start,next,false))
+        schedule(&out,n.a,x,env,at)
+        return
+    }
+    if (n.kind == "format") {
+        startText(t,id,x,env,next,&out)
+        return
+    }
+    if (n.kind == "object") {
+        val obj = p.obj(mutableListOf(),empty())
+        objectField(t,id,env,next,FieldWork(0,obj,-1,x),&out)
+        return
+    }
     if (n.kind == "op" && n.name == ",") {
-        generate(t,n.a,&p,x,env,next,&out)
-        generate(t,n.b,&p,x,env,next,&out)
+        schedule(&out,n.b,x,env,next)
+        schedule(&out,n.a,x,env,next)
         return
     }
     // Bindings and conditionals resume on the original input. A pipe
@@ -172,44 +370,49 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     val cartesian = n.kind == "index" || (n.kind == "op" && precedence(n.name) >= 8)
     val logical = n.kind == "op" && (n.name == "and" || n.name == "or")
     if (alternative || cartesian || logical || (n.kind == "op" && n.name == "|") || n.kind == "if" ||
-        n.kind == "each" || n.kind == "foreach" ||
-        (n.kind == "bind" && kindAt(t,n.b) != "alt")) {
-        val sources = if (n.kind == "foreach") eval(t,arg(n,0),&p,x,env)
-                      else one(if (alternative) 0 else x)
-        for (source in sources) {
+        n.kind == "each" || n.kind == "negative" || n.kind == "bind") {
+        val at = out.pending.size
+        out.pending.add(Receiver(id,env,if (alternative) 0 else x,next,false))
+        out.work.add(Task.Pop(x))
+        schedule(&out,if (cartesian) n.b else n.a,x,env,at)
+        return
+    }
+    if (n.kind == "foreach" || n.kind == "reduce") {
+        val at = out.pending.size
+        receive(&out,Receiver(id,env,x,next,true))
+        schedule(&out,arg(n,0),x,env,at)
+        return
+    }
+    if (n.kind == "op" && precedence(n.name) == 5) {
+        if (n.name == "|=") {
             val at = out.pending.size
-            out.pending.add(Receiver(id,env,source,next,false))
-            generate(t,if (cartesian) n.b else n.a,&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
-            if (finished(p,out)) break
-            if (alternative && removed.source == 0) generate(t,n.b,&p,x,env,next,&out)
+            out.pending.add(Receiver(id,env,x,next,true))
+            out.work.add(Task.Pop(out.values.size))
+            val prefix = p.array(empty())
+            out.work.add(Task.TracePath(Trace(n.a,x,env,prefix,-1,x),at))
+        } else {
+            val at = out.pending.size
+            receive(&out,Receiver(id,env,x,next,false))
+            schedule(&out,n.b,x,env,at)
         }
         return
     }
     if (n.kind == "label") {
         val label = p.bind(env,"*"+n.name,-1,-1,-1)
-        generate(t,n.a,&p,x,label,next,&out)
-        if (p.special == label) p.special = -1
+        out.work.add(Task.Label(label))
+        schedule(&out,n.a,x,label,next)
         return
     }
     if (n.kind == "try") {
-        generate(t,n.a,&p,x,env,next,&out)
-        if (p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > next)) {
-            out.failed = -1
-            val error = p.error
-            p.error = -1
-            generate(t,n.b,&p,error,env,next,&out)
-        }
+        out.work.add(Task.Catch(n.b,env,next))
+        schedule(&out,n.a,x,env,next)
         return
     }
     if (n.kind == "def") {
         val local = p.bind(env,signature(n.name,argc(n)),-1,id,env)
-        generate(t,n.b,&p,x,local,next,&out)
+        schedule(&out,n.b,x,local,next)
         return
     }
-    val limited = next >= 0 && !out.pending[next].secondOperand && out.pending[next].node >= 0 &&
-        kindAt(t,out.pending[next].node) == "call" &&
-        nameAt(t,out.pending[next].node) != "select"
     if (n.kind == "call") {
         var slot = p.lookup(env,signature(n.name,argc(n)))
         if (slot >= 0 && p.value(slot) == -3) slot = p.closure(slot)
@@ -217,78 +420,136 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             val code = p.function(slot)
             if (p.value(slot) == -2) {
                 val captured = p.closure(slot)
-                generate(t,code,&p,x,captured,next,&out)
-            } else if (argc(n) == 1 && nameAt(t,argAt(t,code,0)).startsWith("$")) {
-                // Bind each argument value before requesting another. The body
-                // keeps the caller's input and the definition's lexical scope.
-                val at = out.pending.size
-                out.pending.add(Receiver(code,slot,x,next,false))
-                generate(t,arg(n,0),&p,x,env,at,&out)
-                val removed = out.pending.removeLast()
-            } else {
-                for (local in scopes(t,n,&p,x,env,slot)) {
-                    generate(t,left(t,code),&p,x,local,next,&out)
-                    if (finished(p,out)) break
+                schedule(&out,code,x,captured,next)
+            } else parameterStream(t,id,&p,x,env,next,code,slot,0,&out)
+            return
+        }
+        if (argc(n) == 1 && (n.name == "select" || argumentStream(n.name))) {
+            val at = out.pending.size
+            // debug(messages) returns its input only after every message.
+            if (n.name == "debug") out.work.add(Task.Value(x,next))
+            receive(&out,Receiver(id,env,x,next,false))
+            schedule(&out,arg(n,0),x,env,at)
+            return
+        }
+        if (keyedOrder(n.name)) {
+            val at = out.pending.size
+            val start = out.values.size
+            receive(&out,Receiver(id,env,x,next,true))
+            receive(&out,Receiver(-7,-1,start,at,false))
+            receive(&out,Receiver(id,env,x,at+1,false))
+            emitValues(iterate(&p,x),at+2,&out)
+            return
+        }
+        if (n.name == "INDEX" || n.name == "JOIN") {
+            tableStream(t,id,&p,x,env,next,&out)
+            return
+        }
+        if (n.name == "walk") {
+            // Materialize children only. The root filter can still yield
+            // several results and must be cancellable by its consumer.
+            val base = first(mapValues(t,n,&p,x,env))
+            schedule(&out,arg(n,0),base,env,next)
+            return
+        }
+        if (n.name == "fromstream" || n.name == "truncate_stream") {
+            val at = out.pending.size
+            receive(&out,Receiver(id,env,if (n.name == "fromstream") 0 else x,next,false))
+            schedule(&out,arg(n,0),x,env,at)
+            return
+        }
+        if (n.name == "pick") {
+            val at = out.pending.size
+            receive(&out,Receiver(id,x,0,next,false))
+            val prefix = p.array(empty())
+            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1,x),at))
+            return
+        }
+        if (operandCall(n.name,argc(n))) {
+            if (regexCall(n.name,argc(n)) && p.kind(x) != 4) {
+                val err = p.fail(describe(p,x)+" cannot be matched, as it is not a string")
+                return
+            }
+            operand(t,id,x,env,next,-1,-1,&out)
+            return
+        }
+        if (n.name == "path" && argc(n) == 1) {
+            val prefix = p.array(empty())
+            // Keep the path end outside any try nested in its argument.
+            val at = out.pending.size
+            receive(&out,Receiver(-12,0,0,next,false))
+            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1,x),at))
+            return
+        }
+        if (quantifier(n.name)) {
+            var at = out.pending.size
+            receive(&out,Receiver(id,env,boolean(n.name != "any"),next,false))
+            if (n.name == "isempty") schedule(&out,arg(n,0),x,env,at)
+            else {
+                if (argc(n) > 0) {
+                    receive(&out,Receiver(id,env,x,at,true))
+                    at = at+1
                 }
+                if (argc(n) == 2) schedule(&out,arg(n,0),x,env,at)
+                else emitValues(iterate(&p,x),at,&out)
             }
             return
         }
-        if (n.name == "select" && argc(n) == 1) {
+        if (n.name == "last" && argc(n) == 1) {
             val at = out.pending.size
-            out.pending.add(Receiver(id,env,x,next,false))
-            generate(t,arg(n,0),&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
+            receive(&out,Receiver(id,env,-1,next,false))
+            schedule(&out,arg(n,0),x,env,at)
             return
         }
         val firstOnly = n.name == "first" && argc(n) == 1
-        if (firstOnly || (n.name == "limit" && argc(n) == 2)) {
+        if (firstOnly || ((n.name == "limit" || n.name == "nth") && argc(n) == 2)) {
             val at = out.pending.size
-            out.pending.add(Receiver(id,env,x,next,true))
+            receive(&out,Receiver(id,env,x,next,true))
             if (firstOnly) {
                 val oneValue = p.int(1)
-                deliver(t,&p,oneValue,at,&out)
-            } else generate(t,arg(n,0),&p,x,env,at,&out)
-            val removed = out.pending.removeLast()
+                out.work.add(Task.Value(oneValue,at))
+            } else schedule(&out,arg(n,0),x,env,at)
+            return
+        }
+        if (looping(n.name)) {
+            val at = out.pending.size
+            receive(&out,Receiver(id,env,x,next,true))
+            // The seed is unconditional. Test only children of recurse/2.
+            if (n.name == "recurse" || n.name == "..") out.work.add(Task.Value(boolean(true),at))
+            else schedule(&out,arg(n,0),x,env,at)
             return
         }
         if (n.name == "range" && argc(n) >= 1 && argc(n) <= 3) {
             val start = if (argc(n) == 1) p.int(0) else -1
-            rangeArgument(t,id,&p,x,env,next,start,-1,&out)
+            rangeArgument(t,id,x,env,next,start,-1,&out)
             return
         }
         // Cancellation can come from IN or a pipeline through a filter.
         if (n.name == "repeat" && argc(n) == 1) {
-            while (!finished(p,out)) {
-                generate(t,arg(n,0),&p,x,env,next,&out)
-            }
+            out.work.add(Task.Repeat(arg(n,0),x,env,next))
             return
         }
         if (n.name == "inputs" && argc(n) == 0) {
-            while (p.cursor < p.data.size && !finished(p,out)) {
-                val item = consume(&p)
-                deliver(t,&p,item,next,&out)
-            }
+            out.work.add(Task.Inputs(next))
             return
         }
     }
-    // A failed fold or collection traversal can leave a provisional
-    // accumulator. Check the error before take could count it as a result.
-    val aggregate = n.kind == "reduce" || (n.kind == "call" &&
-        ((n.name == "last" && argc(n) == 1) || n.name == "isempty" || n.name == "any" ||
-         n.name == "all" || n.name == "IN" || n.name == "add" || n.name == "map" ||
+    // Builtins can leave a provisional accumulator on failure.
+    val aggregate = n.kind == "call" &&
+        (n.name == "IN" || n.name == "add" || n.name == "map" ||
          n.name == "map_values" || n.name == "with_entries" || n.name == "to_entries" ||
-         n.name == "keys" || n.name == "keys_unsorted" || n.name == "sort" || n.name == "sort_by" ||
-         n.name == "group_by" || n.name == "unique" || n.name == "unique_by" ||
-         n.name == "min" || n.name == "max" || n.name == "min_by" || n.name == "max_by"))
-    val values = if (limited && !aggregate) take(t,id,&p,x,env,out.pending[next].source)
-                 else evaluate(t,id,n,&p,x,env)
-    if (aggregate && p.error >= 0) return
-    // Other filters may already have yielded a prefix before a later error.
-    val pendingError = p.error
-    p.error = -1
-    for (v in values) {
-        deliver(t,&p,v,next,&out)
-        if (finished(p,out)) return
+         n.name == "keys" || n.name == "keys_unsorted" || n.name == "sort" ||
+         n.name == "unique" || n.name == "min" || n.name == "max")
+    val values = evaluate(t,id,n,&p,x,env)
+    if (aggregate && halted(p)) return
+    deferError(&p,&out)
+    emitValues(values,next,&out)
+}
+
+fun emitValues(values: MutableList<Int>, next: Int, inout out: Emission): Unit {
+    var i = values.size
+    while (i > 0) {
+        i = i-1
+        out.work.add(Task.Value(values[i],next))
     }
-    p.error = pendingError
 }

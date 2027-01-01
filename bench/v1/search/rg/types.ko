@@ -99,9 +99,8 @@ fun typeFilter(specs: MutableList<String>, list: Boolean): TypeFilter {
 }
 
 fun typed(name: String, f: TypeFilter): Boolean {
-    borrow val rules = f.rules
     var keep = f.defaultInclude
-    for (r in rules) {
+    for (r in f.rules) {
         if (applies(r,name,name,false)) keep = r.include
     }
     return keep

@@ -1,3 +1,4 @@
+import koven.algorithms.*
 import koven.concurrent.*
 import koven.text.*
 import koven.io.*
@@ -10,118 +11,163 @@ fun emit(line: String): Unit {
     if (written is Err) exitProcess(2)
 }
 
-fun processed(index: Int, sum: Int): String = "processed segment ${index}, result=${sum}"
+fun processed(index: Int, sum: UInt): String = "processed segment ${index}, result=${sum}"
 
-fun digitSum(segment: String): Int {
-    var sum = 0
-    for (digit in segment.toBytes()) { sum = sum+digit.toInt()-48 }
-    return sum
+fun digitSum(segment: Array<UByte>): UInt {
+    var sum = 0L
+    for (digit in segment) { sum = sum+digit.toLong()-48L }
+    // The reference is built with rustc -O and sums u32. Accumulate
+    // in Long so checked arithmetic cannot overflow before narrowing.
+    return (sum and 0xffffffffL).toUInt()
 }
 
-fun enqueue(index: Int, own segment: String, own sink: Sender<String>): Thread<Int> {
-    return thread(move {
+fun enqueue(index: Int, own segment: Array<UByte>, own sink: Sender<String>): Thread<UInt?> {
+    return thread<UInt?>(move {
         val sum = digitSum(segment)
         val sent = sink.send(processed(index,sum))
-        if (!sent) return -1
+        if (!sent) return null
         return sum
     })
 }
 
-fun whitespace(c: Int): Boolean =
-    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 ||
-    (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-
-fun segments(data: String): MutableList<String> {
-    val a = data.toCharArray()
-    var words: MutableList<String> = mutableListOf()
-    var i = 0
-    while (i < a.size) {
-        if (whitespace(a[i].code)) {
-            i = i+1
-            continue
-        }
-        val start = i
-        while (i < a.size && !whitespace(a[i].code)) {
-            if (a[i] < '0' || a[i] > '9') exitProcess(1)
-            i = i+1
-        }
-        val end = i
-        val word = buildString { b ->
-            var j = start
-            while (j < end) {
-                b.append(a[j])
-                j = j+1
-            }
-        }
-        words.add(word)
-    }
-    return words
+// The worker event contains the full word. Keep digit runs, but never
+// retain whitespace or start a worker until the input has been validated.
+fun finishWord(inout digits: MutableList<UByte>, inout words: MutableList<Array<UByte>>): Unit {
+    if (digits.size == 0) return
+    words.add(Array<UByte>(digits.size) { i -> digits[i] })
+    digits.clear()
 }
 
-fun reduce(inout workers: MutableList<Thread<Int>>, joined: Boolean): Int {
-    var total = 0
+fun badText(): IoError =
+    IoError(IoErrorKind.InvalidEncoding,"File.readText",null,"file is not valid UTF-8",IoErrorReason.Unspecified)
+
+fun segments(data: String, standard: Boolean): Result<MutableList<Array<UByte>>,IoError> {
+    var words: MutableList<Array<UByte>> = mutableListOf()
+    var digits: MutableList<UByte> = mutableListOf()
+    var scalar = 0
+    var minimum = 0
+    var needed = 0
+    var bad = false
+    while (true) {
+        val chunk = if (standard) stdin.readBytes(65536)? else data.toBytes()
+        if (chunk == null) break
+        for (byte in chunk) {
+            val c = byte.toInt()
+            if (needed != 0) {
+                if (c < 128 || c > 191) return Err(badText())
+                scalar = scalar*64 + c-128
+                needed = needed-1
+                if (needed != 0) continue
+                if (scalar < minimum || scalar > 1114111 || (scalar >= 55296 && scalar <= 57343))
+                    return Err(badText())
+                // Rust split_whitespace includes NEL as well as the
+                // non-ASCII whitespace recognized by Koven trim.
+                if (scalar != 133 && !Char(scalar).isWhitespace()) bad = true
+            } else if (c >= 128) {
+                // As in runes.scalar, reject overlong encodings. Carry only
+                // the incomplete scalar across reads, even on short pipes.
+                if (c < 194 || c > 244) return Err(badText())
+                needed = if (c < 224) 1 else if (c < 240) 2 else 3
+                minimum = if (needed == 1) 128 else if (needed == 2) 2048 else 65536
+                scalar = c % (if (needed == 1) 32 else if (needed == 2) 16 else 8)
+                continue
+            } else if (c >= 48 && c <= 57) {
+                digits.add(byte)
+                continue
+            } else if (c != 32 && (c < 9 || c > 13)) bad = true
+            finishWord(&digits,&words)
+        }
+        if (!standard) break
+    }
+    if (needed != 0) return Err(badText())
+    if (bad) exitProcess(1)
+    finishWord(&digits,&words)
+    return Ok(words)
+}
+
+// Cap live thread handles, not the number of input segments. Keep launch
+// order in sums so --after-join can still emit in global reverse order.
+fun joinBatch(inout workers: MutableList<Thread<UInt?>>, inout sums: MutableList<UInt>): Unit {
+    workers.reverse()
     while (workers.size > 0) {
-        val worker = workers.removeLast()
-        val sum = worker.join()
-        if (sum < 0) exitProcess(2)
-        if (joined) emit(processed(workers.size,sum))
-        total = total+sum
+        val sum = workers.removeLast().join() ?: exitProcess(2)
+        sums.add(sum)
     }
-    return total
 }
 
-fun announced(index: Int, segment: String): String = "data segment ${index} is \"${segment}\""
+fun reduce(inout sums: MutableList<UInt>, joined: Boolean): UInt {
+    var total = 0L
+    while (sums.size > 0) {
+        val sum = sums.removeLast()
+        if (joined) emit(processed(sums.size,sum))
+        total = total+sum.toLong()
+    }
+    return (total and 0xffffffffL).toUInt()
+}
 
-fun drain(source: Receiver<String>, count: Int): Unit {
-    var i = 0
+fun announced(index: Int, segment: Array<UByte>): String {
+    val text = decodeUtf8(segment)
+    if (text is Err) exitProcess(2)
+    return "data segment ${index} is \"${text.success}\""
+}
+
+fun drain(source: Receiver<String>, count: Long): Unit {
+    var i = 0L
     while (i < count) {
         val line = source.receive()
         if (line == null) exitProcess(2)
         else emit(line)
-        i = i+1
+        i = i+1L
     }
 }
 
-fun dispatch(words: MutableList<String>, sender: Sender<String>, streaming: Boolean): Int {
-    var workers: MutableList<Thread<Int>> = mutableListOf()
-    for (word in words) {
-        val index = workers.size
+fun dispatch(inout words: MutableList<Array<UByte>>, sender: Sender<String>, streaming: Boolean): UInt {
+    var workers: MutableList<Thread<UInt?>> = mutableListOf()
+    var sums: MutableList<UInt> = mutableListOf()
+    while (words.size > 0) {
+        if (workers.size == 256) joinBatch(&workers,&sums)
+        val word = words.removeLast()
+        val index = sums.size+workers.size
         val line = announced(index,word)
         if (streaming) {
             if (!sender.send(line)) exitProcess(2)
         } else emit(line)
-        workers.add(enqueue(index,word.clone(),sender.clone()))
+        workers.add(enqueue(index,word,sender.clone()))
     }
-    return reduce(&workers,false)
+    joinBatch(&workers,&sums)
+    return reduce(&sums,false)
 }
 
-fun byChannel(words: MutableList<String>, streaming: Boolean): Int {
+fun byChannel(inout words: MutableList<Array<UByte>>, streaming: Boolean): UInt {
     val (sender,receiver) = channel<String>()
     val count = words.size
     if (streaming) {
         // Queue the launch before starting each worker. Drain while the
         // workers run, then join the writer before publishing the total.
         val writer = thread(move {
-            drain(receiver,count*2)
+            drain(receiver,count.toLong()*2L)
             return 0
         })
-        val sum = dispatch(words,sender,true)
+        val sum = dispatch(&words,sender,true)
         val done = writer.join()
         return sum
     }
-    val sum = dispatch(words,sender,false)
-    drain(receiver,count)
+    val sum = dispatch(&words,sender,false)
+    drain(receiver,count.toLong())
     return sum
 }
 
-fun byJoin(words: MutableList<String>): Int {
-    var workers: MutableList<Thread<Int>> = mutableListOf()
-    for (word in words) {
-        emit(announced(workers.size,word))
-        val segment = word.clone()
-        workers.add(thread(move { return digitSum(segment) }))
+fun byJoin(inout words: MutableList<Array<UByte>>): UInt {
+    var workers: MutableList<Thread<UInt?>> = mutableListOf()
+    var sums: MutableList<UInt> = mutableListOf()
+    while (words.size > 0) {
+        if (workers.size == 256) joinBatch(&workers,&sums)
+        val word = words.removeLast()
+        emit(announced(sums.size+workers.size,word))
+        workers.add(thread<UInt?>(move { return digitSum(word) }))
     }
-    return reduce(&workers,true)
+    joinBatch(&workers,&sums)
+    return reduce(&sums,true)
 }
 
 fun main(args: Array<String>): Result<Unit,IoError> {
@@ -140,10 +186,10 @@ fun main(args: Array<String>): Result<Unit,IoError> {
                "58495327135744041048897885734297812\n" +
                "69920216438980873548808413720956532\n" +
                "16278424637452589860345374828574668"
-    val data = if (standard) File.readText("/dev/stdin",1048576)? else initial.clone()
-    val words = segments(data)
-    if (words.size > 256) exitProcess(2)
-    val total = if (mode == "--after-join") byJoin(words) else byChannel(words,mode == "")
+    var words = segments(initial,standard)?
+    // Pop owned segments in input order without cloning them for each worker.
+    words.reverse()
+    val total = if (mode == "--after-join") byJoin(&words) else byChannel(&words,mode == "")
     emit("Final sum result: ${total}")
     return stdout.flush()
 }

@@ -1,8 +1,26 @@
 package ledger
 import koven.algorithms.*
 import koven.io.*
+import numbers.weightedRatio
 import koven.system.exitProcess
 import koven.text.*
+
+// The second null posting wins if both account names look like
+// amounts written with a missing field separator.
+fun suspiciousAccount(name: String): Boolean {
+    val chars = name.toCharArray()
+    if (chars.size == 0) return false
+    val c = chars[chars.size-1]
+    return digit(c) || c == ')' || c == '}' || c == ']'
+}
+
+fun missingPosting(current: String, previous: String, virtual: Boolean): String {
+    val prefix = "Posting with null amount's account may be misspelled:\n  \""
+    if (suspiciousAccount(current)) return prefix+current+"\""
+    if (suspiciousAccount(previous)) return prefix+previous+"\""
+    if (virtual) return "Only one balanced virtual posting with null amount allowed per transaction"
+    return "Only one posting with null amount allowed per transaction"
+}
 
 value class Location(val first: Int, val last: Int)
 
@@ -17,7 +35,8 @@ fun excerpt(lines: Array<String>, span: Location): String = buildString { b ->
 }
 
 fun located(label: String, o: Options, lines: Array<String>, span: Location): String =
-    "While "+label+" from \""+o.path+"\", lines "+span.first.toString()+"-"+span.last.toString()+":\n"+excerpt(lines,span)
+    if (o.path == "/dev/stdin") "While "+label+" from streamed input:\n"
+    else "While "+label+" from \""+o.path+"\", lines "+span.first.toString()+"-"+span.last.toString()+":\n"+excerpt(lines,span)
 
 fun rejected(o: Options, span: Location, context: String, description: String): Boolean {
     // The original file path can identify the owner even after the journal is scrubbed.
@@ -75,15 +94,43 @@ fun revertHistory(inout history: MutableList<Prior>, begin: Int): Unit {
     }
 }
 
+// Restore the low digits lost when a per-unit cost was rounded to
+// billionths. Only the two low limbs of the product are needed here.
+fun costTail(p: Posting, o: Options): Long {
+    if (p.raw.contains(" {") || !hasTrade(p.raw) || p.raw.contains(" @@") || p.raw.contains(" (@@)") ||
+        p.units.style.precision+p.weight.style.precision <= 9 || p.weight.style.precision > 9) return 0L
+    val one = Amount(p.units.symbol.clone(),1000000000L,p.units.style)
+    val price = tradeCost(tradeText(p.raw),one,p.weight.symbol,o.has("--decimal-comma"),null,o.commaFrom,p.line)
+    val remainder = (p.units.n%1000000000L)*(price.n%1000000000L)%1000000000L
+    if (remainder >= 500000000L) return remainder-1000000000L
+    if (remainder <= -500000000L) return remainder+1000000000L
+    return remainder
+}
+
+fun costRemainder(symbol: String, n: Long, tail: Long, style: Style): String {
+    val raw = weightedRatio(n,1000000000L,-tail,1L,1000000000000000000L,style.precision)
+    if (raw == null) unsupported("cost precision")
+    return priceLabel(raw,commodityName(symbol,true),style)
+}
+
 fun remainderText(totals: MutableMap<String,Long>, styles: MutableMap<String,Style>): String {
+    return detailedRemainder(totals,styles,mutableMapOf())
+}
+
+fun detailedRemainder(totals: MutableMap<String,Long>, styles: MutableMap<String,Style>, tails: MutableMap<String,Long>): String {
     var names: MutableList<String> = mutableListOf()
     for ((s,n) in totals) {
-        if (n != 0L) names.add(s.clone())
+        if (n != 0L || amountFor(tails,s) != 0L) names.add(s.clone())
     }
     names.sort()
     if (names.size == 0) return right("0",20)+"\n"
     var result = ""
-    for (s in names) { result = result+right(display(styles,s,totals[s] ?: 0L),20)+"\n" }
+    for (s in names) {
+        val style = styles[s] ?: unitStyle()
+        val n = amountFor(totals,s)
+        val shown = if (style.precision > 9) costRemainder(s,n,amountFor(tails,s),style) else display(styles,s,n)
+        result = result+right(shown,20)+"\n"
+    }
     return result
 }
 
@@ -99,16 +146,39 @@ fun magnitude(posts: MutableList<Posting>, virtual: Boolean, inout positive: Mut
 // an exchange; generated groups must balance before the next rule runs.
 // Hand-written offsets must cancel the actual settlement lot. Equal
 // prices in the same currency cannot replace a missing or different lot.
-fun manualLots(posts: MutableList<Posting>, begin: Int): Boolean {
+fun manualLots(posts: MutableList<Posting>, begin: Int, virtual: Boolean): Boolean {
     var annotated = false
     var i = 0
     for (p in posts) {
         i = i+1
-        if (i <= begin || !p.original.startsWith("[")) continue
+        if (i <= begin) continue
+        if (!virtual && paymentLot(p)) return true
+        if (!virtual || !p.original.startsWith("[")) continue
         if (p.implied) return false
         if (hasTrade(p.raw) && after(tradeText(p.raw)," @").contains(" {")) annotated = true
     }
     return annotated
+}
+
+// Resolve the outstanding fixed offset at its written value only for
+// the diagnostic. A price alone must never make unequal lots balance.
+fun paymentRemainder(posts: MutableList<Posting>, begin: Int, o: Options,
+                     inout totals: MutableMap<String,Long>, inout formats: MutableMap<String,Style>): Unit {
+    var i = 0
+    for (p in posts) {
+        i = i+1
+        if (i <= begin || p.virtual || p.implied || hasTrade(p.raw) || !fixedLot(p.raw)) continue
+        var units: MutableMap<String,Long> = mutableMapOf()
+        var costs: MutableMap<String,Long> = mutableMapOf()
+        virtualTerms(p,o,&units,&costs)
+        for ((key,n) in units) {
+            if (amountFor(totals,key) != n) continue
+            val removed = totals.remove(key) ?: 0L
+            val symbol = p.weight.symbol.clone()
+            if (!formats.contains(symbol)) formats[symbol.clone()] = priceStyle(o.lotStyles,symbol)
+            add(&totals,symbol,amountFor(costs,key))
+        }
+    }
 }
 
 fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Posting>, virtual: Boolean,
@@ -116,8 +186,11 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
     var totals: MutableMap<String,Long> = mutableMapOf()
     var adjustments: MutableMap<String,Long> = mutableMapOf()
     var formats: MutableMap<String,Style> = mutableMapOf()
-    val checkLots = virtual && manualLots(posts,begin)
+    val checkLots = manualLots(posts,begin,virtual)
     var costs: MutableMap<String,Long> = mutableMapOf()
+    var positive: MutableMap<String,Long> = mutableMapOf()
+    if (checkLots && virtual)
+        virtualBalance(posts,begin,styles,o,&totals,&formats,&positive)
     var hasVirtual = false
     var explicit = rule.first != 0
     var i = 0
@@ -126,7 +199,7 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         if (p.original.startsWith("[")) hasVirtual = true
         if (i <= begin || p.virtual != virtual || (virtual && !p.original.startsWith("["))) continue
         if (checkLots) {
-            virtualTerms(p,o,&totals,&costs)
+            if (!virtual) virtualTerms(p,o,&totals,&costs)
             explicit = true
             continue
         }
@@ -134,9 +207,18 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         val unit = weighted.symbol.clone()
         val cost = hasTrade(p.raw) || p.raw.contains(" {=")
         if (cost) explicit = true
-        var format = styles[unit] ?: Style(0,true,false,false,false)
-        if (cost && format.precision == 0 && weighted.style.precision > 0) {
-            format = Style(weighted.style.precision,format.prefix,format.spaced,format.grouped,format.comma)
+        var format = priceStyle(styles,unit)
+        // A generated cost retains the scale of the quote for verification,
+        // even when its integral counterposting displays no fractional digits.
+        if (rule.first > 0 && styles.contains("\0auto-cost"+unit) && !styles.contains("\0quote"+unit))
+            format = Style(weighted.style.precision,true,false,'\0',false)
+        if (cost && format.precision == 0) {
+            // An explicit per-unit cost multiplies two decimal quantities.
+            // Only the current balancing group inherits the combined scale.
+            val product = hasTrade(p.raw) && !p.raw.contains(" @@") && !p.raw.contains(" (@@)") &&
+                !p.raw.contains(" {") && weighted.symbol == p.weight.symbol
+            val scale = weighted.style.precision+(if (product) p.units.style.precision else 0)
+            format = Style(scale,format.prefix,format.spaced,format.grouped,format.comma)
         }
         remember(&formats,unit,format)
         add(&totals,unit,weighted.n)
@@ -145,11 +227,12 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
             add(&adjustments,unit,roundedCost-weighted.n)
         }
     }
-    if (checkLots) {
+    if (checkLots && !virtual) {
         for ((key,value) in totals) {
             val unit = before(key,"\0")
-            formats[key.clone()] = styles[unit] ?: unitStyle()
-            formats[unit.clone()] = styles[unit] ?: unitStyle()
+            val format = styles[unit] ?: unitStyle()
+            formats[key.clone()] = format
+            formats[unit] = format
         }
     }
     var count = 0
@@ -157,7 +240,7 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
     var adjusted = true
     for ((unit,n) in totals) {
         val format = formats[unit] ?: unitStyle()
-        val precision = if (checkLots || unit == "") 9 else format.precision
+        val precision = if (checkLots || unit == "" || format.precision > 9) 9 else format.precision
         if (rounded(n,precision) != 0L) {
             count = count+1
             signs = signs+(if (n < 0L) -1 else 1)
@@ -165,18 +248,34 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         if (rounded(checkedAdd(n,adjustments[unit] ?: 0L),precision) != 0L) adjusted = false
     }
     if (count == 0 || adjusted || (count == 2 && !explicit && signs == 0)) return true
-    var positive: MutableMap<String,Long> = mutableMapOf()
     if (rule.first > 0) magnitude(existing,virtual,&positive)
-    magnitude(posts,virtual,&positive)
+    if (checkLots && !virtual) {
+        paymentRemainder(posts,begin,o,&totals,&formats)
+        var values: MutableMap<String,Long> = mutableMapOf()
+        for (p in posts) {
+            if (!p.virtual && p.units.n > 0L) virtualTerms(p,o,&positive,&values)
+        }
+    } else if (!checkLots) magnitude(posts,virtual,&positive)
     val group = if (virtual) " of balanced virtual postings" else if (hasVirtual) " of real postings" else ""
     val periodic = lines[span.first-1].trim().startsWith("~")
     val lead = if (periodic) "" else located("balancing transaction",o,lines,span)
     var context = lead+"Unbalanced remainder"+group+" is:\n"
-    context = context+remainderText(totals,formats)+"Amount to balance against:\n"
+    var tails: MutableMap<String,Long> = mutableMapOf()
+    var positiveTails: MutableMap<String,Long> = mutableMapOf()
+    i = 0
+    for (p in posts) {
+        i = i+1
+        if (i <= begin || p.virtual != virtual || (virtual && !p.original.startsWith("["))) continue
+        if (priceStyle(formats,p.weight.symbol).precision <= 9) continue
+        val tail = costTail(p,o)
+        add(&tails,p.weight.symbol,tail)
+        if (p.units.n > 0L) add(&positiveTails,p.weight.symbol,tail)
+    }
+    context = context+detailedRemainder(totals,formats,tails)+"Amount to balance against:\n"
     for ((s,n) in positive) {
         if (!formats.contains(s)) formats[s.clone()] = styles[s] ?: unitStyle()
     }
-    context = context+remainderText(positive,formats)
+    context = context+detailedRemainder(positive,formats,positiveTails)
     if (periodic) context = context+"While parsing periodic transaction:\n"+excerpt(lines,span)
     if (rule.first > 0) {
         context = context+located("applying automated transaction",o,lines,rule)+located("extending transaction",o,lines,span)

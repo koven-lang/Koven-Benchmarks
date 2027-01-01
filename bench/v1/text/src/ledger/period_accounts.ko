@@ -1,0 +1,164 @@
+package ledger
+import koven.text.*
+import koven.algorithms.*
+
+// A periodic subtotal is attached to its account before it enters the
+// collapse filter. The first subtotal in a new period flushes the previous
+// period, so the corresponding cached family total is already invalidated.
+class PeriodAccounts(val fields: MutableMap<String,String>, var refresh: MutableMap<String,String>,
+                     var cursor: MutableMap<String,String>, var waiting: MutableList<String>,
+                     var current: MutableMap<String,Long>, var cached: MutableMap<String,Long>,
+                     var names: MutableList<String>, var symbols: MutableList<String>, var displayed: Boolean,
+                     var band: String, val invert: Boolean, var buffered: Boolean) {
+    // Carry invalidations over hidden periods until a format observes them.
+    inout fun enter(next: String): Unit {
+        if (this.band == next) return
+        this.waiting.add(next.clone())
+        this.band = next.clone()
+    }
+
+    inout fun attach(keys: MutableList<String>, sorted: Boolean, collapse: Boolean, synthetic: Boolean): Unit {
+        var band = ""
+        var previous = ""
+        var earlier = ""
+        var prior = ""
+        for (key in keys) {
+            val next = before(key,"\n")
+            val name = before(after(key,"\n"),"\0")
+            val first = next != band
+            if (first) {
+                earlier = previous
+                previous = band
+                band = next
+            } else if (name == prior) continue
+            // A synthetic posting is attached after collapse and before sorting.
+            if (synthetic && name != "<Total>") continue
+            // Sorting and collapsing each buffer a transaction. A new
+            // account invalidates its cached total before either flush.
+            val at = if (sorted && collapse) {
+                if (first) earlier.clone() else previous.clone()
+            } else if (first) previous.clone() else band.clone()
+            if (at != "") {
+                this.refresh[code(at,name)] = band.clone()
+                // Adding a child invalidates its ancestors, but does not
+                // move their own posting iterators or affect siblings.
+                var ancestor = parent(name)
+                while (ancestor != "") {
+                    val key = code(at,ancestor)
+                    if (!this.refresh.contains(key)) this.refresh[key] = ""
+                    ancestor = parent(ancestor)
+                }
+            }
+            prior = name
+        }
+    }
+
+    inout fun record(account: String, symbol: String, n: Long): Unit {
+        if (this.buffered || n == 0L) return
+        // account_t::amount resumes at the last attached posting, even
+        // when sorting and collapse buffered two periods ahead of it.
+        if (get(this.cursor,account) > this.band) return
+        if (!this.names.contains(account)) this.names.add(account.clone())
+        if (!this.symbols.contains(symbol)) {
+            this.symbols.add(symbol.clone())
+            this.symbols.sort()
+        }
+        add(&this.current,code(account,symbol),if (this.invert) -n else n)
+    }
+
+    inout fun display(styles: MutableMap<String,Style>, o: Options, inout values: MutableMap<String,String>): Unit {
+        if (this.fields.size == 0) return
+        for (name in this.names) {
+            var refresh = !this.displayed || ((!bufferPeriods(o) || name == "<Total>") &&
+                !o.has("--sort") && !o.has("--sort-xacts"))
+            for (period in this.waiting) {
+                val key = code(period,name)
+                if (!this.refresh.contains(key)) continue
+                refresh = true
+                val next = get(this.refresh,key)
+                if (next != "") this.cursor[name.clone()] = next
+            }
+            if (!refresh) continue
+            for (symbol in this.symbols) {
+                val key = code(name,symbol)
+                this.cached[key.clone()] = amountFor(this.current,key)
+            }
+        }
+        this.displayed = true
+        this.waiting = mutableListOf()
+        for ((field,target) in this.fields) {
+            if (target == "") {
+                // Defer a missing-account error until this field is rendered.
+                values[field.clone()] = ""
+                continue
+            }
+            if (field.endsWith(".amount")) {
+                values[field.clone()] = totals(this.current,this.symbols,styles,target,0,o)
+                continue
+            }
+            var amounts: MutableMap<String,Long> = mutableMapOf()
+            for (name in this.names) {
+                if (name != target && !name.startsWith(target+":")) continue
+                for (symbol in this.symbols) {
+                    add(&amounts,code("",symbol),amountFor(this.cached,code(name,symbol)))
+                }
+            }
+            values[field.clone()] = totals(amounts,this.symbols,styles,"",0,o)
+        }
+    }
+}
+
+fun periodAccounts(book: Book, o: Options): PeriodAccounts {
+    var fields: MutableMap<String,String> = mutableMapOf()
+    val fmt = o.opt("--format")
+    if (o.has("interval") && fmt.contains("account(") && !o.has("--anon")) {
+        val a = fmt.toCharArray()
+        var i = 0
+        while (i < a.size) {
+            val c = a[i]
+            i = i+1
+            if (c == '\\') { i = i+1; continue }
+            if (c != '%' || i == a.size) continue
+            val f = spec(a,i)
+            i = f.end
+            val key = f.key.clone()
+            if (!key.startsWith("account(") || (!key.endsWith(").total") && !key.endsWith(").amount"))) continue
+            val arg = accountArgument(key)
+            if (arg.byteLength() < 3 || unquote(arg) == arg || arg.startsWith("/")) continue
+            val name = literal(arg)
+            if (name.contains("'") || name.contains("\"") || name.contains("\0")) continue
+            var known = (name == "<Total>" && bufferPeriods(o)) || book.names.contains(code("defined account",name))
+            for (entry in book.entries) {
+                if (known) break
+                for (p in entry.posts) {
+                    if (p.account == name || p.account.startsWith(name+":")) { known = true; break }
+                }
+            }
+            fields[key] = if (known) name else ""
+        }
+    }
+    return newPeriod(fields,o.has("--invert"))
+}
+
+fun newPeriod(own fields: MutableMap<String,String>, invert: Boolean): PeriodAccounts =
+    PeriodAccounts(fields,mutableMapOf(),mutableMapOf(),mutableListOf(),mutableMapOf(),mutableMapOf(),mutableListOf(),mutableListOf(),false,"",invert,false)
+
+fun accountArgument(key: String): String =
+    cut(key,8,key.byteLength()-(if (key.endsWith(".total")) 7 else 8)).trim()
+
+fun accountProjection(key: String, value: String): String {
+    if (value != "") return value.clone()
+    val name = literal(accountArgument(key))
+    val call = "account(\""+name+"\")"
+    val member = if (key.endsWith(".total")) ".total" else ".amount"
+    evalErrorHeader("("+call+member+")",call.byteLength(),1)
+    reportEvalError("While calling function 'account "+name+"':\n")
+    die("Could not find an account matching '"+name+"'")
+}
+
+// Non-zero rows in --collapse-if-zero pass through before the display filter.
+// They still share the collapse filter's delayed cache invalidation.
+fun collapseRows(o: Options): Boolean =
+    o.has("--collapse") && (!o.has("--depth") || integer(o.opt("--depth")) == 0)
+
+fun bufferPeriods(o: Options): Boolean = collapseRows(o) || o.has("--collapse-if-zero")

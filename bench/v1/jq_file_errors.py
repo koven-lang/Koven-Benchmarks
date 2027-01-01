@@ -6,6 +6,12 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+def setup_links(root):
+    for link, target in (('not-dir', 'broken/child'), ('missing-target', 'absent/child'),
+                         ('loop', 'loop'), ('long-name', 'x'*256)):
+        (root/link).symlink_to(target)
+
+
 def cases():
     # A malformed UTF-8 prefix must not swallow a forbidden JSON control
     # byte or hide an invalid escape. The filter must never run.
@@ -15,6 +21,8 @@ def cases():
     for opt in ("--rawfile", "--slurpfile"):
         yield [opt, "x", "missing"], b''
         yield [opt, "x", "missing", "--arg", "x", "later"], b''
+        for name in ('not-dir', 'missing-target', 'loop', 'long-name'):
+            yield [opt, "x", name], b''
         # Even a duplicate still requires both option operands.
         yield ["--arg", "x", "first", opt, "x"], b''
 
@@ -22,6 +30,7 @@ def cases():
 def check(reference, candidate, output):
     rows = []
     with TemporaryDirectory(dir=Path.cwd()) as folder:
+        setup_links(Path(folder))
         for opts, data in cases():
             (Path(folder) / "broken").write_bytes(data)
             args = ["jq", "-nc", "42", *opts]
@@ -37,7 +46,7 @@ def check(reference, candidate, output):
                 raise ValueError((opts, data, outcomes[0]))
             rows.append(dict(args=opts, data=data.hex(), codes=[a[0] for a in outcomes],
                              rejected=all(rejected), exact=outcomes[0] == outcomes[1]))
-    if len(rows) != 15:
+    if len(rows) != 23:
         raise ValueError("incomplete file error inventory")
     print("jq named option failures (status, empty stdout, diagnostic present)",
           sum(x["rejected"] for x in rows), "/", len(rows))

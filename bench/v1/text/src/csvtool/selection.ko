@@ -80,9 +80,8 @@ fun resolveSelector(t: Table, field: Selector, first: Int, binary: Boolean): Int
     return die("Selector index '${n}' for name '${name}' is out of bounds. Must be >= 0 and <= ${found-1}.")
 }
 
-fun column(t: Table, s: String, first: Int, fallback: Int): Int {
-    if (s == "") return fallback
-    val result = columns(t,s,first)
+fun partitionColumn(t: Table, plan: ColumnPlan, first: Int): Int {
+    val result = selectedColumns(t,plan,first,true)
     if (result.size != 1) die("can only partition on one column")
     return result[0]
 }
@@ -187,10 +186,10 @@ fun sliceNumber(raw: String, key: String): ULong {
 
 fun appendSeek(inout b: StringBuilder, t: Table, i: Int, take: ULong, delim: String, dest: String): Unit {
     val cursor = t.offsets[i]
-    val rows = scanFrom(t.source,cursor.delim,true,'"',-1,true,cursor.start,false)
+    val rows = scanFrom(t.source,cursor.delim,true,'"',-1,true,cursor.start,take)
     var j = 0
     val width = t.cols(0)
-    while (j < rows.rows() && j.toULong() < take) {
+    while (j < rows.rows()) {
         val found = rows.cols(j)
         if (found != width) {
             val p = rows.offsets[j]

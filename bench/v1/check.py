@@ -61,6 +61,11 @@ def cases(up, tmp):
             yield "wc", key+flag, [flag, str(path)], b""
 
 
+def sum_u32(values):
+    # Rust By Example sums u32 in both the worker and the release build's reducer.
+    return sum(values) & 0xffffffff
+
+
 def reduction(out, expected=None):
     """Allow independent workers to finish in any order, with causal events."""
     lines = out.splitlines(keepends=True)
@@ -71,7 +76,7 @@ def reduction(out, expected=None):
         item = re.fullmatch(rb'data segment ([0-9]+) is "([0-9]+)"\n',line)
         if item and int(item[1])==len(launches):
             launches.append(line)
-            sums.append(sum(c-48 for c in item[2]))
+            sums.append(sum_u32(c-48 for c in item[2]))
             continue
         match = re.fullmatch(rb'processed segment ([0-9]+), result=([0-9]+)\n',line)
         if not match:
@@ -80,9 +85,9 @@ def reduction(out, expected=None):
         if idx>=len(launches) or idx in results or int(match[2])!=sums[idx]:
             raise ValueError("duplicate, early or incorrect worker result")
         results[idx] = line
-    if len(launches)!=len(results) or lines[-1]!=f"Final sum result: {sum(sums)}\n".encode():
+    if len(launches)!=len(results) or lines[-1]!=f"Final sum result: {sum_u32(sums)}\n".encode():
         raise ValueError("incomplete or incorrect reduction")
-    if expected is not None and (len(launches),sum(sums))!=expected:
+    if expected is not None and (len(launches),sum_u32(sums))!=expected:
         raise ValueError("different reduction workload")
     return b"".join([*launches,*(results[i] for i in range(len(results))),lines[-1]])
 

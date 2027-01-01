@@ -13,127 +13,88 @@ fun eval(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int): Mutabl
     return result
 }
 
-fun objectValues(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var objects = one(p.obj(mutableListOf(),empty()))
-    var i = 0
-    while (i < argc(n) && !halted(p)) {
-        val names = eval(t,arg(n,i),&p,x,env)
-        val values = eval(t,arg(n,i+1),&p,x,env)
-        var next = empty()
-        for (o in objects) {
-            for (key in names) {
-                if (p.kind(key) != 4) return one(p.fail("Cannot use "+describe(p,key)+" as object key"))
-                for (value in values) {
-                    var names2 = p.keys(o)
-                    var data = p.list(o)
-                    put(&names2,&data,p.text(key),value)
-                    next.add(p.obj(names2,data))
-                }
-            }
-        }
-        objects = transfer(next)
-        i = i+2
+value class FieldWork(val pos: Int, val obj: Int, val key: Int, val input: Int)
+
+// Each key and value is a live producer. Finish the remaining fields and
+// downstream consumers before requesting its next result.
+fun objectField(t: MutableList<Node>, id: Int, env: Int, next: Int, field: FieldWork, inout out: Emission): Unit {
+    if (field.pos == arity(t,id)) {
+        out.work.add(Task.Value(field.obj,next))
+        return
     }
-    return objects
+    val at = out.pending.size
+    val frame = out.fields.size
+    receive(&out,Receiver(id,env,frame,next,false))
+    out.fields.add(field)
+    schedule(&out,argAt(t,id,field.pos),field.input,env,at)
 }
 
-fun segments(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var streams = one(p.str(""))
-    var i = 0
-    while (i < argc(n)) {
-        val pieces = eval(t,arg(n,i),&p,x,env)
-        var next = empty()
-        for (prefix in streams) {
-            for (piece in pieces) {
-                val value = if (i%2 == 0) piece else formatValue(&p,n.name,piece)
-                if (value < 0) return empty()
-                next.add(p.str(p.text(prefix)+p.text(value)))
-            }
+fun acceptField(t: MutableList<Node>, inout p: Pool, v: Int, r: Receiver, inout out: Emission): Unit {
+    val field = out.fields[r.source]
+    var obj = field.obj
+    var key = v
+    if (field.key >= 0) {
+        if (p.kind(field.key) != 4) {
+            val error = p.fail("Cannot use "+describe(p,field.key)+" as object key")
+            return
         }
-        streams = transfer(next)
-        i = i+1
+        var names = p.keys(obj)
+        var data = p.list(obj)
+        put(&names,&data,p.text(field.key),v)
+        obj = p.obj(names,data)
+        key = -1
     }
-    return streams
+    objectField(t,r.node,r.env,r.next,FieldWork(field.pos+1,obj,key,field.input),&out)
 }
 
-fun keysFor(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    if (n.kind == "index") return eval(t,n.b,&p,x,env)
-    val from = if (n.b < 0) one(0) else eval(t,n.b,&p,x,env)
-    val until = if (n.c < 0) one(0) else eval(t,n.c,&p,x,env)
-    var keys = empty()
-    for (a in from) {
-        for (b in until) {
-            keys.add(p.obj(mutableListOf("start","end"),mutableListOf(a,b)))
-        }
+// Slots are contiguous even if a generated piece contains a nested
+// interpolation. Resume on the original input, from right to left.
+value class TextPiece(val input: Int, val pos: Int, val value: Int)
+
+fun startText(t: MutableList<Node>, id: Int, x: Int, env: Int, next: Int, inout out: Emission): Unit {
+    out.work.add(Task.EndText(out.pieces.size))
+    var pos = 1
+    while (pos < arity(t,id)) {
+        out.pieces.add(TextPiece(x,pos,-1))
+        pos = pos+2
     }
-    return keys
+    val at = out.pending.size
+    val slot = out.pieces.size-1
+    receive(&out,Receiver(id,env,slot,next,false))
+    schedule(&out,argAt(t,id,pos-2),x,env,at)
 }
 
-fun access(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var out = empty()
-    if (n.kind == "each") {
-        val bases = eval(t,n.a,&p,x,env)
-        for (base in bases) {
-            append(&out,iterate(&p,base))
-            if (halted(p)) break
-        }
-    } else {
-        val keys = keysFor(t,n,&p,x,env)
-        val bases = eval(t,n.a,&p,x,env)
-        for (key in keys) {
-            for (base in bases) {
-                val v = index(&p,base,key)
-                if (v < 0) return out
-                out.add(v)
+fun acceptText(t: MutableList<Node>, id: Int, inout p: Pool, slot: Int, v: Int, env: Int, next: Int,
+               inout out: Emission): Unit {
+    val piece = out.pieces[slot]
+    out.pieces[slot] = TextPiece(piece.input,piece.pos,v)
+    if (piece.pos > 1) {
+        val at = out.pending.size
+        receive(&out,Receiver(id,env,slot-1,next,false))
+        schedule(&out,argAt(t,id,piece.pos-2),piece.input,env,at)
+        return
+    }
+    // A lexical formatter may return null or a non-string. Report the
+    // exact prefix when addition fails, even inside a caught exception.
+    var invalid = -1
+    val text = buildString { b ->
+        b.append(nameAt(t,argAt(t,id,0)))
+        var i = 1
+        while (i < arity(t,id)) {
+            val item = out.pieces[slot+i/2].value
+            if (item != 0 && p.kind(item) != 4) {
+                invalid = item
+                break
             }
+            if (item != 0) b.append(p.text(item))
+            b.append(nameAt(t,argAt(t,id,i+1)))
+            i = i+2
         }
     }
-    return out
-}
-
-fun operation(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    val op = n.name.clone()
-    if (precedence(op) == 5) return update(t,n,&p,x,env)
-    var out = empty()
-    if (op == "|" && kindAt(t,n.a) == "call" && nameAt(t,n.a) == "inputs" && p.lookup(env,"inputs/0") < 0) {
-        while (p.cursor < p.data.size && !halted(p)) {
-            val value = consume(&p)
-            if (value < 0) break
-            append(&out,eval(t,n.b,&p,value,env))
-        }
-        return out
-    }
-    if (op == "," || op == "|" || op == "//" || op == "and" || op == "or") {
-        val inputs = eval(t,n.a,&p,x,env)
-        if (op == ",") {
-            append(&out,inputs)
-            append(&out,eval(t,n.b,&p,x,env))
-            return out
-        }
-        for (v in inputs) {
-            if (op == "|") append(&out,eval(t,n.b,&p,v,env))
-            else if (op == "//") {
-                if (truth(v)) out.add(v)
-            } else if ((op == "and" && !truth(v)) || (op == "or" && truth(v))) out.add(boolean(truth(v)))
-            else {
-                for (r in eval(t,n.b,&p,x,env)) { out.add(boolean(truth(r))) }
-            }
-            if (halted(p)) break
-        }
-        if (op == "//" && out.size == 0) return eval(t,n.b,&p,x,env)
-        return out
-    }
-    // jq enumerates the right input first for a Cartesian binary filter.
-    val ys = eval(t,n.b,&p,x,env)
-    val xs = eval(t,n.a,&p,x,env)
-    for (y in ys) {
-        for (a in xs) {
-            val v = binary(&p,op,a,y)
-            if (v < 0) return out
-            out.add(v)
-        }
-    }
-    return out
+    val prefix = p.str(text)
+    if (invalid >= 0) {
+        val error = binary(&p,"+",prefix,invalid)
+    } else out.work.add(Task.Value(prefix,next))
 }
 
 fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
@@ -142,44 +103,9 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env:
     if (k == "str") return one(p.str(n.name.clone()))
     if (k == "num") return one(p.literal(n.name))
     if (k == "const") return one(if (n.name == "null") 0 else boolean(n.name == "true"))
-    if (k == "array") {
-        val data = eval(t,n.a,&p,x,env)
-        if (halted(p)) return empty()
-        return one(p.array(data))
-    }
-    if (k == "object") return objectValues(t,n,&p,x,env)
-    if (k == "format") return segments(t,n,&p,x,env)
-    if (k == "index" || k == "slice" || k == "each") return access(t,n,&p,x,env)
-    if (k == "op") return operation(t,n,&p,x,env)
-    if (k == "try") {
-        var out = eval(t,n.a,&p,x,env)
-        if (p.error >= 0) {
-            val error = p.error
-            p.error = -1
-            append(&out,eval(t,n.b,&p,error,env))
-        }
-        return out
-    }
-    if (k == "negative" || k == "if") {
-        var out = empty()
-        for (v in eval(t,n.a,&p,x,env)) {
-            if (k == "if") {
-                val branch = if (truth(v)) n.b else n.c
-                append(&out,eval(t,branch,&p,x,env))
-            } else {
-                if (p.kind(v) != 3) return one(p.fail(describe(p,v)+" cannot be negated"))
-                out.add(if (isNan(p,v)) v else p.num(-p.n(v)))
-            }
-            if (halted(p)) break
-        }
-        return out
-    }
-    if (k == "label") {
-        val label = p.bind(env,"*"+n.name,-1,-1,-1)
-        val out = eval(t,n.a,&p,x,label)
-        if (p.special == label) p.special = -1
-        return out
-    }
+    if (k == "array" || k == "object" || k == "try" || k == "negative" || k == "format" ||
+        k == "index" || k == "each" || k == "op" || k == "if" || k == "label" ||
+        k == "foreach" || k == "reduce") return generatedValues(t,id,&p,x,env)
     if (k == "break") {
         val label = p.lookup(env,"*"+n.name)
         if (label < 0) syntaxError(n.name+" is not defined")

@@ -110,14 +110,14 @@ fs::path scratch_path(const fs::path& input) {
 }
 
 int main(int argc, char** argv) try {
-  require(argc == 3, "usage: level-ref init|put|read PATH");
+  require(argc == 3, "usage: level-ref init|put|read|compact PATH");
   string mode = argv[1];
-  require(mode == "init" || mode == "put" || mode == "read", "invalid mode");
+  require(mode == "init" || mode == "put" || mode == "read" || mode == "compact", "invalid mode");
   const auto path = scratch_path(fs::absolute(argv[2]));
   const auto marker = path / ".level-ref";
   bool fresh = !fs::exists(path);
   if (fresh) {
-    require(mode != "read" && ::mkdir(path.c_str(), 0700) == 0, "cannot create scratch DB");
+    require((mode == "put" || mode == "init") && ::mkdir(path.c_str(), 0700) == 0, "cannot create scratch DB");
     require(bool((std::ofstream(marker) << path.string()).flush()), "marker write failed");
   } else {
     require(mode != "init", "DB already exists");
@@ -140,11 +140,12 @@ int main(int argc, char** argv) try {
   if (mode == "put") {
     write_batches(*db);
   } else {
+    if (mode == "compact") db->CompactRange(nullptr, nullptr);
     ReadOptions ro;
     ro.verify_checksums = true;
     std::unique_ptr<Iterator> it(db->NewIterator(ro));
     for (it->SeekToFirst(); it->Valid(); it->Next()) {
-      require(mode == "read", "new DB has user keys");
+      require(mode != "init", "new DB has user keys");
       std::cout << encode(it->key()) << '=' << encode(it->value()) << '\n';
     }
     check(it->status());

@@ -35,21 +35,59 @@ fun count(s: String): Int {
 
 fun sizeLimit(s: String): Long {
     if (s == "") return 9223372036854775807L
-    var scale = 1L
-    if (s.endsWith("K")) scale = 1024L
-    else if (s.endsWith("M")) scale = 1048576L
-    else if (s.endsWith("G")) scale = 1073741824L
-    val end = if (scale == 1L) s.byteLength() else s.byteLength()-1
-    return count(cut(s,0,end)).toLong() * scale
+    val n = parseLong(s)
+    return when (n) {
+        is Ok -> n.success
+        is Err -> fatal("Invalid size: " + s)
+    }
+}
+
+// Validate every occurrence before options() can read -f/--in or replace a
+// prior value. The pinned hosts accept unsigned 64-bit limits. Only after
+// validation can we cap them at the largest representable input or file.
+fun numericValue(flag: String, value: String, size: Boolean): String {
+    val prefix = "error parsing flag " + flag + ": " +
+        (if (size) "invalid size: " else "value is not a valid number: ")
+    val a = value.toCharArray()
+    if (!size && a.size == 0) fatal(prefix + "cannot parse integer from empty string")
+    var i = if (!size && a[0] == '+') 1 else 0
+    var n = 0uL
+    while (i < a.size && a[i] >= '0' && a[i] <= '9') {
+        val d = (a[i].code-48).toULong()
+        if (n > (18446744073709551615uL-d)/10uL) {
+            val detail = if (size) "invalid integer found in size '" + value + "': " else ""
+            fatal(prefix + detail + "number too large to fit in target type")
+        }
+        n = n*10uL+d
+        i = i+1
+    }
+    if (!size) {
+        if (i != a.size || value == "+") fatal(prefix + "invalid digit found in string")
+        return if (n > 2147483647uL) "2147483647" else n.toString()
+    }
+    var scale = 1uL
+    if (i > 0 && i+1 == a.size) {
+        if (a[i] == 'K') scale = 1024uL
+        else if (a[i] == 'M') scale = 1048576uL
+        else if (a[i] == 'G') scale = 1073741824uL
+    }
+    if (i == 0 || (i != a.size && scale == 1uL))
+        fatal(prefix + "invalid format for size '" + value +
+            "', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix")
+    if (n > 18446744073709551615uL/scale) fatal(prefix + "size too big in '" + value + "'")
+    val bytes = n*scale
+    return if (bytes > 9223372036854775807uL) "9223372036854775807" else bytes.toString()
 }
 
 class Config(val flags: MutableMap<String,String>, val patterns: MutableList<String>,
              val paths: MutableList<String>, val globs: MutableList<String>,
              val ignores: MutableList<String>, val types: MutableList<String>) {
     borrow fun get(key: String, fallback: String): String = field(this.flags, key, fallback)
-    borrow fun has(key: String): Boolean = field(this.flags, key, "") == "1"
+    borrow fun has(key: String): Boolean = this.flags.contains(key) && this.flags.requireValue(key) == "1"
+    borrow fun detectBinary(): Boolean = !this.has("text") && !this.has("null-data")
     borrow fun num(key: String, fallback: Int): Int {
-        val s = this.get(key,"")
+        if (!this.flags.contains(key)) return fallback
+        borrow val s = this.flags.requireValue(key)
         return if (s == "") fallback else count(s)
     }
 }
@@ -152,18 +190,30 @@ fun normalize(args: Array<String>): MutableList<String> {
                 key = option(chars[j])
                 j = j+1
             }
+            val flag = if (s.startsWith("--")) "--" + key else "-" + chars[j-1].toString()
             if (key == "maxdepth") key = "max-depth"
             if (!takesValue(key) && !toggle(key)) fatal("unknown flag --" + key)
             result.add("--" + key)
             if (takesValue(key)) {
+                val size = key == "max-filesize" || key == "regex-size-limit" || key == "dfa-size-limit"
+                val numeric = size || key == "before-context" || key == "after-context" || key == "context" ||
+                    key == "max-count" || key == "max-columns" || key == "max-depth" || key == "max-bytes" || key == "threads"
+                var value = ""
                 if (j < chars.size || (s.startsWith("--") && s.endsWith("="))) {
-                    result.add(segment(chars,j,chars.size))
+                    if ((numeric || key == "encoding") && !s.startsWith("--") && chars[j] == '=') j = j+1
+                    value = segment(chars,j,chars.size)
                     j = chars.size
                 } else {
-                    if (i == args.size) fatal("missing value for --" + key)
-                    result.add(args[i].clone())
+                    if (i == args.size) fatal("missing value for flag " + flag + ": missing argument for option '" + flag + "'")
+                    value = args[i].clone()
                     i = i+1
                 }
+                // Reject malformed options in order. A valid encoding or color
+                // can be outside the local decoder or printer's capabilities.
+                if (key == "encoding" && value.trim() == "")
+                    fatal("error parsing flag " + flag + ": grep config error: unknown encoding: " + value)
+                if (key == "colors") value = checkedColorSpec(value)
+                result.add(if (numeric) numericValue(flag,value,size) else value)
             }
         }
     }
@@ -171,8 +221,7 @@ fun normalize(args: Array<String>): MutableList<String> {
 }
 
 fun linesFrom(path: String, nul: Boolean, inout entries: MutableList<String>): Unit {
-    val input = if (path == "-") "/dev/stdin" else path.clone()
-    val read = File.readText(input,67108864)
+    val read = readList(path)
     when (read) {
         is Ok -> {
             if (!nul) {
@@ -193,6 +242,9 @@ fun linesFrom(path: String, nul: Boolean, inout entries: MutableList<String>): U
     }
 }
 
+fun stdinConflict(): Nothing =
+    fatal("error: attempted to read patterns or input file paths from stdin while also searching stdin")
+
 fun options(args: Array<String>): Config {
     val argv = normalize(args)
     var flags: MutableMap<String,String> = mutableMapOf()
@@ -204,7 +256,8 @@ fun options(args: Array<String>): Config {
     var explicit = false
     var active = true
     var i = 0
-    var pipes = 0
+    var stdinUse = ""
+    var positional = -1
     while (i < argv.size) {
         val s = argv[i].clone()
         i = i+1
@@ -217,6 +270,8 @@ fun options(args: Array<String>): Config {
             if (takesValue(key)) {
                 val value = argv[i].clone()
                 if (key == "context" || key == "after-context" || key == "before-context") flags["passthru"] = "0"
+                // The last sort option determines whether printing is serialized.
+                if (key == "sort" || key == "sortr") flags["sorted-output"] = if (value == "none") "0" else "1"
                 if (key == "context-separator") flags["no-context-separator"] = "0"
                 if (key == "colors") colorOption(value,&flags)
                 if (key == "replace") flags["replace-enabled"] = "1"
@@ -236,8 +291,13 @@ fun options(args: Array<String>): Config {
                 else if (key == "type") types.add(value.clone())
                 else if (key == "type-not") types.add("!" + value)
                 else if (key == "file" || key == "in" || key == "in0") {
-                    if (value == "-") pipes = pipes+1
-                    if (pipes > 1) fatal("standard input can only be read once")
+                    if (value == "-") {
+                        if (stdinUse == "file" && key == "file")
+                            fatal("error reading -f/--file from stdin: stdin has already been consumed")
+                        if (stdinUse != "" && (stdinUse == "file" || key == "file")) stdinConflict()
+                        if (stdinUse != "") fatal("error: attempted to read --" + key + " from stdin: stdin has already been consumed")
+                        stdinUse = key.clone()
+                    }
                     if (key == "file") {
                         explicit = true
                         linesFrom(value,false,&patterns)
@@ -254,35 +314,42 @@ fun options(args: Array<String>): Config {
                 if (key == "ignore-case" || key == "case-sensitive" || key == "smart-case") flags["case"] = key.clone()
                 if (!key.startsWith("no-")) flags["no-" + key] = "0"
                 if (key == "sort-files") flags["sort"] = "path"
+                if (key == "sort-files" || key == "no-sort-files") flags["sorted-output"] = if (key == "sort-files") "1" else "0"
                 if (key == "line-number") flags["no-line-number"] = "0"
+                // Only the last summary mode controls read-ahead and printing.
+                if (key == "files-with-matches" || key == "files-without-match" || key == "count" || key == "count-matches") {
+                    flags["files-with-matches"] = "0"
+                    flags["files-without-match"] = "0"
+                    flags["count"] = "0"
+                    flags["count-matches"] = "0"
+                }
                 if (key == "with-filename") flags["no-filename"] = "0"
                 if (key == "no-filename") flags["with-filename"] = "0"
                 if (key.startsWith("no-")) flags[cut(key,3,key.byteLength())] = "0"
                 flags[key] = "1"
             }
-        } else paths.add(s.clone())
+        } else {
+            if (positional < 0) positional = paths.size
+            paths.add(s.clone())
+        }
     }
     if (!explicit && !flags.contains("files") && !flags.contains("type-list")) {
-        if (paths.size == 0) fatal("a pattern is required")
-        patterns.add(paths[0].clone())
-        var rest: MutableList<String> = mutableListOf()
-        var j = 1
-        while (j < paths.size) {
-            rest.add(paths[j].clone())
-            j = j+1
-        }
-        paths = rest
+        if (positional < 0) fatal("ripgrep requires at least one pattern to execute a search")
+        patterns.add(paths.removeAt(positional))
     }
     for (path in paths) {
-        if (path == "-") pipes = pipes+1
+        if (path != "-") continue
+        if (stdinUse == "file") stdinConflict()
+        if (stdinUse != "") fatal("error: attempted to read from stdin: stdin has already been consumed")
+        stdinUse = "search"
     }
-    if (pipes > 1) fatal("standard input can only be read once")
     if (paths.size == 0 && flags.contains("from-list")) fatal("empty input list")
-    if (flags.contains("threads")) count(field(flags,"threads",""))
-    if (paths.size == 0 && pipes == 0 && field(flags,"host-stdin","") == "1" && !flags.contains("files")) paths.add("-")
+    if (paths.size == 0 && stdinUse == "" && !flags.contains("files") &&
+        (field(flags,"host-stdin","") == "1" || readableStdin())) paths.add("-")
     if (paths.size == 0) {
         flags["implicit"] = "1"
         paths.add(".")
     }
+    if (field(flags,"vimgrep","") == "1") flags["heading"] = "0"
     return Config(flags,patterns,paths,globs,ignores,types)
 }

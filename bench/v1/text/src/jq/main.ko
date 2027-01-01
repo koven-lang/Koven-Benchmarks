@@ -2,14 +2,18 @@ package jq
 import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
+import koven.system.getenv
+import koven.system.invocationName
 import pattern.segment
 import runes.scalar
 import runes.width
 import wire.quote
 import wire.markedText
 
-fun die(code: Int, message: String): Nothing {
-    val result = stderr.write("jq: "+message+"\n")
+fun die(code: Int, message: String): Nothing = diagnostic(code,"jq: "+message)
+
+fun diagnostic(code: Int, message: String): Nothing {
+    val result = stderr.write(message+"\n")
     if (result is Err) exitProcess(2)
     exitProcess(code)
 }
@@ -54,8 +58,12 @@ fun options(args: Array<String>, inout p: Pool): Options {
     var i = 0
     var more = true
     var filter = false
-    var home = ""
-    var explicit = false
+    // Preserve even an empty argv[0]. Missing or non-UTF-8 names fall back to jq.
+    val name = invocationName()
+    val programName = if (name is Ok) name.success ?: "jq" else "jq"
+    p.context.jqDir = parentDirectory(programName)
+    val home = getenv("HOME")
+    if (home is Ok) p.home = home.success
     var colors = ""
     var positional = 0
     var extras = empty()
@@ -70,10 +78,7 @@ fun options(args: Array<String>, inout p: Pool): Options {
             if (i == args.size) die(2,"missing host value")
             val value = args[i].clone()
             i = i+1
-            if (s == "--host-cwd") p.context.cwd = value.clone()
-            else if (s == "--host-origin") p.context.executable = value.clone()
-            else if (s == "--host-home") home = value.clone()
-            else if (s == "--host-colors") colors = value.clone()
+            if (s == "--host-colors") colors = value.clone()
             else if (s == "--host-locale") {
                 val days = parseJson(&p,value)
                 if (days < 0 || p.kind(days) != 5 || p.size(days) != 19) die(2,"invalid date names")
@@ -99,19 +104,15 @@ fun options(args: Array<String>, inout p: Pool): Options {
             i = i+1
         } else if (more && (s == "--args" || s == "--jsonargs")) positional = if (s == "--args") 1 else 2
         else if (more && s == "-L" && i < args.size) {
-            explicit = true
-            p.root = args[i].clone()
             p.context.libraries.add(args[i].clone())
             i = i+1
         } else if (more && s.startsWith("-L") && s.byteLength() > 2) {
             val chars = s.toCharArray()
-            explicit = true
-            p.root = segment(chars,2,chars.size)
             p.context.libraries.add(segment(chars,2,chars.size))
         } else if (more && (s == "--arg" || s == "--argjson" || s == "--rawfile" || s == "--slurpfile")) {
             if (i+1 >= args.size) {
                 val kind = if (s == "--arg") "value" else if (s == "--argjson") "text" else "filename"
-                optionError(s+" takes two parameters (e.g. "+s+" varname "+kind+")")
+                optionError(programName,s+" takes two parameters (e.g. "+s+" varname "+kind+")")
             }
             val key = "$"+args[i]
             // Named options bind once. A shadowed argument consumes both
@@ -122,15 +123,15 @@ fun options(args: Array<String>, inout p: Pool): Options {
                 if (s == "--arg") v = p.str(value.clone())
                 else if (s == "--argjson") v = parseJson(&p,value)
                 else {
-                    val context = "Bad JSON in "+s+" "+args[i]+" "+value+": "
-                    val contents = readData(value,s,context)
-                    if (s == "--rawfile") v = p.str(contents)
+                    val context = programName+": Bad JSON in "+s+" "+args[i]+" "+value+": "
+                    val contents = readData(value,context)
+                    if (s == "--rawfile") v = p.str(unicode(contents,true))
                     else {
-                        val data = records(&p,contents,false,context)
+                        val data = records(&p,markedText(contents),false,context)
                         v = p.array(data)
                     }
                 }
-                if (v < 0) optionError("invalid JSON text passed to "+s)
+                if (v < 0) optionError(programName,"invalid JSON text passed to "+s)
                 put(&labels,&values,args[i].clone(),v)
                 o.env = p.bind(o.env,key,v,-1,-1)
             }
@@ -166,20 +167,21 @@ fun options(args: Array<String>, inout p: Pool): Options {
     }
     val named = p.obj(labels,values)
     val positions = p.array(extras)
-    val bindings = p.obj(mutableListOf("named","positional"),mutableListOf(named,positions))
+    val bindings = p.obj(mutableListOf("positional","named"),mutableListOf(positions,named))
     o.env = p.bind(o.env,"$ARGS",bindings,-1,-1)
+    p.context.globals = o.env
     if (!filter) o.filter = "."
     // -f can follow its operand. Named options must finish parsing
     // before the program file is opened, including when it is stdin.
     if (o.flag("f") && !o.flag("X")) {
-        val program = readData(o.filter,"-f","")
+        val program = unicode(readData(o.filter,programName+": "),true)
+        p.context.programDir = parentDirectory(o.filter)
         o.filter = program
     }
-    if (!explicit && home != "" && !o.flag("X")) {
-        val path = home+"/.jq"
-        val config = File.readText(path,8388608)
-        if (config is Ok) o.filter = config.success+"\n"+o.filter
-        else p.root = path.clone()
+    if (p.context.libraries.size == 0 && !o.flag("X")) {
+        // get_search_list exposes these spellings. Expand only during lookup.
+        p.context.defaults = true
+        p.context.libraries = mutableListOf("~/.jq","$ORIGIN/../lib/jq","$ORIGIN/../lib")
     }
     if (o.flag("C") && !o.flag("M")) p.colors = palette(colors)
     if (o.files.size == 0) o.files.add("-")
@@ -197,7 +199,7 @@ fun atomChar(c: Char): Boolean =
 // A malformed --slurpfile is an option failure, before filter execution.
 fun records(inout p: Pool, text: String, raw: Boolean, context: String): MutableList<Int> {
     val slurpFile = context != ""
-    val chars = text.toCharArray()
+    var chars = text.toCharArray()
     var data = empty()
     if (raw) {
         var start = 0
@@ -211,12 +213,12 @@ fun records(inout p: Pool, text: String, raw: Boolean, context: String): Mutable
         }
         if (start < i) data.add(p.str(segment(chars,start,i)))
     } else {
-        var r = Reader(if (chars.size > 0 && chars[0].code == 65279) 1 else 0,empty(),"",false,slurpFile)
+        var r = Reader(if (chars.size > 0 && chars[0].code == 65279) 1 else 0,empty(),"",false,slurpFile,closedPipe())
         r.skip(chars)
         while (r.pos < chars.size) {
-            val id = r.read(chars,&p,0)
+            val id = r.read(&chars,&p,0)
             if (id < 0) {
-                if (slurpFile) die(2,context+fileProblem(chars,r.pos,r.reason))
+                if (slurpFile) diagnostic(2,context+fileProblem(chars,r.pos,r.reason,0,-1))
                 die(5,"parse error: Invalid JSON")
             }
             data.add(id)
@@ -255,20 +257,24 @@ fun unicode(data: Array<UByte>, groupInvalid: Boolean): String {
     }
 }
 
-fun readData(path: String, option: String, context: String): String {
+fun readData(path: String, context: String): Array<UByte> {
     val contents = File.readBytes(path,67108864)
     return when (contents) {
-        // Keep bytes reversible until Reader has validated and unescaped each string.
-        is Ok -> if (option == "--slurpfile") markedText(contents.success) else unicode(contents.success,option != "")
+        is Ok -> contents.success
         is Err -> {
-            if (option == "") die(2,contents.error.description)
-            val problem = when (contents.error.kind) {
-                IoErrorKind.NotFound -> "No such file or directory"
-                IoErrorKind.PermissionDenied -> "Permission denied"
-                IoErrorKind.Other -> fileFailure(path,contents.error.description)
-                else -> contents.error.description.clone()
+            if (context == "") die(2,contents.error.description)
+            val problem = when (contents.error.reason) {
+                IoErrorReason.NotADirectory -> "Not a directory"
+                IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+                IoErrorReason.NameTooLong -> "File name too long"
+                else -> when (contents.error.kind) {
+                    IoErrorKind.NotFound -> "No such file or directory"
+                    IoErrorKind.PermissionDenied -> "Permission denied"
+                    IoErrorKind.Other -> fileFailure(path,contents.error.description)
+                    else -> contents.error.description.clone()
+                }
             }
-            die(2,context+"Could not open "+path+": "+problem)
+            diagnostic(2,context+"Could not open "+path+": "+problem)
         }
     }
 }
@@ -277,20 +283,20 @@ fun rawSlurp(files: MutableList<String>): String = buildString { b ->
     for (file in files) { b.append(file) }
 }
 
-fun readsInput(nodes: MutableList<Node>): Boolean {
-    for (node in nodes) {
-        if (node.kind == "call" && (node.name == "input" || node.name == "inputs")) return true
-    }
-    return false
+class InputFiles(val flags: String, val files: MutableList<String>, var pipe: Pipe) {
+    borrow fun flag(s: String): Boolean = this.flags.contains(s)
 }
 
-fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<Int>,
+fun loadInput(file: String, o: InputFiles, inout p: Pool, inout data: MutableList<Int>,
               inout rawFiles: MutableList<String>): Unit {
     val name = if (file == "-") "<stdin>" else file.clone()
     val label = p.str(name)
     p.context.last = label
     // Only a positional input operand treats "-" as standard input.
-    val text = readData(if (file == "-") "/dev/stdin" else file.clone(),"","")
+    val marked = !o.flag("R") && !o.flag("Q") && !o.flag("T")
+    val bytes = readData(if (file == "-") "/dev/stdin" else file.clone(),"")
+    var cuts: MutableMap<Int,Int> = mutableMapOf()
+    val text = if (marked) markedInput(bytes,&cuts) else unicode(bytes,false)
     if (o.flag("R")) {
         val total = lineCount(text.toCharArray())
         p.context.line = total
@@ -304,11 +310,10 @@ fun loadInput(file: String, o: Options, inout p: Pool, inout data: MutableList<I
                 record(&p,data.size,line)
             }
         }
-    } else framed(&p,text,o,&data)
+    } else framed(&p,text,o,&data,marked,cuts)
 }
 
-fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int> {
-    if (o.flag("n") && !readsInput(nodes)) return empty()
+fun inputs(o: InputFiles, inout p: Pool): MutableList<Int> {
     var data = empty()
     borrow val files = o.files
     var rawFiles: MutableList<String> = mutableListOf()
@@ -331,6 +336,18 @@ fun inputs(o: Options, inout p: Pool, nodes: MutableList<Node>): MutableList<Int
 fun inputLocation(p: Pool): String {
     val name = inputName(p)
     return if (name == 0) "<unknown>" else p.text(name)+":"+inputNumber(p).toString()
+}
+
+// jq prints string exceptions through fprintf("%s"), including its NUL boundary.
+fun exceptionText(p: Pool): String {
+    if (p.kind(p.error) != 4) return " (not a string): "+json(p,p.error)
+    val message = p.text(p.error)
+    val nul = message.indexOfBytes(Char(0).toString())
+    if (nul >= 0) {
+        val prefix = message.sliceBytes(0,nul)
+        if (prefix is Ok) return ": "+prefix.success
+    }
+    return ": "+message
 }
 
 fun output(p: Pool, v: Int, o: Options): Result<Unit,IoError> {
@@ -357,47 +374,57 @@ public fun runDarwin(args: Array<String>): Result<Unit,IoError> = executeJq(args
 
 fun executeJq(args: Array<String>, darwin: Boolean): Result<Unit,IoError> {
     var p = pool(darwin)
-    val o = options(args,&p)
+    var o = options(args,&p)
     if (o.flag("X")) return runTests(o,p)
     var syntax = parser(o.filter)
-    val unit = parseUnit(&syntax,&p,"./",0)
+    val directory = p.context.programDir+"/"
+    val unit = parseUnit(&syntax,&p,directory,0)
     val id = unit.code
-    val message = checkUnit(syntax,id,p,o.env)
-    if (message != "") syntaxError(message)
     val filter = prepare(syntax.nodes,id,&p,o.env)
+    val message = checkUnit(syntax,filter,p)
+    if (message != "") {
+        compileDiagnostic(message,syntax.loadFailed)
+        exitProcess(3)
+    }
     if (o.flag("D")) dump(syntax.nodes,filter,p)
-    val data = inputs(o,&p,syntax.nodes)
-    p.data = data
+    // With -n, even an imported definition can mention input without
+    // calling it. Only consume() should open files or wait for stdin.
+    var pipe = closedPipe()
+    if (o.flag("n") && !o.flag("s") && !o.flag("T") && !o.flag("Q") && !o.flag("R") &&
+        o.files.size == 1 && o.files[0] == "-") pipe.eof = false
+    val files = InputFiles(o.flags.clone(),replace(&o.files,mutableListOf()),pipe)
+    if (o.flag("n")) p.context.pending = files
+    else {
+        val data = inputs(files,&p)
+        p.data = data
+    }
     val nulDelimited = o.flag("0") && !o.flag("a")
     var last = -1
-    var rejected = false
+    var failed = false
     var once = o.flag("n")
     while (once || (!o.flag("n") && p.cursor < p.data.size)) {
         val x = if (once) 0 else p.data[p.cursor]
         if (x < 0) die(5,"parse error: "+p.text(-x))
         if (!once) p.cursor = p.cursor+1
         once = false
-        var current = -1
-        if (nulDelimited) {
-            var out = Emission(mutableListOf(),empty(),false,-1,-1,true,mutableListOf())
-            p.steps = 0
-            generate(syntax.nodes,filter.code,&p,x,filter.env,-1,&out)
-            rejected = out.rejected
-            current = writeResults(p,out.values,o)?
-        } else {
-            val values = runFilter(syntax.nodes,filter,&p,x)
-            current = writeResults(p,values,o)?
-        }
-        if (rejected) {
-            stderr.write("jq: error (at "+inputLocation(p)+"): Cannot dump a string containing NUL with --raw-output0 option\n")?
+        // Deliver prefixes before a late exception, including through pipes.
+        // Only --raw-output0 rejects a NUL in a terminal string.
+        var out = emission(nulDelimited)
+        p.steps = 0
+        if (filter.literal >= 0) deliver(syntax.nodes,&p,filter.literal,-1,&out)
+        else generate(syntax.nodes,filter.code,&p,x,filter.env,-1,&out)
+        val current = writeResults(p,out.values,o)?
+        // Each input replaces the process status, even if it produced nothing.
+        // Only a successful input can update the result remembered for -e.
+        failed = out.rejected || p.error >= 0
+        if (failed) {
+            val detail = if (out.rejected) ": Cannot dump a string containing NUL with --raw-output0 option"
+                         else exceptionText(p)
+            stderr.write("jq: error (at "+inputLocation(p)+")"+detail+"\n")?
             p.error = -1
-            continue
-        }
-        if (p.error >= 0) die(5,"error (at "+inputLocation(p)+"): "+stringOf(p,p.error))
-        // -e remembers only the last successful input with output.
-        if (current >= 0) last = current
+        } else if (current >= 0) last = current
     }
-    if (rejected) exitProcess(5)
+    if (failed) exitProcess(5)
     if (o.flag("e") && !truth(last)) exitProcess(if (last < 0) 4 else 1)
     return stdout.flush()
 }

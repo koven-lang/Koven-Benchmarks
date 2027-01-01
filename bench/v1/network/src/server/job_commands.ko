@@ -75,12 +75,9 @@ fun jobInfo(t: Ticket, j: Job, id: Int, tube: String, now: Long): String {
 
 fun jobStats(q: Queue, i: Int): String {
     if (!q.present(i)) return "NOT_FOUND"
-    val tube = tubeOf(q.jobs,i)
-    return describe(q.tickets,q.jobs,i,q.name(tube),q.now())
+    val tube = q.jobs[i].tube
+    return jobInfo(q.tickets[i],q.jobs[i],i,q.names[tube],q.now())
 }
-
-fun describe(states: MutableList<Ticket>, jobs: MutableList<Job>, i: Int, tube: String, now: Long): String =
-    jobInfo(states[i],jobs[i],i,tube,now)
 
 fun tubeStats(q: Queue, tube: Int): String {
     if (tube < 0) return "NOT_FOUND"
@@ -88,7 +85,7 @@ fun tubeStats(q: Queue, tube: Int): String {
     var urgent = 0
     var i = 0
     while (i < q.jobs.size) {
-        if (tubeOf(q.jobs,i) == tube) {
+        if (q.jobs[i].tube == tube) {
             val t = q.tickets[i]
             count[t.state] = count[t.state]+1
             if (t.state == 0 && t.priority < 1024L) urgent = urgent+1
@@ -99,7 +96,7 @@ fun tubeStats(q: Queue, tube: Int): String {
     val now = q.now()
     val left = if (info.until > now) (info.until-now)/1000L else 0L
     val pause = if (info.until > now) info.pause else 0L
-    val data = "---\nname: \""+q.name(tube)+"\"\ncurrent-jobs-urgent: ${urgent}\ncurrent-jobs-ready: ${count[0]}\ncurrent-jobs-reserved: ${count[1]}\ncurrent-jobs-delayed: ${count[2]}\ncurrent-jobs-buried: ${count[3]}\ntotal-jobs: ${info.total}\ncurrent-using: ${info.users}\ncurrent-watching: ${info.watchers}\ncurrent-waiting: ${info.waiting}\ncmd-delete: ${info.deletes}\ncmd-pause-tube: ${info.pauses}\npause: ${pause}\npause-time-left: ${left}\n"
+    val data = "---\nname: \""+q.names[tube]+"\"\ncurrent-jobs-urgent: ${urgent}\ncurrent-jobs-ready: ${count[0]}\ncurrent-jobs-reserved: ${count[1]}\ncurrent-jobs-delayed: ${count[2]}\ncurrent-jobs-buried: ${count[3]}\ntotal-jobs: ${info.total}\ncurrent-using: ${info.users}\ncurrent-watching: ${info.watchers}\ncurrent-waiting: ${info.waiting}\ncmd-delete: ${info.deletes}\ncmd-pause-tube: ${info.pauses}\npause: ${pause}\npause-time-left: ${left}\n"
     return yaml(data)
 }
 
@@ -108,11 +105,11 @@ fun listing(q: Queue, watched: MutableList<Int>, all: Boolean): String {
     if (all) {
         var i = 0
         while (i < q.names.size) {
-            result = result+"- "+q.name(i)+"\n"
+            result = result+"- "+q.names[i]+"\n"
             i = i+1
         }
     } else {
-        for (tube in watched) { result = result+"- "+q.name(tube)+"\n" }
+        for (tube in watched) { result = result+"- "+q.names[tube]+"\n" }
     }
     return yaml(result)
 }
@@ -152,8 +149,7 @@ fun stats(q: Queue): String {
     var text = "---\ncurrent-jobs-urgent: ${urgent}\ncurrent-jobs-ready: ${count[0]}\ncurrent-jobs-reserved: ${count[1]}\ncurrent-jobs-delayed: ${count[2]}\ncurrent-jobs-buried: ${count[3]}\n"
     i = 0
     while (i < q.commands.size) {
-        val name = commandAt(q.commands,i)
-        text = text+"cmd-"+name+": ${q.calls[i]}\n"
+        text = text+"cmd-"+q.commands[i]+": ${q.calls[i]}\n"
         i = i+1
     }
     val uptime = q.now()/1000L
@@ -161,5 +157,3 @@ fun stats(q: Queue): String {
     text = text+"current-connections: ${q.connections}\ncurrent-waiting: ${q.waiters}\ntotal-connections: ${q.accepted}\nuptime: ${uptime}\ndraining: ${q.drain}\n"
     return yaml(text)
 }
-
-fun commandAt(a: Array<String>, i: Int): String = a[i].clone()

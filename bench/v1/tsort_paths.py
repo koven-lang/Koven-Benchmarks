@@ -1,8 +1,7 @@
 """Compare a Koven tsort with sbase under the same argv[0] and LC_ALL=C.
 
 Run: python3 -B tsort_paths.py SBASE KOVEN REPORT_JSON
-Direct and --bytes-to results are checked separately. Host limits are recorded
-outside the strict cases and never included in the passing totals.
+Direct and --bytes-to must both preserve the upstream diagnostics.
 """
 from hashlib import sha256
 import json
@@ -35,8 +34,19 @@ def cases(work):
     yield "non-directory", ["--", "-x/child"]
     for args in ([], ["-"], ["--", "-"], ["/dev/stdin"]):
         yield "directory-stdin", args
-    for name in ("link-file/child", "INPUT/child", "e\u0301/child", "loop", "x"*257):
-        yield "host", [name]
+    for name in ("link-file/child", "INPUT/child", "e\u0301/child"):
+        yield "alias", [name]
+    yield "length", ["x"*257]
+    # stat can succeed even when the directory cannot be opened.
+    locked = work / "locked"
+    locked.mkdir(mode=0)
+    try:
+        yield "protected", ["locked"]
+    finally:
+        locked.chmod(0o700)
+    for name in ("loop", "loop/" + "x"*256, "long-link", "bad-child", "bad-child/sub",
+                 "absent-child", "absent-child/sub"):
+        yield "link", [name]
 
 
 def directory_stdin(name, exe, cwd, args):
@@ -69,7 +79,8 @@ def fixtures(work):
     (work / "odd").write_bytes(b"single")
     (work / "cycle").write_bytes(b"\xff a a \xff")
     for name, target in (("link-dir", "dir"), ("link-file", "input"),
-                         ("dangling", "missing"), ("loop", "loop")):
+                         ("dangling", "missing"), ("loop", "loop"), ("long-link", "x"*256),
+                         ("bad-child", "input/child"), ("absent-child", "missing/child")):
         (work / name).symlink_to(target)
     os.mkfifo(work / "fifo")
 
@@ -87,23 +98,18 @@ def check(original, candidate, report):
             code, out, err = ref
             if code not in (0, 1, 2) or (group != "input" and (code != 2 or out or not err)):
                 raise ValueError(("unexpected upstream result", group, args, ref))
+            if group == "protected" and b"Permission denied" not in err:
+                print("permission denial unavailable on this host, checking directory behavior only")
             direct = run(candidate, work, args, group)
             target = work / str(index)
             adapted = run(candidate, work, ["--bytes-to", target, *args], group)
             data = target.read_bytes() if target.is_file() else None
-            if group == "host":
-                # Only tolerate the two known diagnostic fallbacks, never a
-                # process failure or a write of partial bytes on input error.
-                fallback = "No such file or directory" if "/" in args[0] else "file operation failed"
-                limit = (2, b"", f"tsort: fopen {args[0]}: {fallback}\n".encode())
-                if direct not in (ref, limit) or adapted != direct or data is not None:
-                    raise ValueError(("unexpected host result", args, ref, direct, adapted, data))
             rows.append(dict(group=group, args=args, reference=repr(ref), direct=repr(direct),
                              adapted=repr(adapted), output=repr(data), direct_ok=direct == ref,
                              adapted_ok=adapted == (code, b"", err) and data == (None if code == 2 else out)))
     if binaries != (digest(original), digest(candidate)):
         raise ValueError("executable changed during replay")
-    if len(rows) != 56:
+    if len(rows) != 63:
         raise ValueError("incomplete inventory")
     with report.open("x") as f:
         json.dump(dict(system=platform.system(), machine=platform.machine(), driver=digest(Path(__file__)),
@@ -113,7 +119,7 @@ def check(original, candidate, report):
         cases_in_group = [r for r in rows if r["group"] == group]
         print(group, len(cases_in_group), "direct", sum(r["direct_ok"] for r in cases_in_group),
               "adapted", sum(r["adapted_ok"] for r in cases_in_group))
-    return int(any(not (r["direct_ok"] and r["adapted_ok"]) for r in rows if r["group"] != "host"))
+    return int(any(not (r["direct_ok"] and r["adapted_ok"]) for r in rows))
 
 
 if __name__ == "__main__":

@@ -11,12 +11,12 @@ fun compressedWeights(a: Array<UByte>, at: Int, end: Int, inout values: Array<In
     // The two interleaved FSE streams terminate together when one state
     // has too few bits for a transition. Both last symbols still count.
     while (n < 255 && stream.left >= 0) {
-        val entry = tree.entry(state)
+        val entry = tree.table[state]
         values[n] = entry.symbol
         n = n+1
         if (entry.bits > stream.left) {
             if (n >= 255) return -1
-            val last = tree.entry(other)
+            val last = tree.table[other]
             values[n] = last.symbol
             return n+1
         }
@@ -97,7 +97,7 @@ fun unpack(a: Array<UByte>, start: Int, end: Int, tree: Entropy,
         if (stream.left <= 0) return false
         val n = if (tree.log < stream.left) tree.log else stream.left
         val prefix = bitsAt(a,stream.start+stream.left-n,n) shl (tree.log-n)
-        val entry = tree.entry(prefix)
+        val entry = tree.table[prefix]
         if (stream.left < entry.bits) return false
         stream.left = stream.left-entry.bits
         out[i] = entry.symbol.toUByte()

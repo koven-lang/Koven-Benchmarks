@@ -18,7 +18,7 @@ fun fixedTradeMarker(raw: String): String {
     val head = before(raw," =")
     val token = head.trim()
     if (!token.endsWith("@") && !token.endsWith("(@)") && !token.endsWith("(@@)")) return raw.clone()
-    return head+"="+after(raw," =")
+    return token+"="+after(raw," =")
 }
 
 // Base symbol remains the primary key. Only annotated lots receive a date key.
@@ -44,9 +44,13 @@ fun rememberActual(t: Transaction, posts: MutableList<Posting>, o: Options,
         val key = annotated(p.units.symbol,lot,o,true)
         if (actual.contains(key)) continue
         val units = before(tradeText(p.raw)," @")
-        if ((hasTrade(p.raw) || inferredLot(p,o)) && !units.contains(" {") && lot.tag == "") {
+        if (o.inheritedLots.contains(p.line) && units.contains(" {")) {
+            val dated = o.inheritedLots[p.line] ?: false
+            val day = if (dated) lot.day.clone() else ""
+            actual[key] = annotated(p.units.symbol,Lot(nothing(),false,day,"","",""),o,o.command == "print")
+        } else if ((hasTrade(p.raw) || inferredLot(p,o)) && !units.contains(" {") && lot.tag == "" && !o.namedRates.contains(p.line)) {
             val day = if (units.contains(" [")) lot.day.clone() else ""
-            actual[key] = annotated(p.units.symbol,Lot(nothing(),false,day,"",""),o,o.command == "print")
+            actual[key] = annotated(p.units.symbol,Lot(nothing(),false,day,"","",""),o,o.command == "print")
         } else actual[key] = annotated(p.units.symbol,lot,o,o.command == "print")
     }
 }
@@ -60,7 +64,7 @@ fun collectActualLots(entries: MutableList<Entry>, o: Options): MutableMap<Strin
 }
 
 fun wideLotReport(o: Options): Boolean =
-    showLots(o) && (o.command == "reg" || o.command == "bal") && !wantPrices(o) && !o.has("--basis")
+    showLots(o) && (o.command == "reg" || o.command == "bal" || o.command == "equity") && !wantPrices(o) && !o.has("--basis")
 
 // Retain up to nine additional unit-price digits for display and identity.
 fun wideLotText(price: Value, digits: String): String {
@@ -72,8 +76,7 @@ fun wideLotText(price: Value, digits: String): String {
 
 fun justifyTotal(sum: String, first: Value, next: Value, align: Boolean, env: MutableMap<String,Value>): String {
     var result = ""
-    val rows = sum.lines()
-    for (line in rows) {
+    for (line in sum.lines()) {
         val width = if (result == "") dup(first) else dup(next)
         val part = justifyValue(text(line),width,align,false,env)
         if (result != "") result = result+"\n"
@@ -122,3 +125,65 @@ fun pricePrecision(p: Posting, style: Style, o: Options): Int {
 
 fun inputDay(day: String, o: Options): String =
     if (o.opt("--input-date-format") == "%Y:%m:%d") replaceText(day,":","/") else day.clone()
+
+class LotQuotient(val n: Long, val extra: String)
+
+// Keep the fractional tail separately. Round once, including a carry.
+fun totalLotRate(cost: Long, quantity: Long, places: Int): LotQuotient {
+    if (places > 18) unsupported("lot quotient precision")
+    var rem = 0uL
+    var whole = quotientDigits(cost,quantity,&rem)
+    var scale = 1L
+    var i = 9
+    while (i < places) {
+        scale = scale*10L
+        i = i+1
+    }
+    val tail = applyRatio(scale,rem.toLong(),abs(quantity))
+    if (tail == scale) whole = checkedAdd(whole,1L)
+    return LotQuotient(whole,lotTail(tail,scale))
+}
+
+// A total's written precision limits the printed price, not its identity.
+// The first occurrence determines the display of later equivalent lots.
+fun collectLotQuotes(entries: MutableList<Entry>, o: Options): MutableMap<String,String> {
+    var quotes: MutableMap<String,String> = mutableMapOf()
+    var seen: MutableMap<String,Boolean> = mutableMapOf()
+    for (e in entries) {
+        for (p in e.posts) {
+            if (p.implied || p.units.n == 0L) continue
+            if (!hasTrade(p.raw) && !p.raw.contains(" {") && (p.units.symbol == "s" ||
+                !o.pairRates.contains(p.line) || !oversizedRate(rateText(o.pairRates,p.line,true)))) continue
+            val lot = basicLot(e.transaction,p,o)
+            timeQuotes(p,lot,o,&quotes)
+            val price = dup(lot.price)
+            if (price.kind == 17) {
+                val identity = sharedValueKey(p.units.symbol,price,lot.extra,lot.fixed,lot.day,lot.tag)
+                if (!quotes.contains(identity)) quotes[identity] = price.n.toString()
+                continue
+            }
+            if (price.kind != 1 || price.style.precision == 0) continue
+            val key = sharedValueKey(p.units.symbol,price,lot.extra,lot.fixed,lot.day,lot.tag)
+            if (seen.contains(key)) continue
+            seen[key.clone()] = true
+            val raw = tradeText(p.raw)
+            val explicit = before(raw," @").contains(" {")
+            if (explicit && !raw.contains(" {{")) continue
+            if (!explicit && !raw.contains(" @@")) continue
+            val body = if (explicit) before(after(raw," {{"),"}") else before(after(raw," @@")," =")
+            val paid = writtenAmountAt(body.trim(),"",o,p.line)
+            if (paid.style.precision >= price.style.precision) continue
+            val places = paid.style.precision+6+p.units.style.precision
+            val symbol = commodityName(price.text,true)
+            if (places <= 9) {
+                val n = unitLotRate(paid.n,p.units.n,places)
+                quotes[key] = stringOf(Value(1,symbol,n,price.style))
+            } else {
+                val rate = totalLotRate(paid.n,p.units.n,places)
+                val value = Value(1,symbol,rate.n,price.style)
+                quotes[key] = if (rate.extra == "") stringOf(value) else wideLotText(value,rate.extra)
+            }
+        }
+    }
+    return quotes
+}

@@ -1,13 +1,89 @@
 package ledger
 import koven.text.*
+import koven.time.systemNow
 import pattern.Regex
 import pattern.compile
 import pattern.matches
 
-// Only numeric balance fields are supported. Account identifiers below are
-// internal grouping keys, never substitutes for Ledger's salted public names.
-fun anonymousReport(command: String, flags: MutableMap<String,String>): Unit {
+// Allow only explicit, literal metadata requests. No general expression
+// or output of raw comments is permitted on this path.
+fun anonymousTags(format: String): Boolean {
+    if (!tagExpression(format)) return false
+    val literal = compile("^(has_tag|has_meta|tag|meta)[(](\"[A-Za-z0-9_-]+\"|'[A-Za-z0-9_-]+')[)]$",false,false)
+    val a = format.toCharArray()
+    var found = false
+    var i = 0
+    while (i < a.size) {
+        val c = a[i]
+        i = i+1
+        if (c == '\\' && i < a.size) i = i+1
+        else if (c == '%' && i < a.size) {
+            val part = spec(a,i)
+            if (matches(literal,part.key)) found = true
+            else if (part.key != "note" && part.key != "code" && part.key != "%") return false
+            i = part.end
+        }
+    }
+    return found
+}
+
+fun anonymousMetadata(row: String): String {
+    if (!row.contains(";")) return ""
+    val fields = tagFields(after(row,";"))
+    var data = ""
+    for ((key,value) in fields) {
+        // A typed field may require access to the unmasked journal.
+        if (value.typed) unsupported("anonymous computed metadata")
+        if (key.contains(":") || key.contains("[") || key.contains("]") || value.raw.contains("[") ||
+            key == "payee" || key == "uuid") unsupported("anonymous special metadata")
+        data = data+"    ; "+(if (value.raw == "") ":"+key+":" else key+": "+value.raw)+"\n"
+    }
+    return data
+}
+
+fun anonymousReport(command: String, inout flags: MutableMap<String,String>): Unit {
     val format = get(flags,"--format")
+    if (command == "print") {
+        if (!matches(compile("^@[A-Za-z0-9:_ -]+$",false,false),get(flags,"filter")))
+            unsupported("anonymous print filter")
+        for ((key,value) in flags) {
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--now" &&
+                key != "position-date" && key != "filter") unsupported("anonymous print option")
+        }
+        return
+    }
+    if (flags.contains("--lots")) {
+        val field = if (command == "reg") "amount" else "total"
+        if ((command != "bal" && command != "reg") || format != "%("+field+")\\n")
+            unsupported("anonymous lot format")
+        for ((key,value) in flags) {
+            if (key == "filter" && matches(compile("^[A-Za-z0-9:_ -]+$",false,false),value)) continue
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--format" &&
+                key != "--now" && key != "position-date" && key != "--lots" && key != "--empty")
+                unsupported("anonymous lot option")
+        }
+        return
+    }
+    if (command == "reg" && flags.contains("--by-payee")) {
+        val order = get(flags,"--sort")
+        if (order != "amount" && order != "-amount") unsupported("anonymous register order")
+        if (format != "%(display_amount)\\n" && format != "%(amount)\\n" && format != "%t\\n")
+            unsupported("anonymous register format")
+        for ((key,value) in flags) {
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--format" &&
+                key != "--now" && key != "position-date" && key != "--by-payee" && key != "--sort")
+                unsupported("anonymous register option")
+        }
+        return
+    }
+    if (command == "reg" && anonymousTags(format)) {
+        for ((key,value) in flags) {
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--format" &&
+                key != "--now" && key != "position-date") unsupported("anonymous metadata option")
+        }
+        flags["anonymous-tags"] = "1"
+        return
+    }
     if (command != "bal" || format == "") unsupported("anonymous balance format")
     if (!format.startsWith("%/") && !flags.contains("--sort")) unsupported("anonymous balance order")
     for ((key,value) in flags) {
@@ -38,7 +114,7 @@ fun anonymousReport(command: String, flags: MutableMap<String,String>): Unit {
 
 fun anonymousAmount(raw: String, literal: Regex, inout labels: MutableMap<String,String>): String {
     if (!matches(literal,raw)) unsupported("anonymous amount")
-    val a = amount(raw,"",false)
+    val a = decimalLiteral(raw,"",false)
     if (a.symbol == "" || a.symbol == "h" || a.symbol == "m" || a.symbol == "s") unsupported("anonymous unit")
     if (!labels.contains(a.symbol)) {
         // The upstream renderer emits the least significant letter first.
@@ -56,7 +132,7 @@ fun anonymousAmount(raw: String, literal: Regex, inout labels: MutableMap<String
     return replaceText(raw,a.symbol,symbol)
 }
 
-fun anonymousAccount(key: String, inout accounts: MutableMap<String,String>): String {
+fun anonymousAccount(key: String, salt: String, inout accounts: MutableMap<String,String>): String {
     val virtual = key.startsWith("(") && key.endsWith(")")
     if (key.startsWith("[") || key.startsWith("expr ")) unsupported("anonymous posting")
     val name = if (virtual) cut(key,1,key.byteLength()-1) else key.clone()
@@ -67,7 +143,7 @@ fun anonymousAccount(key: String, inout accounts: MutableMap<String,String>): St
         path = path+":"+part
         if (!accounts.contains(path)) {
             val id = accounts.size
-            accounts[path.clone()] = "group${id}"
+            accounts[path.clone()] = if (salt == "") "group${id}" else cut(csvId(salt+"account"+id.toString()),0,8)
         }
         if (mapped != "") mapped = mapped+":"
         mapped = mapped+get(accounts,path)
@@ -75,17 +151,85 @@ fun anonymousAccount(key: String, inout accounts: MutableMap<String,String>): St
     return if (virtual) "("+mapped+")" else mapped
 }
 
+// Only accept lot forms that can be rebuilt without names. Keep a
+// placeholder for a tag until matching has finished, then strip it.
+fun anonymousLot(raw: String, literal: Regex, day: Regex, printing: Boolean, inout labels: MutableMap<String,String>): String {
+    val tagged = raw.contains(" (")
+    if (tagged) {
+        // Strip only a single trailing tag, never the price after it.
+        val tail = after(raw," (")
+        if (!tail.endsWith(")") || tail.contains("(") || drop(tail,1).contains(")") ||
+            tail == "@)" || tail == "@@)") unsupported("anonymous lot tag")
+    }
+    val source = before(raw," (")
+    val units = before(before(before(source," {")," [")," @").trim()
+    var masked = anonymousAmount(units,literal,&labels)
+    var tail = rest(source,units.byteLength()).trim()
+    if (tail.startsWith("{") && tail.contains("}")) {
+        val total = printing && tail.startsWith("{{")
+        val open = if (total) "{{" else "{"
+        val close = if (total) "}}" else "}"
+        if (!tail.contains(close)) unsupported("anonymous lot price")
+        val price = before(after(tail,open),close).trim()
+        val fixed = price.startsWith("=")
+        val written = if (fixed) after(price,"=").trim() else price.clone()
+        masked = masked+" "+open+(if (fixed) "=" else "")+anonymousAmount(written,literal,&labels)+close
+        tail = after(tail,close).trim()
+    }
+    if (tail.startsWith("[") && tail.contains("]")) {
+        val date = before(after(tail,"["),"]")
+        if (!matches(day,date)) unsupported("anonymous lot date")
+        masked = masked+" ["+date+"]"
+        tail = after(tail,"]").trim()
+    }
+    if (tagged && !printing) masked = masked+" (tag)"
+    if (tail.startsWith("@")) {
+        val op = if (tail.startsWith("@@")) "@@" else "@"
+        val cost = after(tail,op).trim()
+        val fixed = cost.startsWith("=")
+        val price = if (fixed) after(cost,"=").trim() else cost.clone()
+        masked = masked+" "+op+(if (fixed) "= " else " ")+anonymousAmount(price,literal,&labels)
+    } else if (tail != "") unsupported("anonymous lot annotation")
+    return masked
+}
+
 // Strip identifying fields before ordinary parsing, including its diagnostic
 // contexts. Accept only simple postings and fixed prices, never directives,
 // expressions or local options that could reintroduce identifying fields.
-fun anonymousJournal(input: String): String {
+fun anonymousJournal(input: String, inout flags: MutableMap<String,String>): String {
+    var labels: MutableMap<String,String> = mutableMapOf()
+    val query = get(flags,"filter")
+    val lots = flags.contains("--lots")
+    // Only the print option whitelist permits an @payee selector.
+    if (query.startsWith("@")) {
+        // Hash per-run ordinals, never private names. The time salt varies
+        // the display labels only and provides no security guarantee.
+        val now = systemNow()
+        val salt = now.epochSeconds.toString()+"."+now.nanosecondsOfSecond.toString()
+        val hidden = maskJournal(input,true,rest(query,1),true,salt,false,&labels)
+        flags["filter"] = "@^[0-9a-f]"
+        return maskJournal(input,true,rest(query,1),false,salt,false,&labels)
+    }
+    if (lots && query != "") {
+        // Label selected amounts first. Other accounts are still needed
+        // for the journal to balance and to infer counterpostings.
+        val hidden = maskJournal(input,lots,query,true,"",false,&labels)
+        flags["filter"] = "^selected"
+    }
+    return maskJournal(input,lots,query,false,"",flags.contains("anonymous-tags"),&labels)
+}
+
+fun maskJournal(input: String, lots: Boolean, query: String, preload: Boolean,
+                salt: String, metadata: Boolean, inout labels: MutableMap<String,String>): String {
     var parts: MutableList<String> = mutableListOf()
     val number = "[0-9]+([.][0-9]+)?"
     val unit = "[A-Za-z$]+"
     val literal = compile("^(-?"+number+" ?"+unit+"|-?"+unit+" ?"+number+"|"+unit+" ?-"+number+")$",false,false)
     val day = compile("^[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}$",false,false)
-    var labels: MutableMap<String,String> = mutableMapOf()
+    val search = reportMask(query,true,false)
     var accounts: MutableMap<String,String> = mutableMapOf()
+    val printing = salt != ""
+    var selected = false
     var skip = false
     var fixed = false
     var virtual = false
@@ -96,23 +240,45 @@ fun anonymousJournal(input: String): String {
             continue
         }
         val line = before(row,";").trim()
-        if (line == "" || line.startsWith("#")) continue
+        if (line == "" || line.startsWith("#")) {
+            if (metadata && row.trimStart().startsWith(";") && (row.startsWith(" ") || row.startsWith("\t")))
+                parts.add(anonymousMetadata(row))
+            continue
+        }
         if (!row.startsWith(" ") && !row.startsWith("\t")) {
             val date = before(line," ")
             if (!matches(day,date)) unsupported("anonymous journal directive")
             fixed = false
             virtual = false
-            parts.add("\n"+date+" *\n")
+            if (printing) {
+                var payee = after(line," ").trim()
+                val marker = if (payee.startsWith("* ") || payee.startsWith("! ")) cut(payee,0,2) else ""
+                if (marker != "") payee = rest(payee,2).trim()
+                if (payee.startsWith("(")) payee = after(payee,")").trim()
+                selected = accepts(search,payee)
+                val label = if (selected) cut(csvId(salt+"payee"+parts.size.toString()),0,8) else "hidden"
+                parts.add("\n"+date+" "+marker+label+"\n")
+            } else parts.add("\n"+date+" *\n")
+            if (metadata) parts.add(anonymousMetadata(row))
             continue
         }
         val body = if (line.startsWith("* ") || line.startsWith("! ")) rest(line,2).trim() else line.clone()
         val sep = separator(body)
         val key = if (sep < 0) body.clone() else cut(body,0,sep)
-        val account = anonymousAccount(key,&accounts)
+        val hit = !printing && query != "" && accepts(search,key)
+        if (preload && !hit && !selected) continue
+        var account = anonymousAccount(key,salt,&accounts)
+        if (lots && account.startsWith("(")) unsupported("anonymous virtual lot")
+        if (hit) account = "selected"+account
         if (account.startsWith("(")) virtual = true
         parts.add("    "+account)
         if (sep >= 0) {
             val raw = rest(body,sep).trim()
+            if (lots) {
+                val masked = anonymousLot(raw,literal,day,printing,&labels)
+                parts.add("  "+masked+"\n")
+                continue
+            }
             val base = anonymousAmount(before(raw," {="),literal,&labels)
             parts.add("  "+base)
             if (raw.contains(" {=")) {
@@ -124,6 +290,7 @@ fun anonymousJournal(input: String): String {
         }
         if (virtual && fixed) unsupported("anonymous virtual lot")
         parts.add("\n")
+        if (metadata) parts.add(anonymousMetadata(row))
     }
     return buildString { b ->
         for (part in parts) { b.append(part) }

@@ -9,7 +9,7 @@ import koven.system.exitProcess
 // A connection stays on the listener thread. Each worker has one inbox.
 // Responses from all workers arrive in completion order on one channel.
 class Request(val id: Int, val line: String)
-class Reply(val id: Int, val response: Response)
+class Reply(val id: Int, val worker: Int, val response: Response)
 
 fun event(line: String): Unit {
     val written = stdout.write(line+"\n")
@@ -32,7 +32,7 @@ fun launch(id: Int, own queue: Receiver<Request>, own replies: Sender<Reply>): T
             if (item == null) break
             else {
                 event("Worker ${id} got a job; executing.")
-                if (!replies.send(Reply(item.id,handle(item.line)))) return -1
+                if (!replies.send(Reply(item.id,id,handle(item.line)))) return -1
                 count = count+1
             }
         }
@@ -40,17 +40,14 @@ fun launch(id: Int, own queue: Receiver<Request>, own replies: Sender<Reply>): T
         return count
     })
 
-fun submit(queue: Sender<Request>, own request: Request): Boolean = queue.send(request)
-
 class Peer(val id: Int, val socket: TcpStream, var buffer: Array<UByte>, var used: Int, var submitted: Boolean) {
-    inout fun enqueue(tasks: MutableList<Sender<Request>>, end: Int): Unit {
+    inout fun enqueue(queue: Sender<Request>, end: Int): Unit {
         val line = requestText(this.buffer,end)
-        if (!submit(tasks[this.id%tasks.size],Request(this.id,line))) exitProcess(4)
+        if (!queue.send(Request(this.id,line))) exitProcess(4)
         this.submitted = true
     }
 
-    inout fun poll(tasks: MutableList<Sender<Request>>): Unit {
-        if (this.submitted) return
+    inout fun poll(queue: Sender<Request>): Unit {
         val begin = this.used
         val capacity = this.buffer.size
         val read = this.socket.read(&this.buffer,begin,capacity,1.milliseconds)
@@ -63,7 +60,7 @@ class Peer(val id: Int, val socket: TcpStream, var buffer: Array<UByte>, var use
                 if (read.success == 0) {
                     // BufRead::lines returns a nonempty final line even without LF.
                     if (begin == 0) exitProcess(3)
-                    this.enqueue(tasks,begin)
+                    this.enqueue(queue,begin)
                     return
                 }
                 this.used = begin+read.success
@@ -73,7 +70,7 @@ class Peer(val id: Int, val socket: TcpStream, var buffer: Array<UByte>, var use
         while (i < this.used) {
             if (this.buffer[i] == 10u) {
                 val end = if (i > 0 && this.buffer[i-1] == 13u) i-1 else i
-                this.enqueue(tasks,end)
+                this.enqueue(queue,end)
                 return
             }
             i = i+1
@@ -98,6 +95,9 @@ fun deliver(inout peers: MutableList<Peer>, id: Int, r: Response): Unit {
 fun dispatch(listener: TcpListener, tasks: MutableList<Sender<Request>>, replies: Sender<Reply>,
              inbox: Receiver<Reply>, limit: Int): Unit {
     var peers: MutableList<Peer> = mutableListOf()
+    // Return workers to the idle FIFO only when their replies arrive.
+    var idle: MutableList<Int> = mutableListOf()
+    for (i in 0..<tasks.size) { idle.add(i) }
     var accepted = 0
     while (accepted < limit || peers.size > 0) {
         if (accepted < limit) {
@@ -112,28 +112,29 @@ fun dispatch(listener: TcpListener, tasks: MutableList<Sender<Request>>, replies
                     if (accepted == limit) event("Shutting down.")
                 }
                 is Err -> {
-                    val reason = connection.error
-                    if (!timeout(reason)) exitProcess(3)
+                    if (!timeout(connection.error)) exitProcess(3)
                 }
             }
         }
         var pending = false
         var i = 0
-        while (i < peers.size) {
-            var peer = peers.removeAt(0)
-            peer.poll(tasks)
-            if (!peer.submitted) pending = true
-            peers.add(peer)
+        while (i < peers.size && idle.size > 0) {
+            if (!peers[i].submitted) {
+                peers[i].poll(tasks[idle[0]])
+                if (peers[i].submitted) idle.removeAt(0)
+            }
+            if (!peers[i].submitted) pending = true
             i = i+1
         }
         // No tryReceive. A FIFO marker bounds draining while accept/read still need a turn.
-        val poll = accepted < limit || pending
-        if (poll && !replies.send(Reply(-1,Response("","",emptyBytes())))) exitProcess(4)
+        val poll = accepted < limit || (pending && idle.size > 0)
+        if (poll && !replies.send(Reply(-1,-1,Response("","",emptyBytes())))) exitProcess(4)
         while (true) {
             val reply = inbox.receive()
             if (reply == null) exitProcess(4)
             else {
                 if (reply.id < 0) break
+                idle.add(reply.worker)
                 deliver(&peers,reply.id,reply.response)
             }
             if (!poll) break

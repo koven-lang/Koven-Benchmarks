@@ -144,8 +144,22 @@ fun unapply(line: String, inout stack: MutableList<String>, inout names: Mutable
     names[kind.clone()] = after(frame,"\0")
 }
 
+// Lot calculations also run while balancing the journal, before prepare()
+// collects the final lot styles. Make the declared decimal mark available then.
+fun declareStyle(key: String, style: Style, inout styles: MutableMap<String,Style>,
+                 inout o: Options, lineNumber: Int): Unit {
+    remember(&styles,key,style)
+    remember(&styles,"\0quote"+key,style)
+    styles["\0input-style"+key] = style
+    if (style.comma) {
+        if (!o.commaFrom.contains(key)) o.commaFrom[key.clone()] = lineNumber
+        remember(&o.lotStyles,key,style)
+    }
+}
+
 fun declaration(line: String, content: MutableList<String>, comma: Boolean, inout names: MutableMap<String,String>,
-                inout styles: MutableMap<String,Style>): Unit {
+                inout styles: MutableMap<String,Style>, inout o: Options, lineNumber: Int,
+                inout checks: MutableList<AccountCheck>): Unit {
     val kind = before(line," ")
     val local = after(line," ").trim()
     val scope = get(names,"account")
@@ -175,14 +189,27 @@ fun declaration(line: String, content: MutableList<String>, comma: Boolean, inou
         else if (kind == "payee" && sub == "uuid") names[code("uuid",value)] = key.clone()
         else if (kind == "commodity" && sub == "format") {
             val a = amount(value,"",comma)
-            remember(&styles,key,a.style)
-            remember(&styles,"\0quote"+key,a.style)
+            declareStyle(key,a.style,&styles,&o,lineNumber)
             names[code("format",key)] = "1"
         } else if (kind == "commodity" && sub == "nomarket") names[code("no-market",key)] = "1"
-        else if (kind == "commodity" && sub == "value") names[code("value",key)] = value.clone()
+        else if ((kind == "commodity" || kind == "account") && sub == "value") {
+            names["lot-valuation"] = "1"
+            names[code(if (kind == "commodity") "value" else "account-value",key)] = value.clone()
+        }
+        else if (kind == "account" && (sub == "assert" || sub == "check")) {
+            checks.add(AccountCheck(key.clone(),row.clone(),Location(lineNumber-content.size,lineNumber)))
+        }
         else if (sub == "note" || sub == "assert" || sub == "check" || sub == "tag") names[code(kind+"-"+sub,key)] = value.clone()
         else if (row != "" && !row.startsWith(";") && !row.startsWith("#")) unsupported(kind+" subdirective "+sub)
     }
+}
+
+fun valueLiteral(raw: String): Boolean {
+    // Bound both parts so parsing an unused price cannot overflow.
+    val number = "-?[0-9]{1,9}([.][0-9]{1,9})?"
+    val unit = "([A-Za-z]+|[$]|\"[A-Za-z0-9]+\")"
+    val literal = "^("+number+" *"+unit+"|"+unit+" *"+number+")$"
+    return matches(compile(literal,false,false),raw)
 }
 
 // Recognize only literal prices and market calls forwarding the date and target.
@@ -197,19 +224,17 @@ fun commodityValues(names: MutableMap<String,String>, inout styles: MutableMap<S
             if (!matches(compile(form,false,false),expr)) continue
             raw = before(after(expr,"("),",").trim()
         }
-        // Bound both parts so parsing an unused price cannot overflow.
-        val number = "-?[0-9]{1,9}([.][0-9]{1,9})?"
-        val unit = "([A-Za-z]+|[$]|\"[A-Za-z0-9]+\")"
-        val literal = "^("+number+" *"+unit+"|"+unit+" *"+number+")$"
-        if (!matches(compile(literal,false,false),raw)) continue
+        if (!valueLiteral(raw)) continue
         val cost = canonicalAmount(amount(raw,"",false),names)
         if (!names.contains(code("format",cost.symbol))) {
-            // Ledger accumulates the suffix and space flags independently.
-            // A prefixed price cannot turn an existing suffix into a prefix.
-            val prior = styles[cost.symbol] ?: cost.style
-            val scale = if (prior.precision > cost.style.precision) prior.precision else cost.style.precision
-            styles[cost.symbol.clone()] = Style(scale,prior.prefix && cost.style.prefix,
-                prior.spaced || cost.style.spaced,prior.grouped,prior.comma)
+            // A valuation also declares the spelling of lot prices. Keep
+            // the P quote's precision independent of the posting precision.
+            for (target in arrayOf(cost.symbol.clone(),"\0quote"+cost.symbol)) {
+                val prior = styles[target] ?: cost.style
+                val scale = if (prior.precision > cost.style.precision) prior.precision else cost.style.precision
+                styles[target.clone()] = Style(scale,prior.prefix && cost.style.prefix,
+                    prior.spaced || cost.style.spaced,prior.grouped,prior.comma)
+            }
         }
         values[rest(key,6)] = cost
     }

@@ -147,7 +147,7 @@ fun showDraft(d: Draft, posts: MutableList<DraftLine>): Unit {
         if (p.raw != "") {
             val n = amount(p.raw,"",false)
             var styles: MutableMap<String,Style> = mutableMapOf()
-            styles[n.symbol.clone()] = Style(0,true,false,false,false)
+            styles[n.symbol.clone()] = Style(0,true,false,'\0',false)
             println("  Amount:       "+display(styles,n.symbol,n.n))
         }
         if (p.cost != "") println("  Cost:         "+p.cost)
@@ -168,10 +168,11 @@ fun showArgs(args: MutableList<String>): Unit {
 
 fun originalPayee(t: Transaction): String {
     if (tagValue(t.note,"Payee") == "") return t.payee.clone()
-    var title = before(after(t.header," "),";").trim()
+    var title = rest(t.header,journalToken(t.header).byteLength()).trim()
     if (title.startsWith("*") || title.startsWith("!")) title = rest(title,1).trim()
     if (title.startsWith("(")) title = after(title,")").trim()
-    return title
+    val at = headerSeparator(title)
+    return if (at < 0) title else cut(title,0,at).trim()
 }
 
 fun historyMatch(t: Transaction, pattern: Regex): Boolean {
@@ -182,7 +183,7 @@ fun historyEntry(e: Entry, pattern: Regex): Boolean = historyMatch(e.transaction
 fun relation(e: Entry, line: DraftLine): DraftAccount = related(e.posts,line.account,line.source)
 fun copyEntryLines(e: Entry, styles: MutableMap<String,Style>, o: Options): MutableList<String> =
     copyLines(e.transaction,e.posts,styles,o)
-fun entryTitle(d: Draft, e: Entry): String = draftTitle(d,e.transaction)
+fun entryTitle(d: Draft, e: Entry, o: Options): String = draftTitle(d,e.transaction,o)
 
 // Ledger ranks contiguous hits ahead of ordered and scattered matches.
 // Repeated characters resume at the next available occurrence. Fall back
@@ -351,7 +352,8 @@ fun draftLine(account: String, raw: String, note: String): String {
     var line = "    "+account
     if (raw != "") {
         val size = before(before(before(raw," @")," (@")," =").toCharArray().size
-        val pad = 52-(if (size > 12) 12 else size)-line.toCharArray().size
+        val limit = if (raw.startsWith("= ")) 11 else 12
+        val pad = 52-(if (size > limit) limit else size)-line.toCharArray().size
         line = line+spaces(if (pad < 2) 2 else pad)+raw
     }
     if (note != "") line = line+"  ; "+note
@@ -373,14 +375,11 @@ fun copyLines(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<St
     return lines
 }
 
-fun draftTitle(d: Draft, t: Transaction): String {
+fun draftTitle(d: Draft, t: Transaction, o: Options): String {
     val label = if (d.label == "") t.code.clone() else d.label.clone()
     var title = d.day+" "+codeText(label)+originalPayee(t)
     if (d.note != "") title = title+"  ;"+d.note
-    else if (t.note != "" && !t.note.startsWith("UUID:")) {
-        if (t.header.contains(";")) title = title+"  ;"+after(t.header,";")
-        else title = title+"\n    ; "+replaceText(t.note,"\n","\n    ; ")
-    }
+    else if (!t.note.startsWith("UUID:")) title = title+printedHeaderNote(t,o)
     return title
 }
 
@@ -392,7 +391,7 @@ fun draftStock(entries: MutableList<Entry>, o: Options): Inventory {
     return stock
 }
 
-fun draft(inout book: Book, o: Options, inout stock: Inventory): Unit {
+fun draft(inout book: Book, inout o: Options, inout stock: Inventory): Unit {
     // A script can set a session option without inserting a transaction.
     if (o.command == "xact" && !o.flags.contains("draft")) return
     val args = split(o.opt("draft"),"\0")
@@ -408,12 +407,12 @@ fun draft(inout book: Book, o: Options, inout stock: Inventory): Unit {
     val defaultUnit = get(book.names,"default-commodity")
     var lines = if (d.posts.size == 0) copyEntryLines(book.entries[index],book.styles,o) else draftLines(d.posts,book.entries,index,book.styles,defaultUnit)
     val note = if (d.note == "") "" else "  ;"+d.note
-    val title = if (index < 0) d.day+" "+codeText(d.label)+d.payee+note else entryTitle(d,book.entries[index])
+    val title = if (index < 0) d.day+" "+codeText(d.label)+d.payee+note else entryTitle(d,book.entries[index],o)
     // A script books each draft exactly once. Reuse the journal's balancing
     // and lot splitting before printing or looking up a later draft.
     if (matching(o) || o.has("script-line")) {
         val copied = if (d.posts.size == 0) index else -1
-        lines = bookDraft(&book,o,defaultUnit,title,lines,copied,&stock)
+        lines = bookDraft(&book,&o,defaultUnit,title,lines,copied,&stock)
     }
     println(title)
     for (line in lines) { println(line) }
@@ -444,20 +443,28 @@ fun copiedDraft(e: Entry, styles: MutableMap<String,Style>, o: Options): Mutable
     return posts
 }
 
-fun bookDraft(inout book: Book, o: Options, defaultUnit: String, title: String,
+fun bookDraft(inout book: Book, inout o: Options, defaultUnit: String, title: String,
               lines: MutableList<String>, copied: Int, inout stock: Inventory): MutableList<String> {
-    val t = header(title,book.entries.size,"",lines,book.names,o)
+    // A printed continuation belongs to the header, not the first posting.
+    var inlineAt = -1
+    var notes: MutableList<String> = mutableListOf()
+    if (title.contains("\n")) {
+        for (part in after(title,"\n").lines()) { notes.add(part.trim()) }
+    }
+    val t = header(before(title,"\n"),book.entries.size,"",notes,book.names,o,&inlineAt)
     var history: MutableList<Prior> = mutableListOf()
     var issue = ""
     borrow val names = book.names
     borrow val conversions = book.conversions
+    var pool = lotPool()
     var posts = if (copied >= 0) copiedDraft(book.entries[copied],book.styles,o)
-                else transaction(t,lines,defaultUnit,o.has("--decimal-comma"),0,names,o,conversions,
-                                 &history,&book.styles,&issue,stock)
+                else transaction(t,lines,defaultUnit,o.has("--decimal-comma"),0,names,&o,conversions,
+                                 &history,&book.styles,&issue,stock,&pool)
     if (matching(o) && !hasExchange(posts)) posts = matchSales(t,posts,stock,o)
     if (issue != "") die(issue)
     val printed = copyLines(t,posts,book.styles,o)
     stock.commit(t,posts,o)
+    headerNote(t,inlineAt,notes,"",true,&o.parentNotes)
     book.entries.add(Entry(t,posts))
     return printed
 }

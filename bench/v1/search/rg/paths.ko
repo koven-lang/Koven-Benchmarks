@@ -68,8 +68,7 @@ class Filters(val globs: MutableList<Rule>, val positive: Boolean, val maxSize: 
 fun filters(o: Config): Filters {
     var globs: MutableList<Rule> = mutableListOf()
     var include = false
-    borrow val fieldsglobs = o.globs
-    for (s in fieldsglobs) {
+    for (s in o.globs) {
         if (!s.startsWith("!")) include = true
         globs.add(rule(s,true,o.has("glob-case-insensitive")))
     }
@@ -78,7 +77,9 @@ fun filters(o: Config): Filters {
 
 fun wanted(o: Config, f: Filters, name: String, path: String, logical: String, directory: Boolean, rules: MutableList<Rule>): Boolean {
     var keep = !f.positive || directory
-    if (!o.has("hidden") && name.startsWith(".")) keep = false
+    // An explicit positive type can select a dot file. It cannot open
+    // a hidden directory or override an ignore rule.
+    if (!o.has("hidden") && name.startsWith(".") && (directory || f.types.defaultInclude)) keep = false
     var priority = -1
     for (r in rules) {
         if (r.priority >= priority && applies(r,name,logical,directory)) {
@@ -86,11 +87,15 @@ fun wanted(o: Config, f: Filters, name: String, path: String, logical: String, d
             priority = r.priority
         }
     }
-    borrow val fieldsglobs = f.globs
-    for (r in fieldsglobs) {
-        if (applies(r,name,path,directory)) keep = r.include
+    // The last matching command-line glob takes precedence over types.
+    var matchedGlob = false
+    for (r in f.globs) {
+        if (applies(r,name,path,directory)) {
+            keep = r.include
+            matchedGlob = true
+        }
     }
-    return keep && (directory || typed(name,f.types))
+    return keep && (directory || matchedGlob || typed(name,f.types))
 }
 
 fun walk(o: Config, f: Filters, path: String, prefix: String, entries: Array<DirectoryEntry>,
@@ -115,18 +120,23 @@ fun walk(o: Config, f: Filters, path: String, prefix: String, entries: Array<Dir
         if (link && !o.has("follow")) continue
         if (!folder && !link && entry.kind != DirectoryEntryKind.File) continue
         val location = join(logical,name)
-        if (!wanted(o,f,name,full,location,folder,rules)) continue
+        // A followed link can be either kind. Skip it without listing
+        // the target if neither choice passes the filters.
+        val asDir = (folder || link) && wanted(o,f,name,full,location,true,rules)
+        val asFile = !folder && wanted(o,f,name,full,location,false,rules)
+        if (!asDir && !asFile) continue
         if (folder || link) {
             val next = Directory.list(full,100000)
             when (next) {
                 is Ok -> {
+                    if (!asDir) continue
                     if (link && o.has("host-plan")) output(full + "\0dir\0")
                     if (link && occurs(directoryKey(full,next.success,o),chain)) {
                         files.add(Source(full.clone(),false,"directory loop or indistinguishable ancestor"))
                     } else walk(o,f,full,full + "/",next.success,location,git,level+1,&rules,&files,&chain)
                 }
                 is Err -> {
-                    if (link) {
+                    if (link && asFile) {
                         files.add(Source(full.clone(),false,fileError(full)))
                     }
                 }
@@ -153,12 +163,10 @@ fun collect(o: Config): Targets {
     var rules: MutableList<Rule> = mutableListOf()
     val f = filters(o)
     if (!o.has("no-ignore-files")) {
-        borrow val fieldsignores = o.ignores
-        for (path in fieldsignores) { loadIgnore(path,o.get("host-cwd",""),o.has("ignore-file-case-insensitive"),0,&rules) }
+        for (path in o.ignores) { loadIgnore(path,o.get("host-cwd",""),o.has("ignore-file-case-insensitive"),0,&rules) }
     }
     var recursive = false
-    borrow val fieldspaths = o.paths
-    for (path in fieldspaths) {
+    for (path in o.paths) {
         if (path == "-") {
             files.add(Source("-",true,""))
             continue

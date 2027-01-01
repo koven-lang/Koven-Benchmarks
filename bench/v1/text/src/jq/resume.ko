@@ -1,0 +1,193 @@
+package jq
+import koven.text.*
+
+// Every value parameter can suspend its producer until the body finishes.
+// Keep those continuations off the native stack, even for wide calls.
+enum class Task {
+    Generate(id: Int, x: Int, env: Int, next: Int),
+    Value(v: Int, next: Int),
+    Cross(next: Int),
+    Stop(next: Int),
+    Pop(source: Int),
+    Catch(handler: Int, env: Int, next: Int),
+    Label(label: Int),
+    Restore(pending: Pending),
+    Range(start: Double, end: Double, delta: Double, count: Int, next: Int),
+    Inputs(next: Int),
+    Repeat(id: Int, x: Int, env: Int, next: Int),
+    TracePath(step: Trace, next: Int),
+    CatchPath(step: Trace, next: Int),
+    Alternative(id: Int, value: Int, next: Int, pos: Int),
+    EndPattern(start: Int),
+    EndText(start: Int)
+}
+
+fun schedule(inout out: Emission, id: Int, x: Int, env: Int, next: Int): Unit {
+    out.work.add(Task.Generate(id,x,env,next))
+}
+
+fun receive(inout out: Emission, r: Receiver): Unit {
+    out.pending.add(r)
+    out.work.add(Task.Pop(r.source))
+}
+
+fun deferError(inout p: Pool, inout out: Emission): Unit {
+    if (halted(p)) out.work.add(Task.Restore(suspendPending(&p)))
+}
+
+// Discard a failed array without losing earlier emissions. On success
+// replace its private suffix with one value for the downstream receiver.
+fun finishArray(inout p: Pool, inout out: Emission, r: Receiver, active: Boolean): Unit {
+    var data = empty()
+    var i = r.source
+    while (active && i < out.values.size) {
+        data.add(out.values[i])
+        i = i+1
+    }
+    while (out.values.size > r.source) {
+        val removed = out.values.removeLast()
+    }
+    if (active) out.work.add(Task.Value(p.array(data),r.next))
+}
+
+// Pop and exception actions still run when a consumer cancels its source.
+// In particular, an inner first must not clear an outer first's stop.
+fun generate(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, next: Int,
+             inout out: Emission): Unit {
+    schedule(&out,id,x,env,next)
+    resume(t,&p,&out)
+}
+
+fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
+    if (p.depth >= 512) unsupported("generator limit")
+    p.depth = p.depth+1
+    // An ordinary generator can be nested without an outer path (as in
+    // --run-tests). Only inherit actual outstanding path receivers.
+    val parentTrace = p.tracing
+    while (out.work.size > 0) {
+        p.tracing = parentTrace || out.traces.size > 0
+        val job = out.work.removeLast()
+        val active = !finished(p,out)
+        when (job) {
+            is Task.Generate -> if (active && job.id >= 0 && job.x >= 0) {
+                if (p.steps >= 2000000) unsupported("generator limit")
+                p.steps = p.steps+1
+                produce(t,job.id,t[job.id],&p,job.x,job.env,job.next,&out)
+            }
+            is Task.TracePath -> if (active && job.step.id >= 0 && job.step.x >= 0) {
+                if (p.steps >= 2000000) unsupported("path evaluation limit")
+                p.steps = p.steps+1
+                traceNode(t,&p,job.step,job.next,&out)
+            }
+            is Task.Value -> if (active) deliver(t,&p,job.v,job.next,&out)
+            is Task.Cross -> if (p.error >= 0 && (out.failed < 0 || out.failed > job.next)) out.failed = job.next
+            is Task.Stop -> if (active) out.stopped = job.next
+            is Task.Pop -> {
+                val r = out.pending.removeLast()
+                if (r.node == -7) finishArray(&p,&out,r,active)
+                if (r.node == -6) {
+                    val frame = out.arguments.removeLast()
+                }
+                if (r.node == -11) {
+                    val path = out.traces.removeLast()
+                    if (active && r.secondOperand) pathResult(t,&p,path,r.env,r.next,&out)
+                    else if (active && r.env == 0)
+                        out.work.add(Task.TracePath(Trace(right(t,path.id),path.x,path.env,path.prefix,path.near,path.expected),r.next))
+                }
+                if (r.node == -13 || r.node == -10 || r.node == -3 || (r.node == -4 && !r.secondOperand)) {
+                    val frame = out.traces.removeLast()
+                }
+                if (r.node >= 0) {
+                    val k = kindAt(t,r.node)
+                    // Only a bounded call swallows its own stop. IN propagates
+                    // a match all the way through both of its producers.
+                    if (k == "call" && out.stopped == out.pending.size) out.stopped = -1
+                    if (active && k == "reduce" && !r.secondOperand)
+                        out.work.add(Task.Value(r.source,r.next))
+                    if (k == "op" && nameAt(t,r.node) == "|=")
+                        finishModify(&p,&out,r,job.source,active)
+                    else if (active && k == "op" && r.secondOperand && precedence(nameAt(t,r.node)) == 5)
+                        out.work.add(Task.Value(r.source,r.next))
+                    if (k == "call" && !r.secondOperand && nameAt(t,r.node) == "INDEX")
+                        finishIndex(&p,&out,r,active)
+                    if (k == "array") finishArray(&p,&out,r,active)
+                    if (k == "object") {
+                        val frame = out.fields.removeLast()
+                    }
+                    if (k == "call" && !r.secondOperand && !finished(p,out)) {
+                        val name = nameAt(t,r.node)
+                        if (quantifier(name) || name == "pick" || (name == "last" && r.source >= 0))
+                            out.work.add(Task.Value(r.source,r.next))
+                    }
+                    if (k == "def") {
+                        val frame = out.parameters.removeLast()
+                    }
+                    if (k == "call" && nameAt(t,r.node) == "range") {
+                        val frame = out.ranges.removeLast()
+                    }
+                    if (active && k == "op" && nameAt(t,r.node) == "//" && r.source == 0)
+                        schedule(&out,right(t,r.node),job.source,r.env,r.next)
+                }
+            }
+            is Task.CatchPath -> {
+                // PATH_END and consumers are outside the inner try.
+                if (p.error >= 0 && p.error != p.untraced && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
+                    val error = p.error
+                    p.error = -1
+                    out.failed = -1
+                    val path = job.step
+                    val handler = right(t,path.id)
+                    if (handler >= 0) out.work.add(Task.TracePath(Trace(handler,error,path.env,path.prefix,path.near,path.expected),job.next))
+                }
+            }
+            is Task.Catch -> {
+                // A condition inside the outstanding trace must not
+                // turn an unsupported location into a parent update.
+                if ((p.error != p.untraced || !p.tracing) && p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
+                    out.failed = -1
+                    val error = p.error
+                    p.error = -1
+                    if (error == p.untraced) p.untraced = -1
+                    schedule(&out,job.handler,error,job.env,job.next)
+                }
+            }
+            is Task.Label -> if (p.special == job.label) p.special = -1
+            is Task.Restore -> if (active) restorePending(&p,job.pending)
+            is Task.Range -> if (active) {
+                val v = job.start
+                if ((job.delta > 0.0 && v < job.end) || (job.delta < 0.0 && v > job.end)) {
+                    if (job.count >= 1000000 || v+job.delta == v) unsupported("range limit")
+                    out.work.add(Task.Range(v+job.delta,job.end,job.delta,job.count+1,job.next))
+                    val item = p.num(v)
+                    deliver(t,&p,item,job.next,&out)
+                }
+            }
+            is Task.Inputs -> if (active) {
+                val item = consume(&p)
+                if (item >= 0) {
+                    out.work.add(Task.Inputs(job.next))
+                    deliver(t,&p,item,job.next,&out)
+                }
+            }
+            is Task.Repeat -> if (active) {
+                out.work.add(Task.Repeat(job.id,job.x,job.env,job.next))
+                schedule(&out,job.id,job.x,job.env,job.next)
+            }
+            is Task.Alternative -> if (retryPattern(t,&p,&out)) {
+                bindBody(t,job.id,&p,job.value,job.next,job.pos,&out)
+            }
+            is Task.EndPattern -> {
+                while (out.patterns.size > job.start) {
+                    val removed = out.patterns.removeLast()
+                }
+            }
+            is Task.EndText -> {
+                while (out.pieces.size > job.start) {
+                    val removed = out.pieces.removeLast()
+                }
+            }
+        }
+    }
+    p.tracing = parentTrace
+    p.depth = p.depth-1
+}

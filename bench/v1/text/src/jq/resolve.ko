@@ -2,6 +2,20 @@ package jq
 import koven.text.*
 import pattern.segment
 
+// A $parameter keeps the original lexical filter as well as its value.
+fun parameterFilter(param: String): String {
+    val chars = param.toCharArray()
+    return signature(segment(chars,1,chars.size),0)
+}
+
+fun declareParameter(t: MutableList<Node>, id: Int, inout names: MutableList<String>): Unit {
+    if (kindAt(t,id) == "call") names.add(signature(nameAt(t,id),0))
+    else {
+        declarations(t,id,&names)
+        if (kindAt(t,id) == "var") names.add(parameterFilter(nameAt(t,id)))
+    }
+}
+
 // Collect the union of names bound by alternative destructuring patterns.
 // A name that only occurs in an unselected branch still has the value null.
 fun declarations(t: MutableList<Node>, id: Int, inout names: MutableList<String>): Unit {
@@ -27,7 +41,26 @@ fun discard(inout names: MutableList<String>, size: Int): Unit {
     }
 }
 
-fun resolve(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: MutableList<String>, inout issues: MutableList<Int>): Unit {
+// Object keys are filters, even on a branch that will not execute.
+fun resolveKeys(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: MutableList<String>,
+                inout issues: MutableList<Int>, inout pending: MutableList<Int>): Unit {
+    if (id <= 0) return
+    val k = kindAt(t,id)
+    if (k == "object" || k == "alt") {
+        var i = if (k == "object") 1 else 0
+        while (i < arity(t,id)) {
+            if (k == "object") resolve(t,argAt(t,id,i-1),p,env,&names,&issues,&pending)
+            resolveKeys(t,argAt(t,id,i),p,env,&names,&issues,&pending)
+            i = i+(if (k == "object") 2 else 1)
+        }
+    } else if (k == "array") resolveKeys(t,left(t,id),p,env,&names,&issues,&pending)
+    else if (k == "alias" || k == "op") {
+        resolveKeys(t,left(t,id),p,env,&names,&issues,&pending)
+        resolveKeys(t,right(t,id),p,env,&names,&issues,&pending)
+    }
+}
+
+fun resolve(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: MutableList<String>, inout issues: MutableList<Int>, inout pending: MutableList<Int>): Unit {
     if (id <= 0 || issues.size > 0) return
     val n = kindAt(t,id)
     if (n == "var") {
@@ -41,69 +74,84 @@ fun resolve(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: Mutab
     if (n == "call") {
         val name = nameAt(t,id)
         val key = signature(name,arity(t,id))
-        if (!supported(name,arity(t,id)) && indexOf(names,key) < 0 && p.lookup(env,key) < 0) {
-            issues.add(id)
-            return
+        if (indexOf(names,key) < 0) {
+            var slot = p.lookup(env,key)
+            if (slot >= 0) {
+                if (p.value(slot) == -3) slot = p.closure(slot)
+                if (!seenDef(pending,slot)) pending.add(slot)
+            } else if (!supported(name,arity(t,id))) {
+                issues.add(id)
+                return
+            }
         }
     }
     val a = left(t,id)
     val b = right(t,id)
     val c = t[id].c
     val saved = names.size
-    if (n == "use") {
-        if (kindAt(t,a) == "data") {
-            val alias = nameAt(t,id)
-            val chars = alias.toCharArray()
-            names.add(alias+"::"+segment(chars,1,chars.size))
-            names.add(alias)
-        } else {
-            resolve(t,a,p,env,&names,&issues)
-            val alias = nameAt(t,id)
-            var next = a
-            while (kindAt(t,next) == "use") { next = right(t,next) }
-            while (kindAt(t,next) == "def") {
-                val key = signature(nameAt(t,next),arity(t,next))
-                names.add(if (alias == "") key.clone() else alias+"::"+key)
-                next = right(t,next)
+    if (n == "def") {
+        var code = id
+        while (kindAt(t,code) == "def" && issues.size == 0) {
+            names.add(signature(nameAt(t,code),arity(t,code)))
+            // Each body sees its own parameters. Only the function survives
+            // into the next definition, including overloads and shadowing.
+            val scope = names.size
+            var j = 0
+            while (j < arity(t,code)) {
+                declareParameter(t,argAt(t,code,j),&names)
+                j = j+1
             }
+            resolve(t,left(t,code),p,env,&names,&issues,&pending)
+            discard(&names,scope)
+            code = right(t,code)
         }
-        resolve(t,b,p,env,&names,&issues)
-    } else if (n == "def") {
-        names.add(signature(nameAt(t,id),arity(t,id)))
-        var j = 0
-        while (j < arity(t,id)) {
-            val param = argAt(t,id,j)
-            if (kindAt(t,param) == "call") names.add(signature(nameAt(t,param),0))
-            else declarations(t,param,&names)
-            j = j+1
-        }
-        resolve(t,a,p,env,&names,&issues)
-        discard(&names,saved+1)
-        resolve(t,b,p,env,&names,&issues)
+        resolve(t,code,p,env,&names,&issues,&pending)
     } else {
-        resolve(t,a,p,env,&names,&issues)
+        resolve(t,a,p,env,&names,&issues,&pending)
         var i = 0
         if (n == "reduce" || n == "foreach") {
             // The accumulator is initialized in the enclosing scope.
-            resolve(t,argAt(t,id,0),p,env,&names,&issues)
+            resolve(t,argAt(t,id,0),p,env,&names,&issues,&pending)
             i = 1
-            declarations(t,b,&names)
-        } else if (n == "bind") declarations(t,b,&names)
-        else resolve(t,b,p,env,&names,&issues)
-        resolve(t,c,p,env,&names,&issues)
+        }
+        if (n == "bind" || n == "reduce" || n == "foreach") {
+            // Only ?// pre-binds the union of names to null (see bindBody).
+            // Ordinary keys resolve before any variables in their pattern.
+            val alternative = kindAt(t,b) == "alt"
+            if (alternative) declarations(t,b,&names)
+            resolveKeys(t,b,p,env,&names,&issues,&pending)
+            if (!alternative) declarations(t,b,&names)
+        } else resolve(t,b,p,env,&names,&issues,&pending)
+        resolve(t,c,p,env,&names,&issues,&pending)
         while (i < arity(t,id)) {
-            resolve(t,argAt(t,id,i),p,env,&names,&issues)
+            resolve(t,argAt(t,id,i),p,env,&names,&issues,&pending)
             i = i+1
         }
     }
     discard(&names,saved)
 }
 
-fun checkUnit(q: Parser, id: Int, p: Pool, env: Int): String {
+fun checkUnit(q: Parser, filter: Filter, p: Pool): String {
     if (q.issue != "") return q.issue.clone()
     var names: MutableList<String> = mutableListOf()
     var issues: MutableList<Int> = mutableListOf()
-    resolve(q.nodes,id,p,env,&names,&issues)
+    // prepare already bound imports and leading definitions. Follow calls
+    // once per closure, in the defining scope, without evaluating the body.
+    var pending = empty()
+    resolve(q.nodes,filter.code,p,filter.env,&names,&issues,&pending)
+    var next = 0
+    while (next < pending.size && issues.size == 0) {
+        val slot = pending[next]
+        val code = p.function(slot)
+        names.clear()
+        var j = 0
+        while (j < arity(q.nodes,code)) {
+            declareParameter(q.nodes,argAt(q.nodes,code,j),&names)
+            j = j+1
+        }
+        resolve(q.nodes,left(q.nodes,code),p,slot,&names,&issues,&pending)
+        next = next+1
+    }
     if (issues.size == 0) return ""
     val bad = issues[0]
     val offset = q.nodes[bad].offset

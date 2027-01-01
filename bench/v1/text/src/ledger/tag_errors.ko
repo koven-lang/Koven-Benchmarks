@@ -1,0 +1,64 @@
+package ledger
+import koven.text.*
+
+// The limit is evaluated first, but its error includes the account query.
+fun selectionText(filters: MutableList<Filter>): String {
+    var stack: MutableList<String> = mutableListOf()
+    val names = arrayOf("account","payee","note","meta","code")
+    for (f in filters) {
+        if (f.section != 0) continue
+        val op = f.selector
+        if (op < 0) {
+            val rhs = stack.removeLast()
+            if (op == -3) stack.add("(! "+rhs+")")
+            else {
+                val lhs = stack.removeLast()
+                stack.add("("+lhs+(if (op == -1) " | " else " & ")+rhs+")")
+            }
+        } else if (op == 5) stack.add(renderBody(f.source,0,false))
+        else stack.add("("+names[op]+" =~ /"+f.source+"/)")
+    }
+    return if (stack.size == 0) "" else stack.removeLast()
+}
+
+fun tagExpression(raw: String): Boolean =
+    raw.contains("tag(") || raw.contains("meta(") || raw.contains("tagged(")
+
+fun reportValue(source: String, o: Options, limit: Boolean, inout env: MutableMap<String,Value>): Value {
+    if (tagExpression(source)) {
+        env["\0tag-root"] = text(source)
+        env["\0path"] = text("")
+        if (limit && o.filters.size > 0) env["\0tag-filter"] = text(selectionText(o.filters))
+    }
+    return evalExpression(source,&env,0)
+}
+
+fun tagProblem(raw: String, env: MutableMap<String,Value>): Unit {
+    val root = if (env.contains("\0tag-root")) resolve(env,"\0tag-root").text.clone() else raw.clone()
+    val path = if (env.contains("\0path")) resolve(env,"\0path").text.clone() else ""
+    val node = showNode(root,0,path,false)
+    val query = if (env.contains("\0tag-filter")) resolve(env,"\0tag-filter").text.clone() else ""
+    val line = if (query == "") node.clone() else "("+node+" & "+query+")"
+    val start = before(line,"\0")
+    val tail = after(line,"\0")
+    val marked = before(tail,"\0")
+    evalErrorHeader(start+marked+after(tail,"\0"),marked.byteLength(),start.byteLength())
+}
+
+fun tagFailure(name: String, raw: String, args: MutableList<Value>, env: MutableMap<String,Value>, reason: String): Nothing {
+    tagProblem(raw,env)
+    var frames: MutableMap<String,Value> = mutableMapOf()
+    frames["\0frames"] = text("")
+    val _ = pushEvalCall(name,args,&frames)
+    evalFrames(frames)
+    if (env.contains("\0row-context")) reportEvalError(resolve(env,"\0row-context").text)
+    die(reason)
+}
+
+fun validateTag(name: String, raw: String, args: MutableList<Value>, env: MutableMap<String,Value>): Unit {
+    if (args.size == 0) tagFailure(name,raw,args,env,"Too few arguments to function")
+    if (args.size == 1 && args[0].kind != 2 && args[0].kind != 5)
+        tagFailure(name,raw,args,env,"Expected string or mask for argument 1, but received "+typeLabel(args[0]))
+    if (args.size == 2 && (args[0].kind != 5 || args[1].kind != 5))
+        tagFailure(name,raw,args,env,"Expected masks for arguments 1 and 2, but received "+typeLabel(args[0])+" and "+typeLabel(args[1]))
+}

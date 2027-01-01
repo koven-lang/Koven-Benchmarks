@@ -1,5 +1,6 @@
 """Compare jq 1.7.1 membership results, cancellation and unread input."""
 from pathlib import Path
+import subprocess
 import sys
 
 from jq_raw_checks import invoke
@@ -199,7 +200,64 @@ def check(candidate, reference, group, size):
     return failures
 
 
+def open_pipe(app, expr, data):
+    with subprocess.Popen([app, '-nc', expr], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            p.stdin.write(data)
+            p.stdin.flush()
+            # communicate() would close the writer and mask a read to EOF.
+            p.wait(timeout=3)
+            out, err = p.communicate(timeout=3)
+            return p.returncode, out, err
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+
+
+def bounded_stdin(candidate, reference):
+    source = 'inputs as $x ?// $y | [$x,$y]'
+    cases = [(wrapper.replace('@', source), b'"a"\n') for wrapper in (
+        'first(nth(0; @))', 'limit(1; nth(0; @))', 'first(@)', 'nth(0; @)',
+        'try (first(@) | if .[0] then error("oops") else . end) catch .',
+    )]
+    cases.extend([
+        ('input', b'1 [\n'),
+        ('input,input', b'1 2\n'),
+        ('limit(2;inputs)', b'[1,\n2] [3,\n4]\n'),
+        ('input,input_line_number', b'""'.rjust(4095)),
+        ('input,input_line_number', b'1'.rjust(4095)+b'0\n'),
+        ('input,input', b'1\n[2,\n]\n'),
+        # Only the leading BOM can be dropped, including at block boundaries.
+        ('input|length', b'\xef\xbb\xbf'*2 + b'0'*4089 + b'\n'),
+    ])
+    # A full block without LF can be truncated before a BOM or
+    # between its bytes. Only the first logical BOM may be removed.
+    bom = b'\xef\xbb\xbf'
+    for n in range(4):
+        cases.append(('input', (bom[:n] + b'\0').ljust(4095) + bom[n:] + b'3\n'))
+    for expr, data in cases:
+        want = open_pipe(reference, expr, data)
+        got = open_pipe(candidate, expr, data)
+        if got != want:
+            raise ValueError((expr, len(data), want, got))
+    print('jq bounded stdin', len(cases), '/', len(cases))
+    # Replaying a whole unfinished array on each fgets block times out
+    # before reaching the closing bracket. Use the normal invocation budget.
+    large = b'[' + b'0,'*131072 + b'1]\n'
+    for app in (reference, candidate):
+        # EOF on the descriptor can still leave several buffered roots.
+        tail = invoke(app, ['-nc', '[inputs]'], b'1 2\n3 4')
+        if tail != (0, b'[1,2,3,4]\n', b''):
+            raise ValueError((app, 'buffered roots', tail))
+        result = invoke(app, ['-nc', 'input|length'], large)
+        if result != (0, b'131073\n', b''):
+            raise ValueError((app, 'multi-block array', result))
+
+
 if __name__ == '__main__':
     candidate, reference = (Path(arg).resolve() for arg in sys.argv[1:])
+    bounded_stdin(candidate, reference)
     groups = ((membership, 94), (parameters, 50), (limits, 40), (scopes, 18), (generators, 44), (ordinary, 24))
     sys.exit(int(bool(sum(check(candidate, reference, group, size) for group, size in groups))))

@@ -56,6 +56,12 @@ def commands():
     # Repeated stdin operands affect width even when all but the first are at EOF.
     for flags in (["-c"], ["-cc"], ["-l"], ["-lw"], ["--total=always"], ["--total=never"]):
         yield "regular-stdin", [*flags, "-", "-"], b"x"*500000
+    # The full path can fail inside a symlink. No visible prefix tells
+    # us whether the lookup failed at a regular file or a missing name.
+    for name in ("bad-parent", "absent", "bad-parent/child", "loop", "long-link"):
+        for args in ([name], ["-c", name], ["-lw", "wide", name], ["--files0-from=" + name]):
+            yield "links", args, data
+
     # Same data as a pipe above. GNU prints different column widths.
     for size in (499999, 10000000):
         for last in ("-", "a"):
@@ -85,28 +91,37 @@ def check(ref, app, out):
         for name, contents in files.items():
             (cwd/name).write_bytes(contents)
         (cwd/"dir/nested").mkdir(parents=True)
+        for name, target in (("bad-parent", "a/file"), ("absent", "missing/file"),
+                             ("loop", "loop"), ("long-link", "x" * 256)):
+            (cwd/name).symlink_to(target)
         for group, args, data in commands():
             regular = group == "regular-stdin"
             hint = ["--regular-stdin"] if regular else []
             reference = run(ref, args, data, cwd, regular, [])
-            # Without metadata Koven sizes stdin as a pipe. Accept only that
-            # exact GNU output or full parity, never an arbitrary direct failure.
-            pipe = run(ref, args, data, cwd, False, []) if regular else reference
             direct = run(app, args, data, cwd, regular, [])
             candidate = run(app, args, data, cwd, regular, hint) if hint else direct
-            if reference[0] not in (0, 1) or pipe[0] != reference[0] or pipe[2] != reference[2]:
+            if reference[0] not in (0, 1):
                 raise ValueError((group, args, reference))
             rows.append(dict(group=group, args=args, hint=hint, stdin=sha256(data).hexdigest(), reference=reference,
                              direct=direct, candidate=candidate, match=reference == candidate,
-                             direct_ok=direct in (reference, pipe)))
+                             direct_ok=direct == reference))
     out.write_text(json.dumps(rows, ensure_ascii=False, indent=2)+"\n")
     bad = [r for r in rows if not r["match"] or not r["direct_ok"]]
     print(Counter(r["group"] for r in rows), "total", len(rows), "unexpected", len(bad))
     print("without hints", sum(r["direct"] == r["reference"] for r in rows), "/", len(rows))
     keys = {(tuple(r["args"]), r["stdin"], tuple(r["hint"])) for r in rows}
-    if bad or len(rows) != 244 or len(keys) != len(rows):
+    if bad or len(rows) != 264 or len(keys) != len(rows):
         raise ValueError("wc command differences or duplicate inputs")
 
 
 if __name__ == "__main__":
-    check(*(Path(p).resolve() for p in sys.argv[1:]))
+    # Homebrew names the executable gwc. GNU diagnostics on macOS can
+    # follow the executable name even when argv[0] is explicitly set to wc.
+    ref, app, report = (Path(p).absolute() for p in sys.argv[1:])
+    if ref.name == "wc":
+        check(ref, app, report)
+    else:
+        with TemporaryDirectory() as tmp:
+            link = Path(tmp)/"wc"
+            link.symlink_to(ref)
+            check(link, app, report)

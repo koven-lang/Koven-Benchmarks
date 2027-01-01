@@ -70,7 +70,6 @@ def signature(result):
 
 def check(candidate, reference, timed, output):
     rows = {}
-    clean = {}
     for i, (name, flags, data, idx, reason) in enumerate(cases()):
         for dest in ("stdout", "new", "existing"):
             args = reference, flags, data, idx, dest
@@ -80,18 +79,11 @@ def check(candidate, reference, timed, output):
             direct = invoke(candidate, *args)
             got = invoke(timed, *args, adapted=True) if name in ("stale","fresh") else direct
             key = f"{i}/{name}/{dest}"
-            if got != want or (name != "stale" and direct != want):
+            if got != want or direct != want:
                 raise ValueError((key, want, direct, got))
-            if name == "fresh":
-                clean[dest] = want
             rows[key] = dict(direct=signature(direct), reference=signature(want),
                              adapted=signature(got) if idx in ("stale", "fresh") else None,
                              match=direct == want)
-    # Without host timestamps, a stale but otherwise valid index is
-    # indistinguishable from a fresh one. Do not mask other failures.
-    for key, row in rows.items():
-        if not row["match"] and row["direct"] != signature(clean[key.split("/")[-1]]):
-            raise ValueError(("unexpected stale-index result", key))
     if len(rows) != 51:
         raise ValueError("incomplete frequency error inventory")
     output.write_text(json.dumps(rows, sort_keys=True, indent=2)+"\n")

@@ -34,11 +34,17 @@ fun place(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: Mutable
         val x = eval(t,left(t,id),&vm,&store)
         return Place("",true,numberOf(vm,x))
     }
-    problem("expected lvalue")
+    runtimeError(vm,"expected lvalue")
 }
 
-fun get(vm: Machine, store: MutableMap<String,Value>, loc: Place): Value {
-    if (loc.field) return vm.field(asInt(loc.index))
+fun fieldValue(inout vm: Machine, inout store: MutableMap<String,Value>, index: Int): Value {
+    if (index != 0) ensureFields(&vm,&store)
+    return vm.field(index)
+}
+
+fun get(inout vm: Machine, inout store: MutableMap<String,Value>, loc: Place): Value {
+    if (loc.field) return fieldValue(&vm,&store,asInt(loc.index))
+    if (loc.key == "NF") ensureFields(&vm,&store)
     return global(store,loc.key)
 }
 
@@ -79,9 +85,9 @@ fun choice(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: Mutabl
 fun eval(t: MutableList<Node>, id: Int, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
     if (id == 0 || vm.flow != "") return nil()
     vm.charge()
-    if (vm.depth >= 96) unsupported("expression stack limit")
+    if (vm.depth >= 96) runtimeUnsupported(vm,"expression stack limit")
     vm.depth = vm.depth+1
-    val result = evaluate(t,id,t[id],&vm,&store)
+    val result = evaluate(t,t[id],&vm,&store)
     vm.depth = vm.depth-1
     return result
 }
@@ -97,40 +103,45 @@ fun change(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutabl
     val other = if (n.kind == "assign") eval(t,n.b,&vm,&store) else integer(1)
     val target = place(t,n.a,&vm,&store)
     if (vm.flow != "") return nil()
-    val old = get(vm,store,target)
+    val old = get(&vm,&store,target)
     val a = numberOf(vm,old)
     val b = numberOf(vm,other)
     val op = n.name.toCharArray()[0].toString()
-    val value = num(arithmetic(op,a,b))
+    val value = num(arithmetic(vm,op,a,b))
     put(&vm,&store,target,value)
     return if (n.kind == "post") num(a) else value
 }
 
-fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
+fun evaluate(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
     val k = n.kind.clone()
     if (k == "number") return num(numericText(n.name,true).value)
     if (k == "string") return vm.str(n.name.clone())
     if (k == "var") {
         val key = slot(store,vm.frame,n.name)
+        if (key == "NF") ensureFields(&vm,&store)
         return global(store,key)
     }
     if (k == "index") {
-        val target = place(t,id,&vm,&store)
+        val array = arrayId(&vm,&store,n.name)
+        val key = indexKey(array,subscript(t,n,&vm,&store))
         if (vm.flow != "") return nil()
-        val key = target.key.clone()
-        if (!store.contains(key)) store[key] = nil()
-        return get(vm,store,target)
+        val x = store[key]
+        if (x != null) return x
+        store[key] = nil()
+        return nil()
     }
     if (k == "field" || k == "named") {
         val x = eval(t,n.a,&vm,&store)
         if (vm.flow != "") return nil()
         if (k == "named") {
-            if (!store.contains(":header")) problem("no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
-            val column = global(store,":column:"+text(vm,x))
+            val names = global(store,":columns")
+            if (names.tag == 0) runtimeError(vm,"no field names for @; use -H or add \"header\" to INPUTMODE, and use \"getline\" first if in BEGIN")
+            val column = global(store,indexKey(names.id,text(vm,x)))
             if (column.tag == 0) return Value(2,0.0,0)
-            return vm.field(asInt(column.n))
+            return fieldValue(&vm,&store,asInt(column.n))
         }
-        return vm.field(asInt(numberOf(vm,x)))
+        val index = asInt(numberOf(vm,x))
+        return fieldValue(&vm,&store,index)
     }
     if (k == "group") return eval(t,n.a,&vm,&store)
     if (k == "if") {
@@ -180,5 +191,5 @@ fun evaluate(t: MutableList<Node>, id: Int, n: Node, inout vm: Machine, inout st
     }
     if (k == "call") return call(t,n,&vm,&store)
     if (k == "getline") return getline(t,n,&vm,&store)
-    unsupported(k)
+    runtimeUnsupported(vm,k)
 }

@@ -81,7 +81,89 @@ fun shortDate(day: String, format: String): String {
 fun marker(text: String): String = if (text == "") "" else text+" "
 fun codeText(text: String): String = if (text == "") "" else "("+text+") "
 
-fun registerField(k: String, t: Transaction, p: Posting, o: Options, money: String, sum: String): String {
+// Revaluation metadata belongs to tag lookups only, never to the
+// synthetic posting's note, payee or effective date.
+value class RegisterPosition(val count: Int, val quotes: Int)
+
+fun registerBindings(t: Transaction, p: Posting, o: Options, position: RegisterPosition, last: LastRow): MutableMap<String,Value> {
+    var env = bindings(t,p,o)
+    if (o.opt("--format").contains("parent.")) parentFields(t,o,&env)
+    bindCount(position.count,&env)
+    bindSortContext(o,last.context,&env)
+    // Retain the valuation before display rounding for arithmetic.
+    if ((o.has("--market") || o.has("--exchange")) && !quoteSwitch(t,p) && p.units.symbol != p.weight.symbol)
+        env["display_amount"] = valOf(p.weight)
+    if (t.header == "revaluation") {
+        env["\0tags"] = text(last.tags)
+        env["xact_id"] = num(1000000000L)
+        env["account_id"] = num(position.quotes.toLong()*1000000000L)
+    }
+    return env
+}
+
+fun registerText(s: String?, fallback: String): String =
+    if (s == null) fallback.clone() else s.clone()
+
+// Keep amount bound to the posting, and total to the unmodified sum.
+// Display expressions can transform both without changing either source.
+fun bindTextAmount(v: Value, total: Value, shown: Value, inout env: MutableMap<String,Value>): Unit {
+    for (key in arrayOf("amount_expr","display_amount","t")) { env[key.clone()] = dup(v) }
+    for (key in arrayOf("total_expr","display_total","T")) { env[key.clone()] = dup(shown) }
+    env["total"] = dup(total)
+}
+
+// String-valued amounts concatenate in selected order, before display
+// predicates and the transaction window. A null does not seed a total.
+// In particular "0" is visible text, unlike a numeric zero.
+fun renderTextAmount(t: Transaction, p: Posting, o: Options, v: Value, prior: Value, position: RegisterPosition,
+                     inout env: MutableMap<String,Value>, inout window: RegisterWindow, inout last: LastRow): Unit {
+    if ((v.kind != 0 && v.kind != 1 && v.kind != 2) || wantPrices(o) || o.has("--dc") ||
+        o.has("--average") || o.has("--deviation") || o.has("--percent") || o.has("--plot-total") ||
+        o.has("--plot-amount") || o.has("--group-by-cumulative")) unsupported("non-numeric amount")
+    // Recursion detection applies only while evaluating --amount itself.
+    val context = env.remove("\0amount-context") ?: nothing()
+    if (v.kind == 2 && o.has("--invert")) {
+        reportEvalError("While negating "+v.text+":\n"+context.text)
+        die("Cannot negate a string")
+    }
+    if (v.kind == 2 && prior.kind != 0) {
+        if (prior.kind != 1) unsupported("mixed balance and string")
+        reportEvalError("While adding "+v.text+" to "+stringOf(prior)+":\n"+context.text)
+        die("Cannot add a string to an amount")
+    }
+    if (v.kind != 0) {
+        val previous = registerText(window.textTotal,"")
+        window.textTotal = previous+stringOf(v)
+    }
+    if ((!truth(v) && !o.has("--empty")) || t.header == "forecast-hidden" ||
+        !matchFilters(o.filters,t,p,o,1) || !matchFilters(o.filters,t,p,o,2)) return
+    val sum = registerText(window.textTotal,stringOf(prior))
+    val total = if (window.textTotal != null) text(sum) else if (prior.kind == 0) resolve(env,"amount") else dup(prior)
+    bindTextAmount(v,total,total,&env)
+    if (o.has("--display") && !truth(evalExpression(o.opt("--display"),&env,0))) return
+    if (!window.includes(t.id) || onlyRevaluations(o)) return
+    val money = if (v.kind == 1 && v.n == 0L) "0" else stringOf(v)
+    val custom = if (o.has("--total")) evalExpression(o.opt("--total"),&env,0) else text(sum)
+    val shown = if (custom.kind == 1 && custom.n == 0L) "0" else stringOf(custom)
+    val day = postDate(t,p,o)
+    val first = last.transaction != t.id || last.day != day
+    val payee = postPayee(t,p,o)
+    val changed = !first && last.payee != payee
+    window.beginRow()
+    if (o.has("--format")) {
+        printText(formattedTotals(o.opt("--format"),t,p,o,money,shown,"",changed,"",stringOf(custom),v,total,position,last))
+    } else {
+        val title = if (first || changed) payee.clone() else ""
+        val bold = o.has("--bold-if") && truth(evalExpression("should_bold",&env,0))
+        registerColumns(t,p,o,money,shown,shown,first,v.kind == 1 && v.n < 0L,bold,title,"")
+    }
+    last.payee = payee
+    last.transaction = t.id
+    last.day = day
+}
+
+fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, payment: Value, total: Value, position: RegisterPosition, last: LastRow): String {
+    if (last.lookups.contains(k)) return accountProjection(k,get(last.lookups,k))
     if (k == "D" || k == "date") return postDate(t,p,o)
     if (k == "d" || k == "format_date(date)") return shortDate(postDate(t,p,o),o.opt("--date-format"))
     if (k == "P" || k == "payee") return postPayee(t,p,o)
@@ -90,13 +172,25 @@ fun registerField(k: String, t: Transaction, p: Posting, o: Options, money: Stri
         return p.account.clone()
     }
     // A split retains the original posting's note, line and unstripped amount.
+    if (k == "amount" && o.has("--anon") && p.units.n == 0L) return stringOf(valOf(p.units))
     if (k == "amount" && matching(o)) return stringOf(resolve(bindings(t,p,o),"amount"))
     if ((k == "amount" || k == "scrub(amount)") && quoteSwitch(t,p)) {
         return stringOf(resolve(bindings(t,p,o),"amount"))
     }
+    // Raw amount expressions include the lot and retain the commodity of
+    // an explicit zero. The %t column still uses the scrubbed display.
+    if ((k == "amount" || k == "display_amount") && o.has("lot-amount") &&
+        ((p.units.n == 0L && p.units.symbol != "") || inferredLot(p,o) || hasTrade(p.raw) || hasDetails(p.raw))) {
+        if (pricedTime(p,o)) return stringOf(resolve(bindings(t,p,o),"amount"))
+        val lot = postingSymbol(t,p,o,true)
+        val style = registerStyle(p,o)
+        val n = if (p.units.symbol == "s") rounded(p.units.n,style.precision) else p.units.n
+        return stringOf(Value(1,lot,n,style))
+    }
     if ((k == "amount" || k == "display_amount") && p.units.symbol == "s") return stringOf(valOf(p.units))
     if (k == "t" || k == "amount" || k == "display_amount" || k == "scrub(display_amount)" || k == "scrub(amount)") return money.clone()
     if (k == "display_total" && o.has("projection") && sum == "0") return stringOf(Value(1,p.units.symbol.clone(),0L,p.units.style))
+    if (k == "top_amount(total)") return before(sum,"\n").trim()
     if (k == "scrub(total_expr)") return sum.clone()
     if (k.startsWith("justify(") && k.endsWith(")") && k.contains("scrub(total_expr)")) {
         val args = pendingArgs(cut(k,8,k.byteLength()-1))
@@ -114,7 +208,10 @@ fun registerField(k: String, t: Transaction, p: Posting, o: Options, money: Stri
     }
     if (k == "scrub(display_total)" || k == "scrub(T)") return sum.clone()
     if (k == "total_expr" || k == "T" || k == "total" || k == "display_total" || k == "scrubbed_display_total") return sum.clone()
+    if (o.has("--anon") && (k == "note" || k == "code")) return ""
     if (k == "N" || k == "note") {
+        borrow val origin = p.origin
+        if (origin != null && origin.xact > 0 && o.command == "reg") return origin.note.clone()
         val note = memo(t,p)
         return if ((o.has("projection") || (k == "note" && matching(o))) && note != "") " "+note else note.clone()
     }
@@ -129,12 +226,25 @@ fun registerField(k: String, t: Transaction, p: Posting, o: Options, money: Stri
     }
     if (k == "cleared") return if (p.marker == "*") "true" else "false"
     if (k == "pending") return if (p.marker == "!") "true" else "false"
-    if (k == "has_cost") return if (hasTrade(p.raw) || p.raw.contains(" {")) "true" else "false"
-    if (k == "filename") return o.path.clone()
+    if (k == "has_cost") return if (hasTrade(p.raw) || p.raw.contains(" {") || (o.has("lot-amount") && inferredLot(p,o))) "true" else "false"
+    if (k == "filename") return if (o.path == "/dev/stdin") "" else o.path.clone()
     if (k == "%") return "%"
-    var env = bindings(t,p,o)
+    var env = registerBindings(t,p,o,position,last)
+    if (units.size > 0) {
+        for ((symbol,style) in units) {
+            env["\0price-unit"+symbol] = Value(1,"",0L,style)
+        }
+        val price = resolve(env,"lot_price")
+        if (price.kind == 17) env["lot_price"] = styledPrice(price,env)
+    }
     if (o.has("projection") && p.virtual) env["account"] = text(if (p.original.startsWith("[")) "["+p.account+"]" else "("+p.account+")")
-    if (o.has("projection") && !sum.contains("\n")) {
+    if (payment.kind == 17) env["amount"] = dup(payment)
+    if (total.kind == 1 || total.kind == 2) {
+        bindTextAmount(payment,total,text(sum),&env)
+    } else if (total.kind == 17) {
+        env["total"] = dup(total)
+        env["display_total"] = dup(total)
+    } else if (o.has("projection") && !sum.contains("\n")) {
         val value = if (sum == "0") num(0L) else valOf(amount(sum,"",false))
         env["total"] = dup(value)
         env["display_total"] = dup(value)
@@ -142,21 +252,26 @@ fun registerField(k: String, t: Transaction, p: Posting, o: Options, money: Stri
         env["total"] = text(sum)
         env["display_total"] = text(sum)
     }
-    return stringOf(evalExpression(k,&env,0))
+    // Only this field consumes the result as text. Sort keys and -t
+    // still need fixed-scale amounts for ordering and accumulation.
+    env["\0format-amount"] = flagValue(true)
+    return stringOf(reportValue(k,o,false,&env))
 }
 
 // %T reads the scrubbed column. Only an expression such as %(T)
 // requests the complete lot balance, regardless of the column width.
 fun fullTotal(field: Field, a: Array<Char>): Boolean =
-    field.key == "total_expr" || field.key == "display_total" || (field.key == "T" && a[field.end-1] != 'T')
+    field.key == "total" || field.key == "total_expr" || field.key == "display_total" || (field.key == "T" && a[field.end-1] != 'T')
 
-fun readsDisplayTotal(fmt: String): Boolean {
+fun readsLotField(fmt: String, amount: Boolean): Boolean {
     val a = fmt.toCharArray()
     var i = 0
     while (i+1 < a.size) {
         if (a[i] == '%') {
             val field = spec(a,i+1)
-            if (fullTotal(field,a)) return true
+            if (amount) {
+                if (field.key == "amount" || field.key == "display_amount") return true
+            } else if (fullTotal(field,a)) return true
             i = field.end
         } else if (a[i] == '\\') i = i+2
         else i = i+1
@@ -165,10 +280,11 @@ fun readsDisplayTotal(fmt: String): Boolean {
 }
 
 fun formatted(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String): String =
-    formattedTotals(fmt,t,p,o,money,sum,"",false)
+    formattedTotals(fmt,t,p,o,money,sum,"",false,"","",nothing(),nothing(),RegisterPosition(1,0),LastRow(-1,"","","","",mutableMapOf()))
 
-fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, full: String, changed: Boolean): String {
+fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, full: String, changed: Boolean, rawMoney: String, rawSum: String, payment: Value, total: Value, position: RegisterPosition, last: LastRow): String {
     val a = fmt.toCharArray()
+    val units = formatUnits(fmt)
     return buildString { b ->
         var i = 0
         while (i < a.size) {
@@ -182,12 +298,40 @@ fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: 
                 // Expressions retain the zero quote's commodity. Plain
                 // register columns (%t and %T) continue to print bare zero.
                 val expression = a[field.end-1] == ')' || a[field.end-1] == '}'
-                val value = if (field.key == "payee_changed") changed.toString()
+                val value = if (!expression && field.key == "n") die("Unrecognized formatting character: n")
+                    else if (expression && field.key == "N") position.count.toString()
+                    else if (expression && (total.kind == 1 || total.kind == 2)) {
+                        borrow val k = field.key
+                        if (k == "total") stringOf(total)
+                        else if (k == "amount" || k == "a" || k == "scrub(amount)") stringOf(resolve(bindings(t,p,o),"amount"))
+                        else if (k == "display_amount" || k == "amount_expr" || k == "t") stringOf(payment)
+                        else if (fullTotal(field,a) || k == "T") {
+                            if (total.kind == 1 && !o.has("--total")) stringOf(total) else rawSum.clone()
+                        } else registerField(units,k,t,p,o,money,sum,payment,total,position,last)
+                    }
+                    // The weight now holds a market valuation. It does not
+                    // add a trade annotation to a plain journal quantity.
+                    else if (expression && field.key == "amount" && (o.has("--market") || o.has("--exchange")) &&
+                        p.units.symbol != p.weight.symbol && !quoteSwitch(t,p) && !p.implied &&
+                        !o.pairRates.contains(p.line) && !hasTrade(p.raw) && !hasDetails(p.raw))
+                        stringOf(valOf(p.units))
+                    else if (expression && field.key == "amount" && (o.has("--amount") ||
+                        ((o.has("--market") || o.has("--exchange")) && p.units.symbol != p.weight.symbol && !quoteSwitch(t,p))))
+                        stringOf(resolve(bindings(t,p,o),"amount"))
+                    else if (field.key == "payee_changed") changed.toString()
+                    else if (payment.kind == 17 && expression && (field.key == "amount" || field.key == "scrub(amount)"))
+                        stringOf(payment)
+                    else if (payment.kind == 17 && expression && field.key == "display_amount" && money == "0") stringOf(payment)
+                    else if (total.kind == 17 && expression && fullTotal(field,a) && sum == "0") stringOf(total)
                     else if (full != "" && fullTotal(field,a)) full.clone()
+                    // Only scrubbed columns promote C units. Expressions
+                    // may request both representations in the same format.
+                    else if (expression && rawMoney != "" && (field.key == "amount" || field.key == "display_amount" || field.key == "t")) rawMoney.clone()
+                    else if (expression && rawSum != "" && (field.key == "total" || fullTotal(field,a))) rawSum.clone()
                     else if (expression && quoteSwitch(t,p) && p.weight.n == 0L) {
                         val zero = stringOf(valOf(p.weight))
-                        registerField(field.key,t,p,o,zero,if (sum == "0") zero.clone() else sum.clone())
-                    } else registerField(field.key,t,p,o,money,sum)
+                        registerField(units,field.key,t,p,o,zero,if (sum == "0") zero.clone() else sum.clone(),payment,total,position,last)
+                    } else registerField(units,field.key,t,p,o,money,sum,payment,total,position,last)
                 b.append(pad(field,value,o.has("projection")))
                 i = field.end
             } else b.append(c)
@@ -218,13 +362,18 @@ fun printEntry(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<S
     if (t.header.startsWith("i ")) {
         title = shortDate(t.date,fmt)+" "+marker(t.marker)+"("+t.code+") "+t.payee
         if (t.note != "") title = title+"  ;"+t.note
-    } else if (t.note != "") {
-        val joiner = if (t.header.contains(";")) "  ; " else "\n    ; "
-        title = title+joiner+replaceText(t.note,"\n","\n    ; ")
-    }
+    } else title = title+printedHeaderNote(t,o)
     println(title)
     var cancelled = false
     val pair = posts.size == 2 && canElide(posts[0],posts[1])
+    val columns = optionWidth(o.flags,"--columns",80)
+    var accountWidth = optionWidth(o.flags,"--account-width",36)
+    for (post in posts) {
+        if (post.generated && !o.has("--generated")) continue
+        val name = if (post.virtual) post.original.clone() else post.account.clone()
+        val width = name.toCharArray().size+(if (post.marker != "" && post.marker != t.marker) 2 else 0)
+        if (width > accountWidth) accountWidth = width
+    }
     var i = 0
     for (p in posts) {
         i = i+1
@@ -245,7 +394,7 @@ fun printEntry(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<S
         }
         // A written currency can follow the fixed lot in the journal.
         if (raw.contains(" {=") && fixedLot(raw)) {
-            val rate = settlementPrice(raw,o)
+            val rate = settlementPrice(raw,o,p.line)
             if (rate.n != 0L && styles.contains("\0fixedWritten"+rate.symbol)) {
                 raw = before(raw," {=")+" {="+display(styles,rate.symbol,rate.n)+"}"+after(raw,"}")
             }
@@ -272,11 +421,37 @@ fun printEntry(t: Transaction, posts: MutableList<Posting>, styles: MutableMap<S
             val typed = before(tradeText(line)," @").contains(" {")
             raw = printedPosition(t,p,styles,o,raw,origins,typed)
         }
+        // The posted difference carries the lot for later transfers,
+        // but print must round-trip the target from the source journal.
+        if (o.has("balance-lots") && !p.implied && !p.generated && p.line > 0 && p.line <= source.size) {
+            val line = before(source[p.line-1],";").trim()
+            val sep = separator(line)
+            val amount = if (sep > 0) rest(line,sep).trim() else ""
+            if (amount.startsWith("=")) raw = "= "+rest(amount,1).trim()
+        }
         if (pair && i == 2) raw = ""
-        if (p.note != "" && p.separateNote) {
-            println(draftLine(account,raw,""))
-            println("    ; "+replaceText(p.note,"\n","\n    ; "))
-        } else println(draftLine(account,raw,p.note))
+        // The escapes used to keep lot separators inside a commodity
+        // are internal to the reader. Restore the quoted name at output.
+        if (raw.contains(" \\") && raw.contains("\"")) {
+            val label = quoted(p.units.symbol)
+            raw = replaceText(raw,protectCommodity(label),label)
+        }
+        // Deferred automation notes already include the space after ';'.
+        // The print layout wraps by account width, independent of the price.
+        val line = draftLine(account,raw,"")
+        if (p.note == "") println(line)
+        else {
+            val note = sourceNote(p,source)
+            val wrap = p.separateNote || (columns > 0 && note.byteLength()+accountWidth+7 > columns)
+            val sep = if (wrap) "\n    ;" else "  ;"
+            var printed = ""
+            for (part in note.lines()) {
+                if (part == "") continue
+                if (printed != "") printed = printed+"\n    ;"
+                printed = printed+part
+            }
+            println(line+sep+printed)
+        }
         if (!cancelled && o.has("--generated") && p.implied && !p.virtual && hasExchange(posts)) {
             cancelled = true
             printCancelledLots(t,posts,styles,o,account)

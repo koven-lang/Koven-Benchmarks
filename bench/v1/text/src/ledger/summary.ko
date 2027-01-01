@@ -60,6 +60,87 @@ fun stats(entries: MutableList<Entry>, o: Options): Unit {
     println("  Posts seen this month:       ${c.current}")
 }
 
+// A sibling such as A-Other can separate A from A:Cash in the source
+// order. Reunite all currencies at the first position of each depth group.
+fun openingGroupKey(key: String): String {
+    val item = after(key,"\n")
+    return code(before(item,"\0"),before(after(item,"\0"),"\0"))
+}
+
+fun orderOpeningGroups(inout keys: MutableList<String>): Unit {
+    var ranks: MutableMap<String,Int> = mutableMapOf()
+    for (key in keys) {
+        val group = openingGroupKey(key)
+        val next = ranks.size
+        if (!ranks.contains(group)) ranks[group] = next
+    }
+    keys.sortWith { a,b -> (ranks[openingGroupKey(a)] ?: 0)-(ranks[openingGroupKey(b)] ?: 0) }
+}
+
+fun openingPost(name: String, kind: String, symbol: String, n: Long, offset: Boolean, styles: MutableMap<String,Style>): Posting {
+    val style = styles[before(symbol,"\0")] ?: unitStyle()
+    val value = Amount(symbol.clone(),n,style)
+    return Posting(name.clone(),copyAmount(value),value,"","","",kind != "",false,kind.clone(),0,offset,false,null)
+}
+
+// A register shows the explicit offset even for a single currency. Group
+// only direct postings, keeping real and virtual accounts distinct.
+fun openingRegister(entries: MutableList<Entry>, styles: MutableMap<String,Style>, o: Options): MutableList<Entry> {
+    var groups: MutableMap<String,Long> = mutableMapOf()
+    var offsets: MutableMap<String,Long> = mutableMapOf()
+    var day = ""
+    for (e in entries) {
+        for (p in e.posts) {
+            if (!selected(e.transaction,p,o)) continue
+            val date = postDate(e.transaction,p,o)
+            if (date > day) day = date.clone()
+            val base = unit(p,o)
+            val a = if (o.has("--amount")) dcAmount(e.transaction,p,base,o) else base
+            val n = if (o.has("--invert")) -a.n else a.n
+            val symbol = symbolFor(e.transaction,p,a,o)
+            val kind = if (!p.virtual) "" else if (p.original.startsWith("[")) "[" else "("
+            add(&groups,code(p.account,code(kind,symbol)),n)
+            if (kind != "(") add(&offsets,symbol,-n)
+        }
+    }
+    var posts: MutableList<Posting> = mutableListOf()
+    for (key in sortedGroups(groups,false)) {
+        val n = amountFor(groups,key)
+        if (n == 0L) continue
+        val kind = before(after(key,"\0"),"\0")
+        posts.add(openingPost(before(key,"\0"),kind,groupSymbol(key),n,false,styles))
+    }
+    for (symbol in sortedGroups(offsets,false)) {
+        val n = amountFor(offsets,symbol)
+        if (n != 0L) posts.add(openingPost("Equity:Opening Balances","",symbol,n,true,styles))
+    }
+    if (posts.size == 0) return mutableListOf()
+    // Source filters already ran. The synthetic offset must survive them.
+    val t = Transaction(0,day.clone(),day,"","","Opening Balances","","projected")
+    return mutableListOf(Entry(t,posts))
+}
+
+// Opening account rows share a subtotal count and retain their own
+// balances. Offsets continue the last balance, advancing once per row.
+fun openingAverage(p: Posting, symbol: String, n: Long, styles: MutableMap<String,Style>, o: Options,
+                   inout sums: MutableMap<String,Long>, units: MutableList<String>): String {
+    val subtotal = !p.generated
+    if (!subtotal || amountFor(sums,"avg-subtotal") == 0L) add(&sums,"avg-count",1L)
+    sums["avg-subtotal"] = if (subtotal) 1L else 0L
+    val count = amountFor(sums,"avg-count")
+    val account = ownKey(p.account)
+    if (subtotal) add(&sums,code(account,symbol),n)
+    var average: MutableMap<String,Long> = mutableMapOf()
+    for (unit in units) {
+        val key = code("",unit)
+        if (subtotal) sums[key.clone()] = amountFor(sums,code(account,unit))
+        val total = amountFor(sums,key)
+        val style = styles[before(unit,"\0")] ?: unitStyle()
+        average[key] = if (unit == "") total/count else quoteChange(total/count,style.precision)
+    }
+    return totals(average,units,styles,"",0,o)
+}
+
 fun equityLine(name: String, money: String): Unit {
     val label = "    "+name
     if (money == "") println(label)
@@ -104,12 +185,11 @@ fun priceFilter(filters: MutableList<Filter>, symbol: String): Boolean {
     return values.size == 0 || values[0]
 }
 
-// Long division tracks the remainder in ULong and emits exactly nine
-// fractional digits, followed by one rounding decision.
-fun divide(a: Long, b: Long): Long {
+// Keep the remainder for lot quotes that show more than nine places.
+fun quotientDigits(a: Long, b: Long, inout rem: ULong): Long {
     if (b == 0L) die("division by zero")
     val den = abs(b).toULong()
-    var rem = abs(a).toULong()%den
+    rem = abs(a).toULong()%den
     var value = abs(a)/abs(b)
     var i = 0
     while (i < 9) {
@@ -125,10 +205,16 @@ fun divide(a: Long, b: Long): Long {
             j = j+1
         }
         rem = next
-        if (value > 922337203685477579L) unsupported("quotient range")
+        if (value > (9223372036854775807L-digit)/10L) unsupported("quotient range")
         value = value*10L+digit
         i = i+1
     }
-    if (rem*2uL >= den) value = checkedAdd(value,1L)
+    return value
+}
+
+fun divide(a: Long, b: Long): Long {
+    var rem = 0uL
+    var value = quotientDigits(a,b,&rem)
+    if (rem*2uL >= abs(b).toULong()) value = checkedAdd(value,1L)
     return if ((a < 0L) != (b < 0L)) -value else value
 }

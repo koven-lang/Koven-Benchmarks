@@ -1,0 +1,134 @@
+package gzip
+import deflate.*
+import koven.io.*
+import koven.concurrent.*
+
+class Input(val file: FileSource?, val delayed: Boolean) {
+    fun next(max: Int): Result<Array<UByte>?,IoError> {
+        borrow val file = this.file
+        if (file == null) return stdin.readBytes(max)
+        return file.read(max)
+    }
+
+    // A short pipe read is not EOF. Keep compression block boundaries
+    // independent of the upstream writer's packet sizes.
+    fun block(width: Int): Result<Array<UByte>,IoError> {
+        val first = this.next(width)?
+        if (first == null) return Ok(Array<UByte>(0) { i -> 0u })
+        if (first.size == width) return Ok(first)
+        var data: MutableList<UByte> = mutableListOf()
+        append(&data,first)
+        while (data.size < width) {
+            val more = this.next(width-data.size)?
+            if (more == null) break
+            append(&data,more)
+        }
+        return Ok(bytes(data))
+    }
+}
+
+// A regular output can overwrite unread input or share its cursor.
+// The standard streams expose no file identity. Equal lengths on the
+// open handles conservatively retain the bounded read-before-write path.
+fun openInput(path: String): Result<Input,IoError> {
+    val dest = stdout.info()?
+    if (path == "-") {
+        val info = stdin.info()?
+        return Ok(Input(null,dest.size != null && dest.size == info.size))
+    }
+    val source = File.source(path)?
+    val meta = source.metadata()?
+    return Ok(Input(source,dest.size != null && dest.size == meta.size))
+}
+
+fun collect(inout jobs: MutableList<Thread<Array<UByte>>>): Result<Unit,IoError> {
+    val job = jobs.removeAt(0)
+    val chunk = job.join()
+    return stdout.writeBytes(chunk)
+}
+
+fun compressStream(input: Input, o: Settings): Result<Unit,IoError> {
+    var jobs: MutableList<Thread<Array<UByte>>> = mutableListOf()
+    var tail = Array<UByte>(0) { i -> 0u }
+    val width = o.block*1024
+    // Avoid queuing 32 copies of a maximum-sized input block.
+    val workers = if (o.workers > 65536/o.block) 65536/o.block else o.workers
+    var crc = 0u
+    var size = 0uL
+    var first = true
+    while (true) {
+        val data = input.block(width)?
+        if (first) {
+            stdout.writeBytes(bytes(gzipHeader()))?
+            first = false
+        }
+        val last = data.size < width
+        crc = extendCrc32(crc,data,0,data.size)
+        size = (size+data.size.toULong()) and 0xffffffffuL
+        val prefix = tail.size
+        val chunk = if (prefix == 0) data else Array<UByte>(prefix+data.size) { i ->
+            if (i < prefix) tail[i] else data[i-prefix]
+        }
+        if (!last && !o.independent) tail = copyRange(chunk,chunk.size-32768,32768)
+        if (workers == 1) {
+            val part = packWith(chunk,prefix,o.level,last,o.strategy)
+            stdout.writeBytes(part)?
+        } else {
+            jobs.add(launch(chunk,prefix,o.level,last))
+            if (jobs.size >= workers) collect(&jobs)?
+        }
+        if (last) break
+    }
+    while (jobs.size > 0) { collect(&jobs)? }
+    var trailer: MutableList<UByte> = mutableListOf()
+    put32(&trailer,crc,true)
+    put32(&trailer,size.toUInt(),true)
+    return stdout.writeBytes(bytes(trailer))
+}
+
+// Recognized archives still use the strict decoder, with its size and
+// checksum checks before output. Plain operands can pass through immediately.
+fun decodeOrCopy(input: Input, o: Settings): Result<Unit,IoError> {
+    val first = input.block(2)?
+    if (first.size < 2) return stdout.writeBytes(first)
+    val magic = little(first,0,2)
+    if (magic != 0x8b1fu && (o.mini || (magic != 0x9d1fu && magic != 0x4b50u && !zlibMagic(magic)))) {
+        stdout.writeBytes(first)?
+        while (true) {
+            val chunk = input.next(65536)?
+            if (chunk == null) break
+            stdout.writeBytes(chunk)?
+        }
+        return stdout.flush()
+    }
+    val data = readRest(input,first)?
+    val result = decode(data,o)
+    return stdout.writeBytes(result.data)
+}
+
+fun readRest(input: Input, first: Array<UByte>): Result<Array<UByte>,IoError> {
+    var data: MutableList<UByte> = mutableListOf()
+    append(&data,first)
+    while (true) {
+        // As with File.readBytes, consume at most one byte past the limit.
+        val remaining = 67108864-data.size
+        val chunk = input.next(if (remaining < 65536) remaining+1 else 65536)?
+        if (chunk == null) break
+        if (chunk.size > remaining)
+            return Err(IoError(IoErrorKind.LimitExceeded,"File.readBytes",null,"file is larger than maxBytes",IoErrorReason.Unspecified))
+        append(&data,chunk)
+    }
+    return Ok(bytes(data))
+}
+
+fun streamOperand(file: String, o: Settings): Result<Unit,IoError> {
+    val input = openInput(file)?
+    if (input.delayed) {
+        val data = readRest(input,Array<UByte>(0) { i -> 0u })?
+        if (!o.decode) return stdout.writeBytes(encode(data,file,o))
+        val result = decode(data,o)
+        return stdout.writeBytes(result.data)
+    }
+    if (o.decode) return decodeOrCopy(input,o)
+    return compressStream(input,o)
+}

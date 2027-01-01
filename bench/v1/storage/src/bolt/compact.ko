@@ -10,8 +10,6 @@ value class Record(val row: Item, val child: Int)
 value class Group(val id: Int, val span: Int, val begin: Int, val end: Int, val leaf: Boolean)
 
 class Image(val size: Int, var high: Int, var records: MutableList<Record>, var groups: MutableList<Group>) {
-    borrow fun row(i: Int): Item = this.records[i].row
-
     inout fun pack(first: Int): Int {
         var begin = first
         var leaf = true
@@ -23,7 +21,7 @@ class Image(val size: Int, var high: Int, var records: MutableList<Record>, var 
                 val start = i
                 var bytes = 16
                 while (i < end && i-start < 65534) {
-                    val e = this.row(i)
+                    val e = this.records[i].row
                     val width = 16+e.kn+if (leaf) e.vn else 0
                     // Do not split off a final single child. A group of
                     // large keys or values can span several physical pages.
@@ -37,7 +35,7 @@ class Image(val size: Int, var high: Int, var records: MutableList<Record>, var 
                 this.groups.add(Group(id,span,start,i,leaf))
                 this.high = id+span
                 if (i == end && id == floor) return id
-                val low = this.row(start)
+                val low = this.records[start].row
                 this.records.add(Record(low,id))
             }
             begin = end
@@ -52,9 +50,8 @@ fun image(size: Int): Image = Image(size,3,mutableListOf<Record>(),mutableListOf
 fun packTree(a: Array<UByte>, db: Catalog, p: Page, depth: Int, inout used: Array<Int>, inout target: Image): Int {
     if (depth > 128) invalid()
     val t = walk(a,db,p,&used)
-    borrow val rows = t.rows
     var children: MutableList<Int> = mutableListOf()
-    for (e in rows) {
+    for (e in t.rows) {
         if (e.bucket) {
             if (p.inlinePage) invalid()
             val child = nested(a,db,e)
@@ -69,7 +66,7 @@ fun packTree(a: Array<UByte>, db: Catalog, p: Page, depth: Int, inout used: Arra
     if (p.inlinePage) return 0
     val first = target.records.size
     var i = 0
-    for (e in rows) {
+    for (e in t.rows) {
         target.records.add(Record(e,children[i]))
         i = i+1
     }
@@ -121,8 +118,7 @@ fun renderImage(a: Array<UByte>, img: Image, root: Int, sequence: ULong): Array<
 }
 
 fun emitPages(a: Array<UByte>, inout out: Array<UByte>, img: Image, shift: Int): Unit {
-    borrow val groups = img.groups
-    for (group in groups) { emitGroup(a,&out,img,group,shift) }
+    for (group in img.groups) { emitGroup(a,&out,img,group,shift) }
 }
 
 fun compact(a: Array<UByte>, db: Catalog, output: String): Result<Unit,IoError> {

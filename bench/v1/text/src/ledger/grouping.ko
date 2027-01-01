@@ -56,10 +56,14 @@ fun projected(t: Transaction, p: Posting, o: Options, book: Book, matched: Boole
     var env = bindings(t,p,o)
     val original = if (o.has("--account")) p.account.clone() else pivotName(t,p,p.account,o,true)
     var group = ""
+    var grouped = matched
     if (matched && o.has("--group-by")) {
         env["account"] = text(original)
         env["payee"] = text(postPayee(t,p,o))
-        group = stringOf(evalExpression(o.opt("--group-by"),&env,0))
+        val key = evalExpression(o.opt("--group-by"),&env,0)
+        // VOID has no group. A related report may still need this sibling.
+        grouped = key.kind != 0
+        group = stringOf(key)
     }
     var account = rewritten(original,false,book.rewrites)
     var payee = rewritten(t.payee,true,book.rewrites)
@@ -81,9 +85,13 @@ fun projected(t: Transaction, p: Posting, o: Options, book: Book, matched: Boole
     val header = if (book.rewrites.size > 0 && !o.has("--date"))
         Transaction(sourceId,t.date.clone(),t.effective.clone(),t.marker.clone(),t.code.clone(),payee,t.note.clone(),"projected")
     else Transaction(sourceId,day.clone(),day,p.marker.clone(),t.code.clone(),payee,t.note.clone(),"projected")
+    // A projected header loses the original "=" marker, including
+    // an explicit auxiliary date equal to the primary date.
+    val aux = postingAux(t,p)
+    val dates = if (aux == "") copyOrigin(p.origin) else withDates(p.origin,postingDay(p,false),aux)
     val post = Posting(account,copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
-        p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
-    return ReportPost(group,matched,header,post)
+        p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,dates)
+    return ReportPost(group,grouped,header,post)
 }
 
 fun collectRows(t: Transaction, posts: MutableList<Posting>, o: Options, book: Book, inout rows: MutableList<ReportPost>,
@@ -104,7 +112,7 @@ fun collectRows(t: Transaction, posts: MutableList<Posting>, o: Options, book: B
         val matched = if (related) sourceSelection(t,p,o,query) else whole || selected(t,p,o)
         if (!matched && !related) continue
         val row = projected(t,p,o,book,matched,if (pivot) rows.size else t.id)
-        if (matched) groups[row.group.clone()] = 1
+        if (row.matched) groups[row.group.clone()] = 1
         rows.add(row)
     }
 }
@@ -136,7 +144,7 @@ fun addDepthPost(p: Posting, depth: Int, inout items: MutableList<Posting>,
     } else {
         val units = Amount(p.units.symbol.clone(),checkedAdd(items[index].units.n,p.units.n),p.units.style)
         val weight = Amount(p.weight.symbol.clone(),checkedAdd(items[index].weight.n,p.weight.n),p.weight.style)
-        items[index] = Posting(account,units,weight,"","","",false,false,"",0,false,false)
+        items[index] = Posting(account,units,weight,"","","",false,false,"",0,false,false,null)
     }
 }
 
@@ -210,6 +218,14 @@ fun groupedReports(entries: MutableList<Entry>, book: Book, o: Options): Unit {
         if (copied) markRewriteCopies(e,book.rewrites,&sums)
         collectRows(e.transaction,e.posts,o,book,&rows,&groups)
     }
+    // Dates span all groups. A pivot or rewrite creates new accounts,
+    // so gather their dates from the projected postings before splitting.
+    var dates: MutableMap<String,String> = mutableMapOf()
+    if (needsAccountDates(o)) {
+        if (splitTransactions(o) || book.rewrites.size > 0) {
+            for (row in rows) { noteSortDate(row.post.account,postDate(row.transaction,row.post,o),&dates) }
+        } else collectSortDates(book.entries,o,&dates)
+    }
     var names: MutableList<String> = mutableListOf()
     for ((key,count) in groups) { names.add(key.clone()) }
     names.sort()
@@ -244,7 +260,7 @@ fun groupedReports(entries: MutableList<Entry>, book: Book, o: Options): Unit {
             }
             if (registerFrom(selected,book,o,title,&sums,&symbols)) first = false
         } else if (o.command == "bal" || o.command == "cleared") {
-            if (balance(selected,book.styles,book.names,o,carried,title)) first = false
+            if (balance(selected,book.styles,book.names,o,carried,title,dates,book.lines)) first = false
             carried = o.has("--group-by-cumulative")
         } else {
             printText(title)

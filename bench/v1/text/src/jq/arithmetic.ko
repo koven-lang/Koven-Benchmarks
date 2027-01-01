@@ -130,29 +130,3 @@ fun arithmetic2(inout p: Pool, name: String, x: Int, y: Int): Int {
     }
     unsupported(name)
 }
-
-fun numericArguments(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    var out = empty()
-    val count = argc(n)
-    // jq calls C builtins with the last argument as the outermost
-    // generator. Re-evaluate each inner generator for each outer value.
-    val last = if (count == 2) one(0) else eval(t,arg(n,2),&p,x,env)
-    for (c in last) {
-        for (b in eval(t,arg(n,1),&p,x,env)) {
-            for (a in eval(t,arg(n,0),&p,x,env)) {
-                if (count == 2) {
-                    val result = arithmetic2(&p,n.name,a,b)
-                    if (result < 0) return out
-                    out.add(result)
-                } else {
-                    if (p.kind(a) != 3 || p.kind(b) != 3 || p.kind(c) != 3) return one(p.fail("number required"))
-                    val value = multiplyAdd(p.n(a),p.n(b),p.n(c))
-                    if (isNan(p,a) || isNan(p,b) || isNan(p,c)) out.add(notNumber(&p))
-                    else out.add(numberResult(&p,value))
-                }
-                if (halted(p)) return out
-            }
-        }
-    }
-    return out
-}

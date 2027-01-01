@@ -33,6 +33,43 @@ def cases():
     yield ['-Escript','unused'], 'BEGIN { ARGV[1]="x=1"; print "note" > ARGV[1] } {print $0}', {'unused':b'keep'}, b'', 0
 
 
+    for ending in (b'\n\n', b'\r\n\r\n'):
+        # EOF consumes skipped blank lines even if the next getline changes RS.
+        source = ('BEGIN { RS=""; print (getline x < "f"); RS=":"; print (getline y < "f"),length(y); '
+                  'print close("f"); print (getline y < "f"),length(y) }')
+        yield ['-fscript'], source, {'f':ending}, b'', 0
+    for first in (b'first\n', b'first', b'first\nsecond\n'):
+        for action in ('', 'nextfile', 'print (getline b),b,NR,FNR'):
+            source = ('{ print NR,FNR,FILENAME,$0; if (NR==1) { print "next" >> "./f"; '
+                      'close("./f"); '+action+' } }')
+            yield ['-fscript','f','g'], source, {'f':first,'g':b'last\n'}, b'', 0
+    for rs in ('(?i)1','(?i)中','(?i)ß','(?i)İ','(?i)ı'):
+        source = ('BEGIN {RS="'+rs+'"; getline x < "f"; print "live" >> "./f"; close("./f"); '
+                  'print x,(getline y < "f"),length(y)}')
+        yield ['-fscript'], source, {'f':('seed'+rs[-1]+'\n').encode()}, b'', 0
+    for end in (b'\n\n',b'\n\r\n',b'\r\n\n',b'\r\n\r\n',b'\r\r\n\n',b'\r\r',b'\r\n',b'\n'):
+        source = ('BEGIN {RS=""; getline x < "f"; print "live" >> "./f"; close("./f"); '
+                  'print x,length(RT),(getline y < "f"),length(y),length(RT)}')
+        yield ['-fscript'], source, {'f':b'seed'+end}, b'', 0
+    # Truncation leaves precisely the bytes buffered after the second record.
+    for prefix in (b'one\n',b'1\n',b'12345\n'):
+        source = ('BEGIN {getline x < "f"; getline x < "f"; print "new" > "./f"; '
+                  'close("./f"); print (getline y < "f"),y}')
+        data = prefix+b'a'*(65536-len(prefix))+b'\nlast\n'
+        yield ['-fscript'], source, {'f':data}, b'', 0
+    for end in (b'\n', b'\r\n'):
+        source = 'BEGIN { RS=""; getline x < "f"; print length(x),length(RT) }'
+        yield ['-fscript'], source, {'f':b'\n'*65536+b'abc'+end}, b'', 0
+    # Array reads evaluate the subscript once and insert only missing cells.
+    yield ['-fscript'], (
+        '{ a[1]=$1; print a[++i],i,a[1],(1 in b); '
+        'print "[" b[i++] "]",i,(1 in b),length(b),a[1],(2 in b) }'), {}, b'kept\n', 0
+    yield ['-fscript'], (
+        '{ a["NF",""]=7; print a["NF",""],a["NF","x"],length(a),a["NF",""],NF,$1 }'
+    ), {}, b'first second\n', 0
+    # If a subscript skips the record, the read must leave the array untouched.
+    yield ['-fscript'], 'function f(){next} { print a[f()] } END{print length(a)}', {}, b'row\n', 0
+    yield from input_modes()
     yield from streams()
     for args, source, status in directories():
         yield args, source, {'ok': b'first\n', 'tail': b'last\n'}, STDIN, status
@@ -53,6 +90,59 @@ def directories():
         yield [*flags,'ok','.','tail'], '{ print $0, FILENAME; if (NR==1) { print (getline t), FILENAME, FNR; nextfile } }', 0
         yield [*flags,'.'], 'BEGIN { $0="old"; print (getline), FILENAME, $0; print (getline), FILENAME, $0 }', 0
         yield [*flags,'missing'], 'BEGIN { print (getline t), FILENAME } '+LOOP, 0
+
+
+def input_modes():
+    # Each scanner snapshots the mode at open. NF and field references
+    # consult the current mode only when fields are first requested.
+    files = {'f':b'one,two 3\n"four\nfive",six\n', 'g':b'a\tb\n1\t2\n'}
+    for before, after in (('', 'csv'), ('csv',''), ('csv','tsv'), ('csv','csv separator=|')):
+        for first in ('', 'print NF,$1; '):
+            source = ('{ if (NR==1) { '+first+'INPUTMODE="'+after+'" }; '
+                      'print FILENAME,FNR,$0,NF,$1,$2 }')
+            flags = ['-i',before] if before else []
+            yield [*flags,'-fscript','f','g'], source, files, b'', 0
+
+    # Turning on headers must not consume the next row of the current
+    # file. The last actual header remains usable until replaced.
+    rows = {'f':b'a,b\n1,2\n3,4\n', 'g':b'b,a\n5,6\n'}
+    for mode in ('csv','csv header'):
+        source = ('{ if (NR==1) INPUTMODE="csv header"; print FILENAME,FNR,NF,$1; '
+                  'if (FILENAME=="g") print FIELDS[1],@"a" }')
+        yield ['-i',mode,'-fscript','f','g'], source, rows, b'', 0
+    for mode in ('','csv','tsv'):
+        source = '{ print FILENAME,FNR,NF,FIELDS[1],@"a", @"b" }'
+        yield ['-i','csv header','-fscript','f','INPUTMODE='+mode,'g'], source, rows, b'', 0
+
+    source = ('{ if (NR==1) INPUTMODE="csv comment=!"; print FILENAME,FNR,NF,$1 }')
+    yield ['-i','csv comment=#','-fscript','f','g'], source, {
+        'f':b'a,b\n#skip\n!keep\n', 'g':b'#keep\n!skip\nx,y\n'}, b'', 0
+    yield ['-fscript'], ('{ if (NR==1) INPUTMODE="csv header"; print FNR,NF,$0 }'), {}, files['f'], 0
+    yield ['-i','csv header','-fscript','f'], (
+        'BEGIN { getline x; print x,NF,@"a"; INPUTMODE="tsv"; getline; print NF,$1 }'), rows, b'', 0
+    yield ['-i','csv','-fscript','f'], (
+        '{ $0="1,2"; INPUTMODE="tsv"; print NF,$1; INPUTMODE="csv" }'), rows, b'', 0
+    yield ['-i','csv','-fscript','f'], (
+        'BEGIN { FS="," } { FS=" "; INPUTMODE=""; print NF,$2; INPUTMODE="csv" }'), rows, b'', 0
+
+    # A CSV getline into a variable advances the scanner's field values
+    # without resetting the string flags of fields assigned on this row.
+    for assign in ('', '$1="01"; ', '$1="x"; ', '$2="03"; ', '$1="x"; NF=0; NF=2; '):
+        source = ('{ '+assign+'getline x; if ($1==1) total+=$2; '
+                  'print ($1==1),($2==3),$1,$2 } END { print total+0 }')
+        yield ['-i','csv','-fscript'], source, {}, b'a,2\n01,03\n', 0
+    yield ['-i','csv header','-fscript'], (
+        '{ $1="01"; getline x; print (@"id"==1),@"id" }'), {}, b'id,b\na,2\n01,3\n', 0
+    for line in (r'\ra,b',r'\rx',r'\r',r'\r\na,b',r'\r12,3'):
+        source = 'BEGIN { $0="'+line+'"; print NF,length($1),$1,$2 }'
+        yield ['-i','csv','-fscript'], source, {}, b'', 0
+
+    # FIELDS is writable. Loading a new header invalidates all old names,
+    # including those whose public entries the program has since removed.
+    for change in ('delete FIELDS','FIELDS[1]="overridden"'):
+        source = ('{ if (NR==1) { '+change+'; nextfile } print FIELDS[1],@"a",@"b" }')
+        yield ['-i','csv header','-fscript','f','g'], source, {
+            'f':b'a,b\n1,2\n', 'g':b'b,c\n3,4\n'}, b'', 0
 
 
 def streams():
@@ -103,7 +193,7 @@ def streams():
             yield args, 'BEGIN { print "first" > ARGV[1]; print "second" > ARGV[1] } { print $0 }', {path:b'old\n'}, b'', 0
 
 
-def invoke(exe, args, source, files, data, root):
+def invoke(exe, args, source, files, data, root, run=subprocess.run):
     with tempfile.TemporaryDirectory(dir=root) as td:
         work = Path(td)
         (work/'script').write_text(source)
@@ -112,7 +202,7 @@ def invoke(exe, args, source, files, data, root):
             folder.mkdir(exist_ok=True)
         for name,content in files.items():
             (work/name).write_bytes(content)
-        p = subprocess.run([exe,*args], cwd=work, input=data, capture_output=True, timeout=4)
+        p = run([exe,*args], cwd=work, input=data, capture_output=True, timeout=4)
         if p.returncode < 0 or (work/'script').read_text() != source:
             raise ValueError((args, source, p))
         state = {str(f.relative_to(work)): f.read_bytes().hex() for f in sorted(work.rglob('*'))
@@ -128,7 +218,7 @@ def run(ref, app, report):
             raise ValueError((args, source, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
                          stdin=data.hex(), reference=expected, candidate=actual, match=expected==actual))
-    if len(rows) != 208 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 208:
+    if len(rows) != 271 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 271:
         raise ValueError(len(rows))
     report.write_text(json.dumps(rows,indent=2)+'\n')
     passed = sum(r['match'] for r in rows)

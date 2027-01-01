@@ -11,27 +11,8 @@ fun cutoff(o: Options): String {
 }
 
 fun quantity(n: Long, symbol: String, styles: MutableMap<String,Style>): Amount {
-    val style = styles[symbol] ?: Style(0,true,false,false,false)
+    val style = styles[symbol] ?: Style(0,true,false,'\0',false)
     return Amount(symbol.clone(),n,style)
-}
-
-// P and explicit posting prices identify the quote commodity. An inferred
-// pair alone has no stable direction when its two postings are reversed.
-fun primaryUnit(source: String, quotes: MutableList<Quote>): Boolean {
-    for (q in quotes) {
-        if (q.directed && q.target == source) return true
-    }
-    return false
-}
-
-fun marketTarget(source: String, date: String, quotes: MutableList<Quote>): String {
-    if (primaryUnit(source,quotes)) return ""
-    var dst = ""
-    for (q in quotes) {
-        if (!visibleAt(q,date)) break
-        if (q.source == source) dst = q.target.clone()
-    }
-    return dst
 }
 
 // Ledger chooses the path whose oldest quote is freshest. Settle one
@@ -43,7 +24,7 @@ fun route(a: Amount, target: String, day: String, book: Book, rates: MutableList
     if (a.symbol == "s" && (target == "h" || target == "m")) {
         val hours = target == "h"
         val scale = if (hours) 3600L else 60L
-        val style = book.styles[target] ?: Style(if (hours) 2 else 1,false,false,false,false)
+        val style = book.styles[target] ?: Style(if (hours) 2 else 1,false,false,'\0',false)
         return Amount(target.clone(),divide(a.n,scale*1000000000L),style)
     }
     // A C reduction deferred for precision must still precede every P
@@ -163,7 +144,9 @@ fun costBasis(p: Posting, o: Options): Amount {
     var value = if (total) rest(text,1) else text.clone()
     if (value.startsWith("=")) value = rest(value,1).trim()
     if (value == "") return copyAmount(p.weight)
-    val price = amount(value,"",o.has("--decimal-comma"))
+    val rate = preciseAnnotation(p.raw,o,costLine(p))
+    if (rate != null) return Amount(rate.symbol.clone(),applyRatio(p.units.n,rate.n,rate.basis),priceStyle(o.lotStyles,rate.symbol))
+    val price = writtenAmountAt(value,"",o,costLine(p))
     val n = if (total) (if (p.units.n < 0L) -price.n else price.n) else multiply(p.units.n,price.n)
     return Amount(price.symbol.clone(),n,price.style)
 }
@@ -218,6 +201,7 @@ fun valuation(a: Amount, day: String, book: Book, o: Options): Amount {
             return copyAmount(a)
         }
     }
+    if (!declared && book.names.contains("default-commodity") && marketRegister(o) && primaryUnit(src,book.rates)) return copyAmount(a)
     if (!declared) return marketValue(a,day,book)
 
     return declaredValue(a,canonicalName(book.names,"commodity",target),day,book,o,book.values)
@@ -249,6 +233,10 @@ fun declaredValue(a: Amount, target: String, day: String, book: Book, o: Options
 fun marketValue(a: Amount, day: String, book: Book): Amount {
     val src = canonicalName(book.names,"commodity",a.symbol)
     if (a.symbol != src || book.names.contains(code("no-market",src))) return copyAmount(a)
+    // An explicit default commodity selects the destination even if
+    // the newest quote is in a different currency.
+    val preferred = get(book.names,"default-commodity")
+    if (preferred != "") return convert(a,preferred,day,book)
     val to = marketTarget(src,day,book.rates)
     if (to == "") return copyAmount(a)
     return convert(a,to,day,book)
@@ -277,7 +265,7 @@ fun holdingValue(p: Posting, base: Amount, day: String, book: Book, o: Options):
     val src = canonicalName(book.names,"commodity",base.symbol)
     // A fixed lot price outranks both the commodity directive and the
     // market. Only ordinary lots use their price as a target currency.
-    if (!o.has("--basis") && !o.has("--price") && fixedLot(p.raw)) {
+    if (!o.has("--basis") && !o.has("--price") && fixedHolding(p.raw)) {
         val target = before(o.opt("--exchange"),"=").trim()
         if (target == "") {
             if (primaryUnit(base.symbol,book.rates) || book.names.contains(code("no-market",base.symbol))) return copyAmount(base)
@@ -285,9 +273,11 @@ fun holdingValue(p: Posting, base: Amount, day: String, book: Book, o: Options):
             val goals = exchangeGoals(base.symbol,target,book)
             if (goals.size == 0 || canonicalName(book.names,"commodity",goals[0]) == base.symbol) return copyAmount(base)
         }
-        return costBasis(p,o)
+        return holdingCost(p,o)
     }
     if (book.names.contains(code("value",src))) return valuation(base,day,book,o)
+    val inferred = inferredTarget(p,book)
+    if (inferred != "") return convert(base,inferred,day,book)
     if (!o.has("--exchange") && !o.has("--basis") && !o.has("--price") &&
         (p.raw.contains(" {") || hasTrade(p.raw)) && !primaryUnit(base.symbol,book.rates) &&
         !book.names.contains(code("no-market",base.symbol))) {
@@ -319,29 +309,30 @@ fun unitConversion(units: Amount, valued: Amount, styles: MutableMap<String,Styl
     (units.symbol == "s" && (valued.symbol == "h" || valued.symbol == "m")) ||
     styles.contains("\0converted"+valued.symbol)
 
-fun pricePosting(p: Posting, day: String, book: Book, o: Options): Posting {
+fun pricePosting(t: Transaction, p: Posting, day: String, book: Book, o: Options): Posting {
     val basis = o.has("--basis")
     // -I selects the trade price. --immediate prices units at the posting
     // date, including a fixed lot's own price and quotes on the same day.
     val priced = o.has("--price") || (o.has("--immediate") && o.has("--exchange"))
     val base = if (basis) settlementCost(p,o) else if (priced) copyAmount(p.weight) else copyAmount(p.units)
-    val use = o.has("--exchange") || (!basis && (!priced || p.units.symbol == p.weight.symbol) &&
+    val silentPrice = priced && silentValuation(o)
+    val use = o.has("--exchange") || (!basis && (!priced || p.units.symbol == p.weight.symbol ||
+        (silentPrice && priceFollowsMarket(p,o))) &&
         (o.has("--market") || o.has("--historical") || o.has("--gain")))
     var a = if (use) holdingValue(p,base,day,book,o) else copyAmount(base)
-    if (use) {
-        var formula = o.opt("--value-expr")
-        if (o.has("--account-value-expr")) formula = o.opt("--account-value-expr")
-        if (o.has("--commodity-value-expr")) formula = o.opt("--commodity-value-expr")
-        val special = tagValue(p.note,"VALUE:")
-        if (special != "") formula = special.clone()
-        if (formula != "") {
+    if (use && !fixedHolding(p.raw) && (o.lotValues.size > 0 || p.raw.contains(" (("))) {
+        val lot = details(t,p,o)
+        val formula = lot.formula.clone()
+        // holdingValue has already resolved the commodity directive,
+        // including aliases and an exchange into its own denomination.
+        val declared = get(book.names,code("value",canonicalName(book.names,"commodity",p.units.symbol)))
+        if (formula != "" && formula != declared && !formula.contains("->")) {
             var env = initial(o)
             env["date"] = calendar(day)
             env["amount"] = valOf(p.units)
-            val q = evalExpression(formula,&env,0)
+            val q = if (valueLiteral(formula)) valOf(styledAmount(formula,"",false,book.styles)) else evalExpression(formula,&env,0)
             if (q.kind != 1) unsupported("valuation expression")
-            val n = if (special != "") q.n else multiply(q.n,p.units.n)
-            a = Amount(q.text.clone(),n,q.style)
+            if (q.text != p.units.symbol) a = Amount(q.text.clone(),multiply(q.n,p.units.n),q.style)
         }
     }
     val displayStyle = a.style
@@ -352,7 +343,7 @@ fun pricePosting(p: Posting, day: String, book: Book, o: Options): Posting {
     val n = if (use && !rawCsv && !registerGain(o) && !registerQuote(o) && !multiExchange(o) && !o.has("--plopen") && !historicalRegister(o) && !o.settlements.contains(a.symbol) && !unitConversion(p.units,a,book.styles) && o.command != "bal" && a.symbol != p.units.symbol &&
         (roundedRegister(o) || (!o.has("--unround") && !o.has("--no-rounding")))) rounded(a.n,displayStyle.precision) else a.n
     return Posting(p.account.clone(),copyAmount(p.units),Amount(a.symbol.clone(),n,displayStyle),p.note.clone(),
-        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Options): Long {
@@ -385,7 +376,7 @@ fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Opti
 }
 
 fun withWeight(p: Posting, own paid: Amount): Posting {
-    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 // With -H, -V and -X apply market twice: first at the posting
@@ -448,42 +439,55 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
                 inout open: MutableMap<String,Long>, inout gains: MutableMap<String,Long>): MutableList<Posting> {
     var result: MutableList<Posting> = mutableListOf()
     val market = postingMarket(o)
-    val atPosting = o.has("--historical") || o.has("--immediate")
+    val atPosting = o.has("--historical") || o.has("--immediate") || (o.has("--price") && silentValuation(o))
     val custom = scalarMarket(o)
     // Posting-date balances already include realized proceeds. Comparing
     // them with lot cost again would book a sale as an unrealized loss.
     val bookChange = o.has("--unrealized") && !terminalBalance(o) &&
         !(o.command == "cleared" && o.has("--no-revalued")) &&
         (o.command != "bal" || (!atPosting && !o.has("--price") && !o.has("--no-revalued")))
+    val plain = marketRegister(o)
     for (p in posts) {
+        // A discarded leg may exceed the amount range after conversion.
+        // Keep its original position for downstream transaction filters.
+        if (plain && !selected(t,p,o)) {
+            result.add(copyPost(p))
+            continue
+        }
         // -B exchanges the settlement currency. Even a fixed lot's
         // cost can move against the target, while paid units no longer do.
         if (o.command == "reg" && !o.has("--plopen") && selected(t,p,o)) {
             if (o.has("--basis") && o.has("--exchange")) {
                 val cost = settlementCost(p,o)
                 add(&open,cost.symbol,cost.n)
-            } else if (!fixedLot(p.raw)) add(&open,p.units.symbol,p.units.n)
+            } else if (!fixedHolding(p.raw)) {
+                // Revalue inferred lots in their own settlement currency
+                // even when the journal declares another default.
+                val target = if (plain && book.names.contains("default-commodity")) inferredTarget(p,book) else ""
+                add(&open,if (target == "") p.units.symbol.clone() else code(p.units.symbol,target),p.units.n)
+            }
         }
         if (custom && selected(t,p,o)) {
             // Retain unpriced expression units for the final revaluation.
             // A market() result already priced on the posting day is cash.
             val base = marketAmount(t,p,book,o)
-            if (bookChange && !fixedLot(p.raw)) {
+            if (bookChange && !fixedHolding(p.raw)) {
                 add(&open,base.symbol,if (o.has("--invert")) -base.n else base.n)
             }
             val a = if (base.symbol == p.units.symbol) holdingValue(p,base,day,book,o)
                     else valuation(base,day,book,o)
-            if (fixedLot(p.raw) && base.symbol == p.units.symbol && a.symbol != base.symbol) {
+            if (fixedHolding(p.raw) && base.symbol == p.units.symbol && a.symbol != base.symbol) {
                 val n = quotedUnits(base.n,p.units.n,a.n)
                 result.add(withWeight(p,Amount(a.symbol.clone(),n,a.style)))
             } else result.add(withWeight(p,a))
             continue
         }
-        val at = if (atPosting) postDate(t,p,o) else day.clone()
+        val at = if (atPosting || (book.names.contains("dated-market") && !depthMarket(o) && !periodMarket(o) && !roundedRegister(o) && !o.has("--plopen")))
+            postDate(t,p,o) else day.clone()
         val current = if (dcScalar(o) && selected(t,p,o)) {
             val base = dcAmount(t,p,p.units,o)
             withWeight(p,holdingValue(p,base,at,book,o))
-        } else pricePosting(p,at,book,o)
+        } else pricePosting(t,p,at,book,o)
         // An exchanged duration can be nonzero before display rounding.
         // CSV emits its exact value only when the row is visible.
         if ((o.command == "csv" || o.command == "reg") && o.has("--exchange") &&
@@ -514,7 +518,7 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
             if (gain != 0L || o.has("--empty")) result.add(withWeight(current,Amount(current.weight.symbol.clone(),gain,current.weight.style)))
         } else {
             if (projectedBalance(o)) {
-                if (!o.has("--no-revalued") && !fixedLot(p.raw)) {
+                if (!o.has("--no-revalued") && !fixedHolding(p.raw)) {
                     add(&open,p.units.symbol,if (o.has("--invert")) -p.units.n else p.units.n)
                 }
             } else if (bookChange && selected(t,p,o)) {
@@ -530,7 +534,7 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
                 if (o.command == "cleared" && p.marker == "*") add(&gains,"\0"+key,signed)
                 add(&gains,key,signed)
             }
-            if (market && current.weight.symbol == p.units.symbol && !fixedLot(p.raw)) {
+            if (market && current.weight.symbol == p.units.symbol && !fixedHolding(p.raw)) {
                 val display = valuation(current.weight,day,book,o)
                 if (display.symbol != current.weight.symbol) {
                     if (o.has("--unrealized") && !o.has("--no-revalued") && selected(t,p,o)) {
@@ -559,10 +563,19 @@ fun roundedRegister(o: Options): Boolean =
     o.has("--round") && plainRegister(o) && simpleMarket(o) &&
     !o.has("--plopen") && !o.has("--collapse") && !showLots(o)
 
+// Suppressing changes hides the synthetic rows, not the posting-day
+// valuation. --price without a written price also follows the market.
+fun silentValuation(o: Options): Boolean =
+    o.has("--no-revalued") && !o.has("--collapse") && !o.has("--plopen") && !roundedRegister(o) &&
+    (registerQuote(o) || (o.has("--price") && o.has("--market") && plainRegister(o)))
+
+fun priceFollowsMarket(p: Posting, o: Options): Boolean =
+    o.has("--exchange") || !hasTrade(p.raw) || fixedLot(p.raw)
+
 fun registerQuote(o: Options): Boolean {
     if (roundedRegister(o)) return false
     if (o.has("--exchange")) return registerExchange(o)
-    return o.has("--market") && !o.has("--price") && !showLots(o) && !o.has("--sort") && plainRegister(o)
+    return marketRegister(o)
 }
 
 fun singleTarget(goal: String): Boolean =
@@ -595,25 +608,26 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
             inout result: MutableList<Entry>): Unit {
     // In a period report a hidden quote still updates the next subtotal.
     val historical = historicalRegister(o)
-    if (last == first || open.size == 0 || (o.has("--no-revalued") && !o.has("interval") && !historical)) return
+    if (last == first || open.size == 0 || (o.has("--no-revalued") && !o.has("interval") && !depthMarket(o) && !historical)) return
     if (registerGain(o)) {
         gainChange(open,first,last,label,book,o,&result)
         return
     }
     // Net simultaneous price changes by display currency before
     // rounding. A first quote still needs its original units.
-    val combine = open.size > 1 && registerQuote(o) && !historical
+    val combine = open.size > 1 && (registerQuote(o) || (periodMarket(o) && !invertedPeriod(o))) && !historical
     var changes: MutableMap<String,Long> = mutableMapOf()
     var switches: MutableMap<String,Amount> = mutableMapOf()
     for ((source,n) in open) {
         if (n == 0L) continue
-        val base = quantity(n,source,book.styles)
-        val old = valuation(base,first,book,o)
-        val current = valuation(base,last,book,o)
+        val target = after(source,"\0")
+        val base = quantity(n,before(source,"\0"),book.styles)
+        val old = if (target == "") valuation(base,first,book,o) else convert(base,target,first,book)
+        val current = if (target == "") valuation(base,last,book,o) else convert(base,target,last,book)
         val firstQuote = current.symbol != old.symbol
         val zeroSwitch = o.has("interval") && current.n == 0L && !o.has("--plot-amount") && !o.has("--plot-total")
         val inverted = current.n != 0L && invertedPeriod(o)
-        if (firstQuote && ((!historical && !registerQuote(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != source)) continue
+        if (firstQuote && ((!historical && !registerQuote(o) && !periodMarket(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != base.symbol)) continue
         val change = if (firstQuote) current.n else checkedAdd(current.n,-old.n)
         if (combine && firstQuote) {
             switches[source.clone()] = current
@@ -628,10 +642,10 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
     var remaining = switches.size
     for ((source,amount) in switches) {
         remaining = remaining-1
-        val base = quantity(amountFor(open,source),source,book.styles)
+        val base = quantity(amountFor(open,source),before(source,"\0"),book.styles)
         val net = amountFor(changes,amount.symbol)
         if (net != 0L) paired[amount.symbol.clone()] = true
-        val pending = o.has("inline-price") && remaining > 0
+        val pending = (o.has("inline-price") || depthMarket(o) || periodMarket(o)) && remaining > 0
         appendChange(base,amount,amount.n,true,net != 0L || pending,label,book,o,&result)
     }
     for ((symbol,n) in changes) {
@@ -649,7 +663,7 @@ fun appendChange(base: Amount, current: Amount, change: Long, firstQuote: Boolea
     if (delta == 0L && !firstQuote) return
     val amount = quantity(delta,current.symbol,book.styles)
     val units = if (firstQuote) copyAmount(base) else copyAmount(amount)
-    val p = Posting("<Revalued>",units,amount,"","","",false,paired,"",0,false,false)
+    val p = Posting("<Revalued>",units,amount,"","","",false,paired,"",0,false,false,null)
     val t = Transaction(result.size,label.clone(),label.clone(),"","","Commodities revalued","","revaluation")
     result.add(Entry(t,mutableListOf(p)))
 }
@@ -695,7 +709,7 @@ fun zeroPricePosting(book: Book, o: Options): Boolean {
         val day = dateOf(e.transaction,o)
         if (day < first || day >= limit) continue
         for (p in e.posts) {
-            if (p.units.n == 0L || fixedLot(p.raw) || !selected(e.transaction,p,o)) continue
+            if (p.units.n == 0L || fixedHolding(p.raw) || !selected(e.transaction,p,o)) continue
             val value = valuation(p.units,day,book,o)
             if (value.n == 0L && value.symbol != p.units.symbol) return true
         }
@@ -734,8 +748,11 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     // Collapsed transactions consume chronological revaluations in grouped().
     if (!registerQuote(o) || o.has("--collapse") || o.has("--price") || o.has("--dc") || o.has("--no-revalued") ||
         projects(o,book.rewrites) || repeating(o)) return false
-    if (zeroPricePosting(book,o)) return true
-    if (!registerExchange(o)) return false
+    if (orderedDepth(book,o) || zeroPricePosting(book,o)) return true
+    if (!o.has("--depth") && book.names.contains("dated-market")) return true
+    // Synthetic market rows belong between sorted source postings.
+    // A grouped register still consumes chronological quote events.
+    if (!registerExchange(o)) return !o.has("--depth") && (o.has("--sort") || o.has("--sort-xacts"))
     if (o.has("--sort") || o.has("--market")) return true
     if (crossExchange(book,o)) return true
     var prior = ""
@@ -747,7 +764,7 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     return false
 }
 
-fun valuedEntries(entries: MutableList<Entry>, book: Book, o: Options): MutableList<Entry> {
+fun valuePeriods(entries: MutableList<Entry>, book: Book, o: Options): MutableList<Entry> {
     // Interval quotes apply to the entire preceding subtotal, including
     // postings entered out of order. Preserve input order within a day.
     if (o.command == "reg" && o.has("interval") && (o.has("--exchange") || o.has("--market"))) {
@@ -848,13 +865,14 @@ fun valueAll(entries: MutableList<Entry>, book: Book, o: Options, rates: Mutable
     var i = 0
     for (e in entries) {
         if (projected) lastDate = e.transaction.date.clone()
-        var day = dateOf(e.transaction,o)
+        var day = if (book.names.contains("dated-market") && depthMarket(o)) depthValueDate(e,o) else dateOf(e.transaction,o)
+        if (day == "") continue
         if (computed) {
             for (p in e.posts) {
                 if (!selected(e.transaction,p,o)) continue
                 count = count+1L
                 lastDate = postDate(e.transaction,p,o)
-                val units = if (fixedLot(p.raw)) 0L else p.units.n
+                val units = if (fixedHolding(p.raw)) 0L else p.units.n
                 // Deviation subtracts the total from the last posting.
                 add(&open,p.units.symbol,if (invert != deviation) -units else units)
                 if (deviation) {
@@ -890,10 +908,10 @@ fun valueAll(entries: MutableList<Entry>, book: Book, o: Options, rates: Mutable
             }
             if (!included) continue
             // Interval subtotals are dated at the start but priced at
-            // the inclusive end. A plot books one change at that start.
+            // the inclusive end unless effective depth resets the date.
             val band = bandKey(e.transaction,day,o,anchor)
             periodStart = before(band,"\0")
-            day = shifted(after(band,"\0"),-1)
+            day = if (effectivePeriod(o)) periodStart.clone() else shifted(after(band,"\0"),-1)
         }
         if (chronological && day > prior) {
             val deferred = zero && (deferredPeriod(open,fixed,prior,day,book,o) ||
@@ -914,7 +932,7 @@ fun valueAll(entries: MutableList<Entry>, book: Book, o: Options, rates: Mutable
         val posts = valuedPosts(t,e.posts,if (live && !o.has("--plopen")) day.clone() else limit.clone(),book,o,&open,&gains)
         if (zero && !o.has("--basis")) {
             for (p in posts) {
-                if (fixedLot(p.raw) && selected(t,p,o)) add(&fixed,p.weight.symbol,p.weight.n)
+                if (fixedHolding(p.raw) && selected(t,p,o)) add(&fixed,p.weight.symbol,p.weight.n)
             }
         }
         result.add(Entry(t,posts))
@@ -981,7 +999,7 @@ fun appendEquity(gains: MutableMap<String,Long>, projected: Boolean, projectedGa
         val account = if (custom == "") fallback.clone() else custom.clone()
         // The synthetic posting carries the cleared component as its
         // units and the whole adjustment as its display weight.
-        val post = Posting(account,quantity(-cleared,s,book.styles),amount,"","","",false,false,"",0,false,false)
+        val post = Posting(account,quantity(-cleared,s,book.styles),amount,"","","",false,false,"",0,false,false,null)
         val t = Transaction(result.size,limit.clone(),limit.clone(),"","","Unrealized","",if (credit) "unrealized-credit" else "unrealized")
         result.add(Entry(t,mutableListOf(post)))
     }

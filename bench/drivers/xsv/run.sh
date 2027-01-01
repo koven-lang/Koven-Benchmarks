@@ -15,6 +15,8 @@ python3 -B "$dir/../rust_text.py" xsv-join partition/tests partition/reference x
 python3 -B "$dir/join.py" xsv partition/reference receipts/join.json
 python3 -B "$dir/cli.py" xsv partition/reference receipts/cli.json
 python3 -B "$dir/frequency_errors.py" xsv partition/reference timed receipts/index.json
+python3 -B "$dir/file_cases.py" xsv partition/reference receipts/files.json
+python3 -B "$dir/chunk_cases.py" xsv partition/reference receipts/chunks.json
 python3 -B "$dir/frequency.py" xsv partition/reference receipts/frequency.json
 python3 -B "$dir/flatten.py" xsv partition/reference receipts/flatten.json
 python3 -B "$P/xsv_byte_checks.py" "$OUT/xsv" "$OUT/partition/reference" | tee receipts/records.txt

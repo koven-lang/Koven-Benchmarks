@@ -1,5 +1,6 @@
 """Compare graph order, raw loop diagnostics and exits with a local sbase tsort."""
 import argparse
+from itertools import chain
 import os
 from pathlib import Path
 import subprocess
@@ -23,6 +24,18 @@ def graphs():
     yield "repeat", b"root z root b b z root a a z root b z z\n" * 8192
 
 
+def construction_graphs():
+    # Visit in byte order even when a self-pair or a split line first declares a vertex.
+    yield "first-seen", b"z z z\x00skip\na b b z c z a a t t a a b b c b a"
+    # Repeated edges to one destination can be separated by other sources.
+    yield "duplicate-cycle", b"z a b a z a a b a z c a c a a z b a b b\n" * 4096
+    # Reverse insertion keeps the upstream linked-list search short.
+    yield "deep", b"".join(b"%05d %05d\n" % (i, i + 1) for i in reversed(range(16384)))
+    # Only a small, densely connected component remains after the first pass.
+    yield "late-cycle", (b"".join(b"!%04d !%04d\n" % (i, i) for i in reversed(range(2048)))
+                         + b"".join(b"%02d %02d\n" % (i, j) for i in range(20) for j in range(20)))
+
+
 def run(exe, flags, data):
     p = subprocess.run(["tsort", *flags], executable=exe, input=data, capture_output=True,
                        env=dict(os.environ, LC_ALL="C"), timeout=15)
@@ -31,7 +44,7 @@ def run(exe, flags, data):
 
 def check(exe, sbase, folder):
     count = 0
-    for name, data in graphs():
+    for name, data in chain(graphs(), construction_graphs()):
         expected = run(sbase, [], data)
         code, out, err = expected
         if code not in (0, 1, 2) or (code == 2) != (name == "odd"):
@@ -44,7 +57,7 @@ def check(exe, sbase, folder):
         if result != (code, b"", err) or observed != (None if code == 2 else out):
             raise ValueError((name, "file output, stderr or status mismatch"))
         count += 1
-    if count != 12:
+    if count != 16:
         raise ValueError("graph inventory")
     print(exe.name, count, "graphs matched sbase on stdout and file output")
 

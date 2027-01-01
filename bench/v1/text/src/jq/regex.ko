@@ -162,28 +162,3 @@ fun regexMatches(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int,
     }
     return out
 }
-
-fun regex(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int): MutableList<Int> {
-    val replace = n.name == "sub" || n.name == "gsub"
-    val count = argc(n)
-    val opt = if (replace) 2 else 1
-    if (count < opt || count > opt+1) syntaxError("Invalid regular expression arguments")
-    if (p.kind(x) != 4) return one(p.fail(describe(p,x)+" cannot be matched, as it is not a string"))
-    var out = empty()
-    val patterns = eval(t,arg(n,0),&p,x,env)
-    for (pattern in patterns) {
-        var id = pattern
-        var options = 0
-        if (p.kind(pattern) == 5 && p.size(pattern) > 0) {
-            id = p.at(pattern,0)
-            if (p.size(pattern) > 1) options = p.at(pattern,1)
-        }
-        val source = p.text(id)
-        val flags = if (count > opt) eval(t,arg(n,opt),&p,x,env) else one(options)
-        for (flag in flags) {
-            val chars = if (flag == 0) "" else p.text(flag)
-            append(&out,regexMatches(t,n,&p,x,env,source,chars))
-        }
-    }
-    return out
-}

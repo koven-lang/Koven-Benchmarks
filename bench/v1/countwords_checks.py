@@ -1,12 +1,15 @@
 """Check Go simple.go against countwords.run. Only ties may be reordered."""
 import argparse
+import base64
 from hashlib import sha256
 from itertools import groupby
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
+import tempfile
 
 REV = "d8c5cf3af2f58f4ca8b4f6d59cfd3329f815c453"
 TOO_LONG = (1, b"", b"bufio.Scanner: token too long\n")
@@ -42,6 +45,10 @@ def extra():
     for n in (65535, 65536):
         yield f"malformed-{n}", b"\xff" * n, n == 65536
         yield f"non-bmp-{n}", b"x" * (n - 4) + "😀".encode(), n == 65536
+    # Reject the entire input without printing counts from a valid prefix.
+    yield "overlong", b"ok " + b"x" * (8 * 1024 * 1024) + b" end", True
+    yield "cross-limit", b"z " + b"x" * 65535 + "😀".encode() + b" end", True
+    yield "truncated", b"ok " + b"x" * 65535 + b"\xf0\x80", True
     # Group into words so every scalar passes through the scanner without
     # introducing a million distinct keys or exceeding the token limit.
     scalars = "".join(chr(i) for i in range(0x110000) if not 0xD800 <= i <= 0xDFFF)
@@ -63,16 +70,75 @@ def directory_input(exe, directory):
         os.close(fd)
 
 
-def open_pipe(exe):
+def descriptor_input(exe, fd):
+    # Some hosts reopen /dev/stdin as a reader and then wait indefinitely.
+    try:
+        p = subprocess.run([exe], stdin=fd, capture_output=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return None
+    return p.returncode, p.stdout, p.stderr
+
+
+def write_only(exe):
+    # Pass the pipe's write end as fd 0. Keep the other end alive until exit.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb"), os.fdopen(writer, "wb"):
+        return descriptor_input(exe, writer)
+
+
+def socket_eof(exe):
+    # A readable socket can also fail to reopen via /dev/stdin on Darwin.
+    reader, peer = socket.socketpair()
+    with reader, peer:
+        peer.shutdown(socket.SHUT_WR)
+        return descriptor_input(exe, reader)
+
+
+def positioned_input(exe):
+    # Ignore the prefix at fd 0's inherited offset. The first 64 KiB read
+    # ends one byte into a three-byte separator between the two spellings.
+    with tempfile.TemporaryFile() as source:
+        source.write(b"ignored " + b" " * 65534 + b"A\xe2\x80\x80a")
+        source.seek(len(b"ignored "))
+        return descriptor_input(exe, source)
+
+
+def nonblocking_pipe(exe, prefix, tail):
+    # Delay the next bytes with a live writer. Keep the parent's reader open
+    # so a child exiting during the write still yields its actual diagnostic.
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb", buffering=0) as writer:
+        os.set_blocking(rd, False)
+        writer.write(prefix)
+        with subprocess.Popen([exe], stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                try:
+                    out, err = p.communicate(timeout=0.25)
+                    return "before tail", (p.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    writer.write(tail)
+                    writer.close()
+                out, err = p.communicate(timeout=5)
+                return "after tail", (p.returncode, out, err)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+
+def open_pipe(exe, data):
     # Do not send EOF until the scanner has had time to report its error.
     with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         # communicate() bounds the write as well as the wait. Its closing stdin
         # must not signal EOF before the first observation.
         with os.fdopen(os.dup(p.stdin.fileno()), "wb"):
             try:
-                out, err = p.communicate(b"x" * 65536, timeout=2)
+                out, err = p.communicate(data, timeout=2)
                 return "before EOF", (p.returncode, out, err)
             except subprocess.TimeoutExpired:
+                if not p.stdin.closed:
+                    p.kill()
+                    p.communicate()
+                    raise TimeoutError("pipe input was not fully delivered")
                 phase = "after EOF"
         try:
             out, err = p.communicate(timeout=5)
@@ -83,10 +149,57 @@ def open_pipe(exe):
         return phase, (p.returncode, out, err)
 
 
+def pipe_cases():
+    short = b"x" * 65535
+    yield "65535", short, ("after EOF", (0, short + b" 1\n", b""))
+    yield "65536", short + b"x", ("before EOF", TOO_LONG)
+    yield "prefix", b"ok " + short + b"x", ("before EOF", TOO_LONG)
+    yield "64 MiB + 3", b" " * (64 * 1024 * 1024) + b"A A", ("after EOF", (0, b"a 2\n", b""))
+
+
+def memory(ref, candidate):
+    # Keep the vocabulary fixed while increasing the input. Measure the
+    # programs individually, excluding any Python process feeding a pipe.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from bench_run import invoke, linux_launcher
+
+    failures = 0
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        launcher = linux_launcher(work) if sys.platform == "linux" else None
+        source = work / "input"
+        for size in (65536, 2**20, 64 * 2**20, 64 * 2**20 + 3):
+            # One oversized word or exactly two short words after padding.
+            oversized = size == 65536
+            suffix = b"" if oversized else b"A A"
+            block = (b"x" if oversized else b" ") * 65536
+            blocks, tail = divmod(size - len(suffix), len(block))
+            with source.open("wb") as stream:
+                for _ in range(blocks):
+                    stream.write(block)
+                stream.write(block[:tail] + suffix)
+            code, out, err = TOO_LONG if oversized else (0, b"a 2\n", b"")
+            for label, exe in (("Go", ref), ("Koven", candidate)):
+                row = invoke([exe], work, 60, out, err, launcher, stdin_path=source)
+                if row["timed_out"] or row.get("error") or not row["peak_rss_kib"]:
+                    raise ValueError((label, size, row))
+                # invoke.ok requires exit zero, even on an expected scanner error.
+                ok = (row["exit_code"] == code and all(
+                    row[key + "_len"] == len(data) and base64.b64decode(row[key + "_b64"]) == data
+                    for key, data in (("stdout", out), ("stderr", err))))
+                print("file bytes", size, label, "RSS KiB", row["peak_rss_kib"], "match", ok)
+                if not ok and label == "Go":
+                    raise ValueError(("unexpected Go result", size, row))
+                failures += not ok
+    return failures
+
+
 def check(args):
     args.candidate = args.candidate.resolve()
     base = args.upstream / "countwords"
-    ref = args.upstream / "bin/countwords"
+    ref = (args.upstream / "bin/countwords").resolve()
+    if ref.samefile(args.candidate):
+        raise ValueError("expected distinct binaries")
     if subprocess.check_output(["git", "-C", base, "rev-parse", "HEAD"], text=True).strip() != REV:
         raise ValueError("wrong countwords checkout")
     subprocess.run(["git", "-C", base, "diff", "--quiet", "HEAD", "--", "simple.go", "normalize.py",
@@ -96,7 +209,7 @@ def check(args):
                    or len(legacy["small"]) != 22):
         raise ValueError("reference changed since the prior replay")
     failures = 0
-    for label, cases, count in (("original", original(base), 22), ("extra", extra(), 18)):
+    for label, cases, count in (("original", original(base), 22), ("extra", extra(), 21)):
         passed = 0
         for total, (name, data, invalid) in enumerate(cases, 1):
             code, out, err = run(ref, data)
@@ -137,17 +250,41 @@ def check(args):
                 raise ValueError(("10x corpus mismatch", exe))
         print("10x Go and Koven", golden.count(b"\n"), "lines", sha256(golden).hexdigest())
     if args.limits:
-        if open_pipe(ref) != ("before EOF", TOO_LONG):
-            raise ValueError("unexpected Go open pipe result")
-        phase, result = open_pipe(args.candidate)
-        print("open pipe Go before EOF, Koven", phase, result)
-        failures += (phase, result) != ("before EOF", TOO_LONG)
-        data = b" " * (64 * 1024 * 1024) + b"A A"
-        if run(ref, data) != (0, b"a 2\n", b""):
-            raise ValueError("unexpected Go large input result")
-        actual = run(args.candidate, data)
-        print("64 MiB + 3 Go exit 0, Koven", actual[0], actual[1][:80], actual[2][:80])
-        failures += actual != (0, b"a 2\n", b"")
+        for name, probe, expected in (
+            ("write-only pipe", write_only, (1, b"", b"read /dev/stdin: bad file descriptor\n")),
+            ("readable socket EOF", socket_eof, (0, b"", b"")),
+            ("file offset and split separator", positioned_input, (0, b"a 2\n", b"")),
+        ):
+            if probe(ref) != expected:
+                raise ValueError(("unexpected Go descriptor result", name))
+            actual = probe(args.candidate)
+            print(name, "Go", expected, "Koven", actual if actual is not None else "timeout")
+            failures += actual != expected
+        for name, data, expected in pipe_cases():
+            if open_pipe(ref, data) != expected:
+                raise ValueError(("unexpected Go open pipe result", name))
+            phase, result = open_pipe(args.candidate, data)
+            print("open pipe", name, "Go", expected[0], "Koven", phase, "streams match", result == expected[1])
+            if result != expected[1]:
+                print("Koven", result[0], result[1][:80], result[2][:80])
+            failures += (phase, result) != expected
+    if args.nonblocking:
+        for name, prefix, tail, output in (
+            ("empty until EOF", b"", b"", b""),
+            ("empty until data", b"", b"A a", b"a 2\n"),
+            ("complete word", b"A ", b"a", b"a 2\n"),
+            ("split word", b"TE", b"A tea", b"tea 2\n"),
+            ("split scalar", b"\xc3", b"\x89 \xc3\xa9", b"\xc3\xa9 2\n"),
+        ):
+            expected = ("after tail", (0, output, b""))
+            observed = nonblocking_pipe(ref, prefix, tail)
+            if observed != expected:
+                raise ValueError(("unexpected Go nonblocking pipe result", name, observed))
+            actual = nonblocking_pipe(args.candidate, prefix, tail)
+            print("nonblocking pipe", name, "Go", observed, "Koven", actual)
+            failures += actual != expected
+    if args.memory:
+        failures += memory(ref, args.candidate)
     return int(bool(failures))
 
 
@@ -157,5 +294,7 @@ if __name__ == "__main__":
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--receipt", type=Path, help="check the previous corpus.json identities")
     parser.add_argument("--corpus", action="store_true", help="verify both programs against output.txt")
-    parser.add_argument("--limits", action="store_true", help="also require early rejection and >64 MiB support")
+    parser.add_argument("--limits", action="store_true", help="require fd 0 parity, early rejection and >64 MiB support")
+    parser.add_argument("--nonblocking", action="store_true", help="require fd 0 to wait for delayed pipe input")
+    parser.add_argument("--memory", action="store_true", help="compare regular-file results and report child peak RSS")
     sys.exit(check(parser.parse_args()))

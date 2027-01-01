@@ -1,11 +1,10 @@
 package wc
-// File input preserves exact byte boundaries. Use --utf8 when the host
-// would normally select a multibyte locale through the environment.
 import runes.scalar
 import runes.width
 import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
+import koven.system.getenv
 
 fun diagnostic(message: String): Unit {
     val status = stderr.write("wc: " + message + "\n")
@@ -17,26 +16,27 @@ fun usage(message: String): Nothing {
     exitProcess(1)
 }
 
-class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long, var chars: Long, var longest: Long) {
-    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean): Unit {
-        this.bytes = data.size.toLong()
-        if (!unicode) this.chars = this.bytes
+class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long, var chars: Long, var longest: Long,
+             var inWord: Boolean, var column: Long) {
+    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean, posix: Boolean, eof: Boolean): Int {
         val needWidth = flags.contains("L")
         val needWords = flags.contains("w")
-        if (!needWidth && !needWords && !flags.contains("l") && !(unicode && flags.contains("m"))) return
         if (!unicode && !needWidth) {
-            this.scanBytes(data, needWords)
-            return
+            this.scanBytes(data, needWords, posix)
+            return data.size
         }
-        var inWord = false
-        var col = 0L
+        var inWord = this.inWord
+        var col = this.column
         var i = 0
         while (i < data.size) {
             val c = if (unicode) scalar(data, i) else data[i].toInt()
+            // At a short read, a failed decode may only be missing its suffix.
+            // At EOF consume each invalid byte exactly as the whole-file scan did.
+            if (!eof && c < 0 && data.size-i < 4) break
             i = i + (if (unicode) width(c) else 1)
             if (unicode && c >= 0) this.chars = this.chars + 1L
             if (c == 10) this.lines = this.lines + 1L
-            if (needWords) inWord = this.countWord(c, unicode, inWord)
+            if (needWords) inWord = this.countWord(c, unicode, posix, inWord)
             if (needWidth) {
                 if (c == 10 || c == 13 || c == 12) col = 0L
                 else if (c == 9) col = col + 8L - col % 8L
@@ -45,19 +45,23 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
                 if (col > this.longest) this.longest = col
             }
         }
+        this.inWord = inWord
+        this.column = col
+        return i
     }
 
-    inout fun scanBytes(data: Array<UByte>, needWords: Boolean): Unit {
-        var inWord = false
+    inout fun scanBytes(data: Array<UByte>, needWords: Boolean, posix: Boolean): Unit {
+        var inWord = this.inWord
         for (byte in data) {
             val c = byte.toInt()
             if (c == 10) this.lines = this.lines + 1L
-            if (needWords) inWord = this.countWord(c, false, inWord)
+            if (needWords) inWord = this.countWord(c, false, posix, inWord)
         }
+        this.inWord = inWord
     }
 
-    inout fun countWord(c: Int, unicode: Boolean, inWord: Boolean): Boolean {
-        if (wordSpace(c, unicode)) return false
+    inout fun countWord(c: Int, unicode: Boolean, posix: Boolean, inWord: Boolean): Boolean {
+        if (wordSpace(c, unicode, posix)) return false
         if (!inWord) this.words = this.words + 1L
         return true
     }
@@ -72,17 +76,22 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
 }
 
 // GNU wc keeps U+001C–001F and U+0085 inside words but splits on U+2060.
-fun wordSpace(c: Int, unicode: Boolean): Boolean {
+fun wordSpace(c: Int, unicode: Boolean, posix: Boolean): Boolean {
     if (c < 128) return c == 32 || (c >= 9 && c <= 13)
-    // GNU wc 9.12 in the default C locale also splits on the raw byte 0xA0.
-    if (!unicode) return c == 160
-    return c == 8288 || Char(c).isWhitespace()
+    // In macOS en_US.UTF-8 the no-break spaces remain locale whitespace
+    // even in POSIX mode. GNU adds WORD JOINER and raw C-locale 0xA0.
+    if (!unicode) return !posix && c == 160
+    return (!posix && c == 8288) || Char(c).isWhitespace()
 }
 
 // Common combining marks, CJK and emoji. Full wcwidth depends on the host.
 fun cellWidth(c: Int): Long {
-    if ((c >= 768 && c <= 879) || (c >= 8203 && c <= 8207) || c == 8288 ||
-        (c >= 65024 && c <= 65039)) return 0L
+    // Zero-width marks and formatting controls observed with GNU 9.12 on macOS.
+    if (c == 0xAD || (c >= 0x0300 && c <= 0x036F) || (c >= 0x1AB0 && c <= 0x1AFF) ||
+        (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x200B && c <= 0x200F) ||
+        (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
+        (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F) ||
+        (c >= 0xFE20 && c <= 0xFE2F) || c == 0xFEFF) return 0L
     if ((c >= 4352 && c <= 4447) || (c >= 11904 && c <= 42191) ||
         (c >= 44032 && c <= 55203) || (c >= 63744 && c <= 64255) ||
         (c >= 65281 && c <= 65376) || (c >= 127744 && c <= 129791) ||
@@ -139,12 +148,41 @@ fun suffix(s: String, start: Int): String {
     }
 }
 
+// Read the inherited descriptor, including for --files0-from=-. Reopening
+// /dev/stdin can start at zero instead of the caller's current offset.
+fun stdinBytes(): Result<Array<UByte>, IoError> {
+    var data: MutableList<UByte> = mutableListOf()
+    while (true) {
+        val remaining = 67108864-data.size
+        val chunk = stdin.readBytes(if (remaining < 65536) remaining+1 else 65536)?
+        if (chunk == null) break
+        if (chunk.size > remaining)
+            return Err(IoError(IoErrorKind.LimitExceeded, "stdin.readBytes", null, "file is larger than maxBytes",IoErrorReason.Unspecified))
+        for (byte in chunk) { data.add(byte) }
+    }
+    return Ok(Array<UByte>(data.size) { i -> data[i] })
+}
+
+fun inputReason(path: String, err: IoError): String {
+    if (path != "-") return readReason(path,err)
+    val info = stdin.info()
+    if (info is Ok && info.success.kind == StreamKind.Directory) return "Is a directory"
+    return err.description.clone()
+}
+
+fun readNames(path: String): Result<String, IoError> {
+    if (path != "-") return File.readText(path, 67108864)
+    val bytes = stdinBytes()?
+    val text = decodeUtf8(bytes)
+    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding, "stdin.readBytes", null, "file is not valid UTF-8",IoErrorReason.Unspecified))
+    return Ok(text.success)
+}
+
 fun namesFrom(path: String, inout paths: MutableList<String>): Boolean {
-    val file = if (path == "-") "/dev/stdin" else path.clone()
-    val raw = File.readText(file, 67108864)
+    val raw = readNames(path)
     when (raw) {
         is Err -> {
-            val reason = readReason(path,raw.error)
+            val reason = inputReason(path,raw.error)
             if (reason == "Is a directory") {
                 diagnostic(quotedName(path,false)+": read error: "+reason)
                 return false
@@ -169,32 +207,75 @@ fun namesFrom(path: String, inout paths: MutableList<String>): Boolean {
     return true
 }
 
-// There is no stat on an open handle. For oversized regular files, -c
-// can still recover the byte count by enumerating the parent. Symlinks
-// and streams deliberately fall back to the original read failure.
-fun fileSize(path: String): Long {
-    val bytes = path.toBytes()
-    var i = bytes.size
-    while (i > 0 && bytes[i - 1].toInt() != 47) { i = i - 1 }
-    var parent = "."
-    if (i > 0) {
-        val dir = path.sliceBytes(0, i)
-        when (dir) {
-            is Ok -> parent = dir.success
-            is Err -> return -1L
-        }
-    }
-    val name = suffix(path, i)
-    val entries = Directory.list(parent, 100000)
-    when (entries) {
-        is Ok -> {
-            for (item in entries.success) {
-                if (item.name == name) return item.size ?: -1L
+fun newCounts(path: String): Counts = Counts(path.clone(),0L,0L,0L,0L,0L,false,0L)
+
+fun readCounts(path: String, flags: String, unicode: Boolean, posix: Boolean): Result<Counts,IoError> {
+    var row = newCounts(path)
+    // In the byte locale -m also counts bytes. Drain the inherited
+    // descriptor once, without retaining each byte or reopening stdin.
+    val source: FileSource? = if (path == "-") null else File.source(path)?
+    if (flags == "c" || (!unicode && (flags == "m" || flags == "mc" || flags == "cm"))) {
+        // Preserve the large-file shortcut, but check the open handle.
+        // Inherited descriptors and aliases may start at a nonzero offset.
+        if (source != null && !path.startsWith("/dev/")) {
+            val meta = source.metadata()
+            if (meta is Ok) {
+                val size = meta.success.size ?: 0L
+                if (size > 67108864L) {
+                    val entry = File.linkMetadata(path)
+                    if (entry is Ok && entry.success.kind == DirectoryEntryKind.File)
+                        return Ok(Counts(path.clone(),0L,0L,size,size,0L,false,0L))
+                }
             }
         }
-        is Err -> return -1L
+        while (true) {
+            val chunk = if (source == null) stdin.readBytes(65536)? else source.read(65536)?
+            if (chunk == null) break
+            row.bytes = row.bytes+chunk.size.toLong()
+        }
+        row.chars = row.bytes
+    } else {
+        var tail = Array<UByte>(0) { i -> 0u }
+        while (true) {
+            val chunk = if (source == null) stdin.readBytes(65536)? else source.read(65536)?
+            if (chunk == null) break
+            row.bytes = row.bytes+chunk.size.toLong()
+            val data = if (tail.size == 0) chunk else Array<UByte>(tail.size+chunk.size) { i ->
+                if (i < tail.size) tail[i] else chunk[i-tail.size]
+            }
+            val used = row.scan(data,flags,unicode,posix,false)
+            tail = Array<UByte>(data.size-used) { i -> data[used+i] }
+        }
+        if (tail.size > 0) row.scan(tail,flags,unicode,posix,true)
+        if (!unicode) row.chars = row.bytes
     }
-    return -1L
+    return Ok(row)
+}
+
+// The first nonempty setting selects LC_CTYPE. Recognize UTF-8 codeset
+// spellings only. There is no query for the host's installed locales.
+fun utf8Locale(): Boolean {
+    for (key in arrayOf("LC_ALL", "LC_CTYPE", "LANG")) {
+        val setting = getenv(key)
+        if (setting is Err) return false
+        val name = setting.success ?: ""
+        if (name != "") return name.endsWith(".UTF-8") || name.endsWith(".utf-8")
+    }
+    return false
+}
+
+fun posixMode(): Boolean {
+    val setting = getenv("POSIXLY_CORRECT")
+    // Even a non-UTF-8 value establishes presence.
+    if (setting is Err) return setting.error.kind == IoErrorKind.InvalidEncoding
+    return setting.success != null
+}
+
+fun regularStdinSize(): Long {
+    val input = stdin.info()
+    if (input is Err) return -1L
+    if (input.success.kind != StreamKind.File) return -1L
+    return input.success.size ?: -1L
 }
 
 public fun run(args: Array<String>): Unit {
@@ -204,15 +285,28 @@ public fun run(args: Array<String>): Unit {
     var names = ""
     var listed = false
     var options = true
-    var unicode = false
-    var regular = false
+    var unicode = utf8Locale()
+    var posix = posixMode()
+    var regularSize = regularStdinSize()
+    var regular = regularSize >= 0L
     var i = 0
     while (i < args.size) {
         val arg = if (options) expanded(args[i]) else args[i].clone()
-        if (!options || !arg.startsWith("-") || arg == "-") paths.add(arg.clone())
+        if (!options || !arg.startsWith("-") || arg == "-") {
+            paths.add(arg.clone())
+            if (posix) options = false
+        }
         else if (arg == "--") options = false
         else if (arg == "--utf8") unicode = true
+        else if (arg == "--posixly-correct") posix = true
         else if (arg == "--regular-stdin") regular = true
+        else if (arg.startsWith("--regular-stdin=")) {
+            val size = parseInt(suffix(arg, 16))
+            if (size is Err) usage("invalid regular stdin size")
+            if (size.success < 0) usage("invalid regular stdin size")
+            regularSize = size.success.toLong()
+            regular = true
+        }
         else if (arg == "--debug") {
             val result = stderr.write("wc: using scalar loop\n")
             if (result is Err) exitProcess(1)
@@ -257,10 +351,10 @@ public fun run(args: Array<String>): Unit {
         failed = !namesFrom(names, &paths)
     }
     var list: MutableList<Counts> = mutableListOf()
-    var all = Counts("total", 0L, 0L, 0L, 0L, 0L)
+    var all = newCounts("total")
     // A regular stdin contributes its size for every operand, but a
-    // second "-" is at EOF. Reopening /dev/stdin on Linux would rewind it.
-    var stdinBytes = -1L
+    // second "-" is at EOF.
+    var stdinSize = -1L
     var widthAdjustment = 0L
     var nonregular = false
     var number = 0
@@ -277,42 +371,33 @@ public fun run(args: Array<String>): Unit {
             failed = true
             continue
         }
-        val file = if (path == "-") "/dev/stdin" else path.clone()
         if (path == "-" && !regular) nonregular = true
-        if (path == "-" && stdinBytes >= 0L) {
-            if (regular) widthAdjustment = widthAdjustment+stdinBytes
-            list.add(Counts(path.clone(),0L,0L,0L,0L,0L))
+        if (path == "-" && stdinSize >= 0L) {
+            if (regular) widthAdjustment = widthAdjustment+stdinSize
+            if (total != "only") list.add(newCounts(path))
             continue
         }
-        val data = File.readBytes(file, 67108864)
+        val data = readCounts(path,flags,unicode,posix)
         when (data) {
             is Ok -> {
-                var row = Counts(path.clone(), 0L, 0L, 0L, 0L, 0L)
-                row.scan(data.success, flags, unicode)
+                val row = data.success
                 if (path == "-") {
-                    stdinBytes = row.bytes
-                    // GNU does not include pipe data in the pre-read size.
-                    if (!regular) widthAdjustment = widthAdjustment-stdinBytes
+                    // A pre-positioned descriptor only yields the unread suffix.
+                    // Only its column width uses the host's full file size.
+                    stdinSize = if (regularSize >= 0L) regularSize else row.bytes
+                    if (regular) widthAdjustment = widthAdjustment+(stdinSize-row.bytes)
+                    else widthAdjustment = widthAdjustment-row.bytes
                 }
                 all.include(row)
-                list.add(row)
+                if (total != "only") list.add(row)
             }
             is Err -> {
-                if (flags == "c" && path != "-" && data.error.kind == IoErrorKind.LimitExceeded) {
-                    val bytes = fileSize(path)
-                    if (bytes >= 0L) {
-                        val row = Counts(path.clone(), 0L, 0L, bytes, 0L, 0L)
-                        all.include(row)
-                        list.add(row)
-                        continue
-                    }
-                }
-                val reason = readReason(file,data.error)
+                val reason = inputReason(path,data.error)
                 // Opening a directory succeeds. A failed read emits a
                 // zero row, unlike an open failure.
                 if (reason == "Is a directory") {
                     nonregular = true
-                    list.add(Counts(path.clone(),0L,0L,0L,0L,0L))
+                    if (total != "only") list.add(newCounts(path))
                 }
                 diagnostic(quotedName(path,false)+": "+reason)
                 failed = true

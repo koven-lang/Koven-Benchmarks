@@ -178,12 +178,10 @@ fun parallel(t: Table, cols: MutableList<Int>, plan: StatsPlan, limit: Int): Str
     }
 }
 
-fun stats(t: Table, o: Options): String {
-    val cols = columns(t, o.option("--select", ""), o.first())
+fun stats(t: Table, o: Options, selection: ColumnPlan, indexed: Int): String {
+    val cols = selectedColumns(t,selection,o.first(),false)
     val all = o.has("--everything")
     val delim = joinDelimiter(o.option("--output","-"))
-    val indexed = indexedCount(o.file(0),o)
-    if (indexed >= 0 && indexed != t.rows()) die("Index row count differs from input")
     val jobs = o.amount("--jobs",0)
     // -j 0 uses a host-dependent CPU count. Only explicit row boundaries
     // are known here. With fewer records than jobs xsv uses a single chunk.

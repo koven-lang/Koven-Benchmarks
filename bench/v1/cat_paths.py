@@ -28,11 +28,6 @@ def check(original, candidate, report):
             ref, got = invoke(original), invoke(candidate)
             if ref[0] != 1 or (mode != "append-merge" and not ref[2]):
                 raise ValueError(("expected sbase read/open error", args, ref))
-            if group == "host":
-                fallback = "No such file or directory" if "/" in args[0] else "file operation failed"
-                limit = (1, b"", f"cat: open {args[0]}: {fallback}\n".encode())
-                if got not in (ref, limit):
-                    raise ValueError(("unexpected host result", args, ref, got))
             rows.append(dict(group=group, mode=mode, args=args, reference=repr(ref),
                              candidate=repr(got), match=ref == got))
 
@@ -40,11 +35,17 @@ def check(original, candidate, report):
             if group in ("usage", "input", "directory-stdin"):
                 continue
             compare(group, "pipe", args)
-            if group != "host":
-                compare(group, "append-merge", ["-u", "--", "input", args[-1], "-", "odd", "-"])
+            compare(group, "append-merge", ["-u", "--", "input", args[-1], "-", "odd", "-"])
+        # Confirm a traversable prefix still reports the overlong component.
+        for prefix in ("./dir//", "link-dir/", str(work / "dir") + "/"):
+            compare("length", "pipe", [prefix + "x"*257])
+        limit = os.pathconf(work, "PC_PATH_MAX")
+        for size in (limit-1, limit):
+            compare("length", "pipe", ["missing/" + "x" * (size-8)])
+        compare("length", "pipe", ["./" * (limit//2) + "x"*257])
         for args in ([], ["--"], ["/dev/stdin"], ["-"], ["-u", "-", "-"], ["-", "input", "input/child", "-"]):
             compare("directory-stdin", "dirfd", args)
-    if binaries != (digest(original), digest(candidate)) or len(rows) != 61:
+    if binaries != (digest(original), digest(candidate)) or len(rows) != 86:
         raise ValueError("incomplete replay or executable changed")
     with report.open("x") as f:
         json.dump(dict(system=platform.system(), machine=platform.machine(), driver=digest(Path(__file__)),
@@ -53,7 +54,7 @@ def check(original, candidate, report):
     for group in dict.fromkeys(r["group"] for r in rows):
         subset = [r for r in rows if r["group"] == group]
         print(group, sum(r["match"] for r in subset), "/", len(subset))
-    return int(any(not r["match"] for r in rows if r["group"] != "host"))
+    return int(any(not r["match"] for r in rows))
 
 
 if __name__ == "__main__":

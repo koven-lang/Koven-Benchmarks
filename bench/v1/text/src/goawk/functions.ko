@@ -61,7 +61,7 @@ fun indexOf(s: String, find: String, chars: Boolean): Int {
 }
 
 fun splitArray(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
-    if (count(n) < 2) problem("split requires a target array")
+    if (count(n) < 2) runtimeError(vm,"split requires a target array")
     val value = argument(t,n,0,&vm,&store)
     if (vm.flow != "") return nil()
     val target = nameAt(t,arg(n,1))
@@ -97,14 +97,15 @@ fun replacement(spec: Array<Char>, input: String): String = buildString { b ->
 }
 
 fun substitute(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
-    if (count(n) < 2) problem("sub requires pattern and replacement")
+    if (count(n) < 2) runtimeError(vm,"sub requires pattern and replacement")
     val source = regexText(t,arg(n,0),&vm,&store)
     val id = cache(&vm,&store,source)
     val spec = argument(t,n,1,&vm,&store)
     if (vm.flow != "") return nil()
     val repl = text(vm,spec).toCharArray()
     val target = place(t,if (count(n) == 2) 0 else arg(n,2),&vm,&store)
-    val input = text(vm,get(vm,store,target))
+    val value = get(&vm,&store,target)
+    val input = text(vm,value)
     val view = charView(input.toCharArray())
     borrow val a = view.chars
     var pieces: MutableList<String> = mutableListOf()
@@ -134,7 +135,7 @@ fun substitute(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mu
     return integer(matched)
 }
 
-fun numericFunc(name: String, a: Double, b: Double): Value {
+fun numericFunc(vm: Machine, name: String, a: Double, b: Double): Value {
     if (name == "int") return num(trunc(a))
     if (name == "sin") return num(sine(a))
     if (name == "cos") return num(cosine(a))
@@ -150,7 +151,7 @@ fun numericFunc(name: String, a: Double, b: Double): Value {
         if (b < 0.0) return num(arctangent(a/b)+(if (a < 0.0) -3.141592653589793 else 3.141592653589793))
         return num(if (a < 0.0) -1.5707963267948966 else if (a > 0.0) 1.5707963267948966 else 0.0)
     }
-    unsupported(name)
+    runtimeUnsupported(vm,name)
 }
 
 fun builtin(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: MutableMap<String,Value>): Value {
@@ -188,7 +189,7 @@ fun builtin(t: MutableList<Node>, n: Node, inout vm: Machine, inout store: Mutab
         return vm.str(substring(s,start,size,vm.chars))
     }
     if (name == "close" || name == "fflush" || name == "system") return ioFunction(&vm,&store,name,s)
-    return numericFunc(name,numberOf(vm,x),numberOf(vm,y))
+    return numericFunc(vm,name,numberOf(vm,x),numberOf(vm,y))
 }
 
 // Array arguments alias the caller's map. Scalars and trailing locals are
@@ -204,13 +205,13 @@ fun bindParams(t: MutableList<Node>, n: Node, def: Int, frame: Int,
                inout vm: Machine, inout store: MutableMap<String,Value>): Unit {
     var i = 0
     while (i < arity(t,def)) {
-        val param = nameAt(t,argAt(t,def,i))
-        val key = "${frame}:"+param
+        val param = argAt(t,def,i)
+        val key = "${frame}:"+t[param].name
         var value = nil()
         if (i < count(n)) {
             val actual = arg(n,i)
-            if (kindAt(t,actual) == "var" && store.contains("?"+n.name+":"+param)) {
-                val id = arrayId(&vm,&store,nameAt(t,actual))
+            if (kindAt(t,actual) == "var" && store.contains("?"+n.name+":"+t[param].name)) {
+                val id = arrayId(&vm,&store,t[actual].name)
                 value = Value(4,0.0,id)
             } else value = eval(t,actual,&vm,&store)
         }
@@ -223,8 +224,7 @@ fun popFrame(t: MutableList<Node>, def: Int, frame: Int, inout store: MutableMap
     var i = arity(t,def)
     while (i > 0) {
         i = i-1
-        val param = nameAt(t,argAt(t,def,i))
-        val old = store.remove("${frame}:"+param)
+        val old = store.remove("${frame}:"+t[argAt(t,def,i)].name)
     }
 }
 
@@ -237,7 +237,7 @@ fun userFunction(t: MutableList<Node>, n: Node, def: Int, inout vm: Machine, ino
     val last = if (size > 0) argAt(t,body,size-1) else 0
     val tail = left(t,last)
     val lastKind = kindAt(t,last)
-    val recur = (lastKind == "expr" || lastKind == "return") && kindAt(t,tail) == "call" && nameAt(t,tail) == n.name
+    val recur = (lastKind == "expr" || lastKind == "return") && kindAt(t,tail) == "call" && t[tail].name == n.name
     var frame = vm.unique()
     bindParams(t,n,def,frame,&vm,&store)
     if (vm.flow != "") return nil()
@@ -245,7 +245,7 @@ fun userFunction(t: MutableList<Node>, n: Node, def: Int, inout vm: Machine, ino
     var result = nil()
     while (true) {
         depth = depth+1
-        if (depth > 1000) problem("calling \""+n.name+"\" exceeded maximum call depth of 1000")
+        if (depth > 1000) runtimeError(vm,"calling \""+n.name+"\" exceeded maximum call depth of 1000")
         vm.frame = frame
         var i = 0
         val end = if (recur) size-1 else size

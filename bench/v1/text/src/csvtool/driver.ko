@@ -160,7 +160,73 @@ fun frequencyHelp(): String =
     "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
     "                           Must be a single character. (default: ,)\n"
 
+// xsv 0.13.0 src/cmd/split.rs USAGE, distributed under the Unlicense.
+fun splitHelp(): String =
+    "Splits the given CSV data into chunks.\n" +
+    "\n" +
+    "The files are written to the directory given with the name '{start}.csv',\n" +
+    "where {start} is the index of the first record of the chunk (starting at 0).\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv split [options] <outdir> [<input>]\n" +
+    "    xsv split --help\n" +
+    "\n" +
+    "split options:\n" +
+    "    -s, --size <arg>       The number of records to write into each chunk.\n" +
+    "                           [default: 500]\n" +
+    "    -j, --jobs <arg>       The number of spliting jobs to run in parallel.\n" +
+    "                           This only works when the given CSV data has\n" +
+    "                           an index already created. Note that a file handle\n" +
+    "                           is opened for each job.\n" +
+    "                           When set to '0', the number of jobs is set to the\n" +
+    "                           number of CPUs detected.\n" +
+    "                           [default: 0]\n" +
+    "    --filename <filename>  A filename template to use when constructing\n" +
+    "                           the names of the output files.  The string '{}'\n" +
+    "                           will be replaced by a value based on the value\n" +
+    "                           of the field, but sanitized for shell safety.\n" +
+    "                           [default: {}.csv]\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -n, --no-headers       When set, the first row will NOT be interpreted\n" +
+    "                           as column names. Otherwise, the first row will\n" +
+    "                           appear in all chunks as the header row.\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
+// xsv 0.13.0 src/cmd/partition.rs USAGE, distributed under the Unlicense.
+fun partitionHelp(): String =
+    "Partitions the given CSV data into chunks based on the value of a column\n" +
+    "\n" +
+    "The files are written to the output directory with filenames based on the\n" +
+    "values in the partition column and the `--filename` flag.\n" +
+    "\n" +
+    "Usage:\n" +
+    "    xsv partition [options] <column> <outdir> [<input>]\n" +
+    "    xsv partition --help\n" +
+    "\n" +
+    "partition options:\n" +
+    "    --filename <filename>  A filename template to use when constructing\n" +
+    "                           the names of the output files.  The string '{}'\n" +
+    "                           will be replaced by a value based on the value\n" +
+    "                           of the field, but sanitized for shell safety.\n" +
+    "                           [default: {}.csv]\n" +
+    "    -p, --prefix-length <n>  Truncate the partition column after the\n" +
+    "                           specified number of bytes when creating the\n" +
+    "                           output file.\n" +
+    "\n" +
+    "Common options:\n" +
+    "    -h, --help             Display this message\n" +
+    "    -n, --no-headers       When set, the first row will NOT be interpreted\n" +
+    "                           as column names. Otherwise, the first row will\n" +
+    "                           appear in all chunks as the header row.\n" +
+    "    -d, --delimiter <arg>  The field delimiter for reading CSV data.\n" +
+    "                           Must be a single character. (default: ,)\n"
+
 fun commandUsage(cmd: String, reason: String): Nothing {
+    if (cmd == "partition") die(reason + "\n\nUsage:\n    xsv partition [options] <column> <outdir> [<input>]\n    xsv partition --help")
+    if (cmd == "split") die(reason + "\n\nUsage:\n    xsv split [options] <outdir> [<input>]\n    xsv split --help")
     if (cmd != "join") die(reason + "\n\nUsage:\n    xsv ${cmd} [options] [<input>]")
     die(reason + "\n\nUsage:\n    xsv join [options] <columns1> <input1> <columns2> <input2>\n    xsv join --help")
 }
@@ -226,6 +292,11 @@ fun sliceHelp(): String =
 
 fun validateFlag(cmd: String, name: String, key: String): Unit {
     val flags = if (cmd == "slice") arrayOf("--start","--end","--len","--index","--help","--output","--no-headers","--delimiter")
+                else if (cmd == "stats") arrayOf("--select","--jobs","--everything","--mode","--cardinality",
+                        "--median","--nulls","--output","--no-headers","--delimiter")
+                else if (cmd == "sample") arrayOf("--seed","--output","--no-headers","--delimiter")
+                else if (cmd == "partition") arrayOf("--filename","--prefix-length","--help","--no-headers","--delimiter")
+                else if (cmd == "split") arrayOf("--size","--jobs","--filename","--help","--no-headers","--delimiter")
                 else if (cmd == "flatten") arrayOf("--condense","--separator","--help","--no-headers","--delimiter")
                 else if (cmd == "frequency") arrayOf("--select","--limit","--asc","--no-nulls",
                         "--jobs","--help","--output","--no-headers","--delimiter")
@@ -326,9 +397,13 @@ fun normalizeCount(inout flags: MutableMap<String,String>, key: String): Unit {
     if (!flags.contains(key)) return
     val raw = flag(flags,key,"")
     val text = if (raw == "") "0" else raw
+    flags[key.clone()] = unsignedCount(text,key).toString()
+}
+
+fun unsignedCount(text: String, key: String): Int {
     val n = selectorNumber(text)
     if (n is Err) die("Could not deserialize '" + text + "' to u64 for '" + key + "'.")
-    flags[key.clone()] = if (n.success > 2147483647uL) "2147483647" else "${n.success}"
+    return if (n.success > 2147483647uL) 2147483647 else n.success.toInt()
 }
 
 fun options(args: Array<String>, timed: Boolean): Options {
@@ -337,7 +412,9 @@ fun options(args: Array<String>, timed: Boolean): Options {
     if (timed && cmd != "frequency") die("Expected frequency command")
     var flags: MutableMap<String, String> = mutableMapOf()
     var files: MutableList<String> = mutableListOf()
-    val strict = cmd == "slice" || cmd == "join" || cmd == "flatten" || cmd == "frequency"
+    val fileCommand = cmd == "partition" || cmd == "split"
+    val indexedOutput = cmd == "stats" || cmd == "sample"
+    val strict = indexedOutput || fileCommand || cmd == "slice" || cmd == "join" || cmd == "flatten" || cmd == "frequency"
     var active = true
     var duplicate = false
     var i = 1
@@ -364,7 +441,8 @@ fun options(args: Array<String>, timed: Boolean): Options {
             j = if (!longName) j+name.byteLength()-1 else if (eq < 0) end else eq+1
             val key = if (strict && name == "-h") "--help" else optionName(cmd,name)
             if (strict) {
-                if (!timed || (key != "--data-time" && key != "--index-time")) validateFlag(cmd,name,key)
+                val host = fileCommand && (key == "--paths" || key == "--host-input")
+                if (!host && (!timed || (key != "--data-time" && key != "--index-time"))) validateFlag(cmd,name,key)
                 if (flags.contains(key)) duplicate = true
             }
             if (takesValue(cmd,key)) {
@@ -407,6 +485,27 @@ fun options(args: Array<String>, timed: Boolean): Options {
             if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
         }
     }
+    if (indexedOutput) {
+        val required = if (cmd == "sample") 1 else 0
+        if (duplicate || files.size < required || files.size > required+1) commandUsage(cmd,"Invalid arguments.")
+        if (cmd == "stats") normalizeCount(&flags,"--jobs")
+        val delim = flag(flags,"--delimiter",",")
+        if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
+    }
+    if (fileCommand) {
+        val required = if (cmd == "partition") 2 else 1
+        val help = files.size == 0 && flags.size == 1 && flags.contains("--help")
+        if (duplicate || files.size > required+1 || (files.size < required && !help)) commandUsage(cmd,"Invalid arguments.")
+        if (!flags.contains("--help")) {
+            if (cmd == "partition") normalizeCount(&flags,"--prefix-length")
+            else {
+                normalizeCount(&flags,"--size")
+                normalizeCount(&flags,"--jobs")
+            }
+            val delim = flag(flags,"--delimiter",",")
+            if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
+        }
+    }
     return Options(cmd, files, flags)
 }
 
@@ -429,6 +528,10 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         val indexTime = timestamp(o,"--index-time")
     }
     val cmd = o.cmd.clone()
+    if ((cmd == "partition" || cmd == "split") && o.has("--help")) {
+        stdout.write(if (cmd == "partition") partitionHelp() else splitHelp())?
+        return stdout.flush()
+    }
     if ((cmd == "flatten" || cmd == "frequency" || cmd == "slice") && o.has("--help")) {
         val text = if (cmd == "slice") sliceHelp() else if (cmd == "flatten") flattenHelp() else frequencyHelp()
         stdout.write(text)?
@@ -459,28 +562,48 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         // resolving header names and consuming rows.
         val plan = parseColumns(o.option("--select",""))
         val dest = o.option("--output","-")
-        if (dest != "-") File.writeBytes(dest,Array<UByte>(0) { i -> 0u })?
-        val index = indexedCount(path,o)
+        if (dest != "-") {
+            checkOutput(path,dest,hasIndex(path))
+            File.writeBytes(dest,Array<UByte>(0) { i -> 0u })?
+        }
         val input = load(path,o)
+        val index = indexedCount(path,o)
         return writeOutput(o,frequency(input,o,plan),true)
     }
     if (cmd == "slice") {
-        val index = sliceIndex(path)
+        val index = readIndex(path,false)
+        val dest = o.option("--output","-")
+        if (dest != "-") checkOutput(path,dest,hasIndex(path))
         val input = load(path,o)
         return writeOutput(o,slice(input,o,index),true)
+    }
+    if (cmd == "stats" || cmd == "sample") {
+        // Parse arguments before opening the output. Keep one writer alive
+        // across index validation so FIFO readers do not see an early EOF.
+        val size = if (cmd == "sample") unsignedCount(o.file(0),"<sample-size>") else 0
+        val seed = o.amount("--seed",0)
+        val plan = parseColumns(o.option("--select",""))
+        val dest = o.option("--output","-")
+        val indexed = dest != "-" && hasIndex(path)
+        if (dest != "-") checkOutput(path,dest,indexed)
+        if (indexed) {
+            val writer = File.sink(dest,false)?
+            writer.write(indexedResult(path,o,plan,size,seed))?
+            return writer.close()
+        }
+        return writeOutput(o,indexedResult(path,o,plan,size,seed),false)
     }
     if (cmd == "count") {
         val count = indexedCount(path,o)
         if (count >= 0) return printCount(count,o.first())
     }
+    if (cmd == "split" || cmd == "partition") return distribute(path,o)
     var binary = false
     val table = loadRecords(path,o,&binary)
-    if (cmd == "split" || cmd == "partition") return distribute(table,o)
     if (cmd == "index") return writeIndex(table, path, o)
     if (cmd == "count") return printCount(table.rows(),o.first())
     val output = when (cmd) {
         "select" -> select(table,o,binary)
-        "stats" -> stats(table, o)
         "sort" -> ordered(table, o, binary)
         "headers" -> headers(table, o)
         "table" -> showTable(table, o)
@@ -488,12 +611,19 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         "cat" -> catTables(table, o)
         "search" -> search(table, o, binary)
         "input" -> records(table,o)
-        "sample" -> sample(table,path,o)
         "fmt" -> records(table, o)
         "fixlengths" -> records(table, o)
         else -> die("Unknown command: " + cmd)
     }
     return writeOutput(o,output,binary)
+}
+
+fun indexedResult(path: String, o: Options, plan: ColumnPlan, size: Int, seed: Int): String {
+    val indexed = indexedCount(path,o)
+    val t = load(path,o)
+    if (indexed >= 0 && indexed != t.rows()) die("Index row count differs from input")
+    if (o.cmd == "stats") return stats(t,o,plan,indexed)
+    return sample(t,o,size,seed,indexed)
 }
 
 fun writeOutput(o: Options, output: String, binary: Boolean): Result<Unit,IoError> {

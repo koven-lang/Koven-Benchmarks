@@ -44,7 +44,7 @@ fun lotAnnotation(lot: Lot): String {
 }
 
 fun primaryLotDate(t: Transaction, p: Posting): String {
-    val local = noteDay(p.note,false)
+    val local = postingDay(p,false)
     return if (local == "") t.date.clone() else date(local,before(t.date,"/"))
 }
 
@@ -93,7 +93,7 @@ fun saleLeg(p: Posting, quantity: Long, suffix: String, cost: Long): Posting {
         } else raw = raw+marker+after(text," @").trim()
     }
     return Posting(p.account.clone(),units,weight,p.note.clone(),raw,p.marker.clone(),p.virtual,p.implied,
-        p.original.clone(),p.line,p.generated,p.separateNote)
+        p.original.clone(),p.line,p.generated,p.separateNote,copyOrigin(p.origin))
 }
 
 fun sell(t: Transaction, p: Posting, stock: Inventory, inout pending: Inventory,
@@ -154,5 +154,5 @@ fun hasExchange(posts: MutableList<Posting>): Boolean {
 }
 
 fun inferredLot(p: Posting, o: Options): Boolean =
-    matching(o) && !p.implied && !hasDetails(p.raw) && !hasTrade(p.raw) && p.units.n != 0L &&
+    (matching(o) || wideLotReport(o) || o.pairRates.contains(p.line) || o.has("balance-lots") || o.has("lot-amount") || o.has("--market")) && !p.implied && !hasDetails(p.raw) && !hasTrade(p.raw) && p.units.n != 0L &&
         p.units.symbol != p.weight.symbol && p.weight.symbol != ""

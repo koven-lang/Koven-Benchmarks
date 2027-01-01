@@ -2,6 +2,7 @@ import koven.io.*
 import koven.text.*
 import koven.algorithms.*
 import koven.system.exitProcess
+import koven.system.getenv
 
 fun warn(message: String): Unit {
     val status = stderr.write("tsort: " + message + "\n")
@@ -10,37 +11,81 @@ fun warn(message: String): Unit {
 
 fun space(c: Int): Boolean = c == 32 || (c >= 9 && c <= 13)
 
-// Store each token once. Vertex numbers are assigned in bytewise name order.
-fun tokenize(data: Array<UByte>, inout tokens: MutableList<String>, inout names: MutableList<String>,
-             inout ids: MutableMap<String, Int>): Unit {
-    var i = 0
-    while (i < data.size) {
-        // sbase tokenizes each line as a C string.
-        if (data[i].toInt() == 0) {
-            while (i < data.size && data[i].toInt() != 10) { i = i+1 }
-            continue
-        }
-        if (space(data[i].toInt())) {
-            i = i + 1
-            continue
-        }
-        val start = i
-        while (i < data.size && data[i].toInt() != 0 && !space(data[i].toInt())) { i = i + 1 }
-        val token = byteName(data,start,i)
-        if (!(token in ids)) {
-            ids[token.clone()] = 0
-            names.add(token.clone())
-        }
-        // A self pair declares its vertex but contributes no edge. Drop both
-        // names before allocating the edge arrays, preserving token parity.
-        if (tokens.size % 2 == 1 && tokens[tokens.size-1] == token) {
-            val unused = tokens.removeLast()
-        } else tokens.add(token)
+value class Edge(val vertex: Int, val link: Int)
+
+// Intern each vertex on first use and bucket edges by destination.
+fun addToken(bytes: MutableList<UByte>, from: Int, inout ids: MutableMap<String, Int>,
+             inout names: MutableList<String>, inout incoming: MutableList<Int>,
+             inout edges: MutableList<Edge>): Int {
+    // One scalar per byte preserves strcmp ordering even for invalid UTF-8.
+    val token = buildString { b ->
+        for (byte in bytes) { b.append(Char(byte.toInt())) }
     }
+    var id = ids[token] ?: -1
+    if (id == -1) {
+        id = names.size
+        ids[token.clone()] = id
+        names.add(token)
+        incoming.add(-1)
+    }
+    if (from == -1) return id
+    // Skip self pairs and repeats at the bucket head. The outgoing
+    // pass removes repeats separated by other sources.
+    val head = incoming[id]
+    if (from != id && (head == -1 || edges[head].vertex != from)) {
+        edges.add(Edge(from,head))
+        incoming[id] = edges.size-1
+    }
+    return -1
 }
 
-// Borrow through a parameter to avoid both L0136 and a copy of each lookup key.
-fun lookup(ids: MutableMap<String, Int>, token: String): Int = ids[token] ?: -1
+fun oddInput(): Nothing {
+    warn("odd number of tokens in input")
+    exitProcess(2)
+}
+
+fun loadGraph(path: String, fromStdin: Boolean, inout names: MutableList<String>,
+              inout incoming: MutableList<Int>, inout edges: MutableList<Edge>): Result<Unit, IoError> {
+    val source: FileSource? = if (fromStdin) null else File.source(path)?
+    var ids: MutableMap<String, Int> = mutableMapOf()
+    var pending: MutableList<UByte> = mutableListOf()
+    var from = -1
+    var skipped = false
+    var oddAtNewline = false
+    while (true) {
+        val chunk = if (source == null) stdin.readBytes(65536) else source.read(65536)
+        if (chunk is Err) {
+            // sbase checks parity before ferror. Darwin getline drops the
+            // partial line on read errors, while glibc returns it.
+            val setting = getenv("KOVEN_TSORT_GETLINE")
+            val glibc = setting is Ok && setting.success == "glibc"
+            val odd = if (glibc) (from != -1) != (pending.size > 0) else oddAtNewline
+            if (odd) oddInput()
+            return Err(chunk.error)
+        }
+        val data = chunk.success
+        if (data == null) break
+        for (byte in data) {
+            // sbase tokenizes each line as a C string, even across short reads.
+            val c = byte.toInt()
+            if (skipped && c != 10) continue
+            skipped = c == 0
+            if (!skipped && !space(c)) {
+                pending.add(byte)
+                continue
+            }
+            if (pending.size > 0) {
+                from = addToken(pending,from,&ids,&names,&incoming,&edges)
+                pending.clear()
+            }
+            if (c == 10) oddAtNewline = from != -1
+        }
+    }
+    if (pending.size > 0) from = addToken(pending,from,&ids,&names,&incoming,&edges)
+    if (from != -1) oddInput()
+    if (source != null) source.close()?
+    return Ok(Unit)
+}
 
 fun usage(): Nothing {
     val message = stderr.write("usage: tsort [file]\n")
@@ -48,76 +93,35 @@ fun usage(): Nothing {
     exitProcess(2)
 }
 
-// NotFound merges ENOENT and ENOTDIR. Check directory entries without
-// opening a parent for reading (it could be a pipe). Keep literal "..".
-fun missingReason(path: String): String {
-    val bytes = path.toBytes()
-    var end = bytes.size
-    while (end > 0) {
-        end = end-1
-        if (end == 0 || bytes[end] != 47u) continue
-        var start = end
-        while (start > 0 && bytes[start-1] != 47u) { start = start-1 }
-        val part = path.sliceBytes(start,end)
-        end = start
-        if (part is Err) break
-        if (part.success == "" || part.success == "." || part.success == "..") continue
-        val parent = path.sliceBytes(0,start)
-        if (parent is Err) break
-        val entries = Directory.list(if (start == 0) "." else parent.success.clone(),8192)
-        when (entries) {
-            is Ok -> {
-                for (entry in entries.success) {
-                    if (entry.name != part.success) continue
-                    if (entry.kind == DirectoryEntryKind.File || entry.kind == DirectoryEntryKind.Other)
-                        return "Not a directory"
-                    break
-                }
-                break
-            }
-            is Err -> if (entries.error.kind != IoErrorKind.NotFound) break
-        }
-    }
-    return "No such file or directory"
-}
-
-// Darwin exposes descriptor types here even when opening /dev/stdin as a directory fails.
-fun stdinIsDirectory(): Boolean {
-    val entries = Directory.list("/dev/fd",8192)
-    if (entries is Ok) {
-        for (entry in entries.success) {
-            if (entry.name == "0") return entry.kind == DirectoryEntryKind.Directory
-        }
-    }
-    return false
-}
-
-fun inputError(path: String, error: IoError, fromStdin: Boolean): Unit {
-    val dir = Directory.list(path,0)
-    val folder = when (dir) {
-        is Ok -> true
-        is Err -> dir.error.kind == IoErrorKind.LimitExceeded && dir.error.description == "directory has more than maxEntries entries"
-    }
-    val reason = when (error.kind) {
-        IoErrorKind.NotFound -> missingReason(path)
+fun reason(error: IoError): String = when (error.reason) {
+    IoErrorReason.NotADirectory -> "Not a directory"
+    IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+    IoErrorReason.NameTooLong -> "File name too long"
+    IoErrorReason.WouldBlock -> "Resource temporarily unavailable"
+    IoErrorReason.BadHandle -> "Bad file descriptor"
+    else -> when (error.kind) {
+        IoErrorKind.NotFound -> "No such file or directory"
         IoErrorKind.PermissionDenied -> "Permission denied"
         else -> error.description.clone()
     }
-    val stdinFolder = path == "/dev/stdin" && error.kind == IoErrorKind.Other && stdinIsDirectory()
-    if (folder || stdinFolder) {
-        val label = if (fromStdin) "<stdin>" else path.clone()
-        warn("ferror "+label+": Is a directory")
-    } else warn("fopen "+path+": "+reason)
 }
 
-// One scalar per input byte preserves strcmp ordering even for invalid UTF-8.
-// Only vertex names and ASCII punctuation use this reversible mapping.
-fun byteName(data: Array<UByte>, start: Int, end: Int): String = buildString { b ->
-    var i = start
-    while (i < end) {
-        b.append(Char(data[i].toInt()))
-        i = i+1
+fun stdinIsDirectory(): Boolean {
+    val input = stdin.info()
+    return input is Ok && input.success.kind == StreamKind.Directory
+}
+
+fun inputError(path: String, error: IoError, fromStdin: Boolean): Unit {
+    if (error.description == "path is a directory" || (fromStdin && stdinIsDirectory())) {
+        warn("ferror "+path+": Is a directory")
+        return
     }
+    if (error.operation != "File.source") {
+        val op = if (error.operation == "FileSource.close") "fclose" else "ferror"
+        warn(op+" "+path+": "+reason(error))
+        return
+    }
+    warn("fopen "+path+": "+reason(error))
 }
 
 fun lineBytes(text: String): Array<UByte> {
@@ -125,22 +129,18 @@ fun lineBytes(text: String): Array<UByte> {
     return Array<UByte>(chars.size+1) { i -> if (i == chars.size) 10u else chars[i].code.toUByte() }
 }
 
-fun readInput(path: String, fromStdin: Boolean): Array<UByte> {
-    val raw = File.readBytes(path,67108864)
-    when (raw) {
-        is Ok -> return raw.success
-        is Err -> inputError(path,raw.error,fromStdin)
-    }
-    exitProcess(2)
+fun writeOutput(bytes: Array<UByte>): IoError? {
+    val status = stdout.writeBytes(bytes)
+    if (status is Err) return status.error
+    return null
 }
 
-fun drain(joined: MutableList<UByte>): Unit {
-    if (joined.size == 0) return
-    val status = stdout.writeBytes(Array<UByte>(joined.size) { j -> joined[j] })
-    if (status is Err) exitProcess(2)
+fun drain(joined: MutableList<UByte>): IoError? {
+    if (joined.size == 0) return null
+    return writeOutput(Array<UByte>(joined.size) { j -> joined[j] })
 }
 
-fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UByte>): Unit {
+fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UByte>): IoError? {
     val line = lineBytes(name)
     if (binary) {
         for (byte in line) { joined.add(byte) }
@@ -148,18 +148,28 @@ fun emit(name: String, binary: Boolean, block: Int, inout joined: MutableList<UB
         // A full stdio block stays pending until the next byte.
         for (byte in line) {
             if (joined.size == block) {
-                drain(joined)
+                val failure = drain(joined)
+                if (failure != null) return failure
                 joined.clear()
             }
             joined.add(byte)
         }
-    } else {
-        val status = stdout.writeBytes(line)
-        if (status is Err) exitProcess(2)
-    }
+    } else return writeOutput(line)
+    return null
 }
 
-fun main(args: Array<String>): Result<Unit, IoError> = sortInput(args,0,0)
+// sbase buffers stdout on files and pipes. Loop warnings use stderr and
+// can overtake the last partial block when both streams share a descriptor.
+fun outputBlock(): Int {
+    val info = stdout.info()
+    if (info is Err) return 0
+    if (info.success.kind == StreamKind.Terminal) return 0
+    val size = info.success.blockSize ?: 0L
+    if (size <= 0L || size > 1048576L) return 0
+    return size.toInt()
+}
+
+fun main(args: Array<String>): Result<Unit, IoError> = sortInput(args,0,outputBlock())
 
 // Separate entry for the host adapter. Its first argument describes the
 // inherited stdout descriptor. Zero preserves immediate terminal output.
@@ -184,82 +194,75 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
     else if (offset < args.size && args[offset].startsWith("-") && args[offset] != "-") usage()
     if (args.size-offset > 1) usage()
     val fromStdin = args.size == offset || args[offset] == "-"
-    val path = if (fromStdin) "/dev/stdin" else args[offset].clone()
-    val input = readInput(path,fromStdin)
-    var tokens: MutableList<String> = mutableListOf()
+    val path = if (fromStdin) "<stdin>" else args[offset].clone()
     var names: MutableList<String> = mutableListOf()
-    var ids: MutableMap<String, Int> = mutableMapOf()
-    tokenize(input, &tokens, &names, &ids)
-    if (tokens.size % 2 != 0) {
-        warn("odd number of tokens in input")
+    var incoming: MutableList<Int> = mutableListOf()
+    var edges: MutableList<Edge> = mutableListOf()
+    val loaded = loadGraph(path,fromStdin,&names,&incoming,&edges)
+    if (loaded is Err) {
+        inputError(path,loaded.error,fromStdin)
         exitProcess(2)
     }
-    names.sort()
     val n = names.size
-    var i = 0
-    while (i < n) {
-        ids[names[i].clone()] = i
-        i = i + 1
-    }
-    // Bucket edges by destination, then reuse their slots as outgoing lists.
-    val m = tokens.size / 2
-    var incoming = Array<Int>(n) { idx -> -1 }
-    var vertex = Array<Int>(m) { idx -> 0 }
-    var link = Array<Int>(m) { idx -> -1 }
-    i = 0
-    while (i < m) {
-        val a = lookup(ids, tokens[2*i])
-        val b = lookup(ids, tokens[2*i+1])
-        vertex[i] = a
-        link[i] = incoming[b]
-        incoming[b] = i
-        i = i+1
-    }
+    var order = Array<Int>(n) { idx -> idx }
+    order.sortWith { a,b -> if (names[a] < names[b]) -1 else if (a == b) 0 else 1 }
     // Prepending in descending order gives sbase's bytewise successor order.
     // A repeated destination is necessarily still at the head for this source.
     var cursor = Array<Int>(n) { idx -> -1 }
     var degree = Array<Int>(n) { idx -> 0 }
-    i = n
+    var i = n
     while (i > 0) {
         i = i-1
-        var edge = incoming[i]
+        val dest = order[i]
+        var edge = incoming[dest]
         while (edge != -1) {
-            val after = link[edge]
-            val src = vertex[edge]
+            val entry = edges[edge]
+            val src = entry.vertex
             val head = cursor[src]
-            if (head == -1 || vertex[head] != i) {
-                vertex[edge] = i
-                link[edge] = head
+            if (head == -1 || edges[head].vertex != dest) {
+                edges[edge] = Edge(dest,head)
                 cursor[src] = edge
-                degree[i] = degree[i]+1
+                degree[dest] = degree[dest]+1
             }
-            edge = after
+            edge = entry.link
         }
     }
     var color = Array<Int>(n) { idx -> 0 }
     var stack: MutableList<Int> = mutableListOf()
     var limit = 0
-    var left = true
+    var left = n
+    // fshut reports stdout failure after graph diagnostics, including
+    // loops found after the first failed block. Do not retry that block.
+    var failure: IoError? = null
     var cycle = false
-    while (left) {
-        left = false
+    while (left > 0) {
+        var pending = 0
         i = 0
-        while (i < n) {
-            if (color[i] == 0 && degree[i] > limit) left = true
-            else if (color[i] == 0) stack.add(i)
+        while (i < left) {
+            val root = order[i]
+            i = i+1
+            if (color[root] != 0) continue
+            // Like sbase's unlist, keep only deferred roots for the next pass.
+            if (degree[root] > limit) {
+                order[pending] = root
+                pending = pending+1
+                continue
+            }
+            stack.add(root)
             while (stack.size > 0) {
                 val top = stack[stack.size-1]
                 if (color[top] == 0) {
                     color[top] = 1
-                    emit(names[top],output != "",block,&joined)
+                    if (failure == null) failure = emit(names[top],output != "",block,&joined)
                 }
                 if (cursor[top] == -1) {
                     color[top] = 2
                     val done = stack.removeLast()
                     continue
                 }
-                val next = vertex[cursor[top]]
-                cursor[top] = link[cursor[top]]
+                val edge = edges[cursor[top]]
+                val next = edge.vertex
+                cursor[top] = edge.link
                 if (color[next] == 0) {
                     degree[next] = degree[next] - 1
                     if (degree[next] == 0) stack.add(next)
@@ -267,18 +270,32 @@ fun sortInput(args: Array<String>, start: Int, block: Int): Result<Unit, IoError
                     val line = lineBytes("tsort: loop detected between ${names[top]} and ${names[next]}")
                     val status = stderr.writeBytes(line)
                     if (status is Err) {
-                        if (output == "" && block > 0) drain(joined)
+                        if (output == "" && block > 0 && failure == null) drain(joined)
                         exitProcess(2)
                     }
                     cycle = true
                 }
             }
-            i = i + 1
         }
+        left = pending
         limit = limit + 1
     }
     if (output != "") File.writeBytes(output,Array<UByte>(joined.size) { j -> joined[j] })?
-    else if (block > 0) drain(joined)
+    else if (block > 0 && failure == null) failure = drain(joined)
+    if (failure != null) {
+        val problem = if (failure.kind == IoErrorKind.LimitExceeded) "File too large" else reason(failure)
+        warn("ferror <stdout>: "+problem)
+        exitProcess(2)
+    }
+    // With no vertices sbase still checks fclose. Keep the inherited
+    // descriptor open and inspect it only when no write could reveal EBADF.
+    if (n == 0 && output == "") {
+        val info = stdout.info()
+        if (info is Err && info.error.reason == IoErrorReason.BadHandle) {
+            warn("fclose <stdout>: "+reason(info.error))
+            exitProcess(2)
+        }
+    }
     stdout.flush()?
     if (cycle) exitProcess(1)
     return stderr.flush()

@@ -16,7 +16,7 @@ fun arity(nodes: MutableList<Node>, id: Int): Int = argc(nodes[id])
 
 // Node 0 is the identity filter. Optional children use -1.
 class Parser(var tokens: MutableList<Token>, var pos: Int, var depth: Int, var nodes: MutableList<Node>,
-             var file: String, var source: String, var pattern: Boolean, var labels: MutableList<String>, var issue: String) {
+             var file: String, var source: String, var pattern: Boolean, var labels: MutableList<String>, var issue: String, var loadFailed: Boolean) {
     borrow fun offset(): Int = this.tokens[this.pos].at
     // Retain the first error, unwind this filter at EOF and let the caller
     // decide whether to exit or continue with the next --run-tests case.
@@ -73,7 +73,7 @@ class Parser(var tokens: MutableList<Token>, var pos: Int, var depth: Int, var n
 fun parser(s: String): Parser {
     var nodes: MutableList<Node> = mutableListOf()
     nodes.add(Node("id","",-1,-1,-1,empty(),-1))
-    return Parser(tokenize(s),0,0,nodes,"<top-level>",s.clone(),false,mutableListOf(),"")
+    return Parser(tokenize(s),0,0,nodes,"<top-level>",s.clone(),false,mutableListOf(),"",false)
 }
 
 fun precedence(op: String): Int {
@@ -105,7 +105,18 @@ fun textNode(inout p: Parser, format: String): Int {
             parts.add(item)
         }
     }
+    if (p.issue != "") return 0
     if (parts.size == 1) return parts[0]
+    // format/1 can be a lexical generator. Use an ordinary pipeline so
+    // its output, errors and cancellation follow the same rules.
+    val chars = format.toCharArray()
+    val spec = p.atom("str",segment(chars,1,chars.size))
+    val render = p.many("call","format",-1,-1,one(spec))
+    var i = 1
+    while (i < parts.size) {
+        parts[i] = p.add("op","|",parts[i],render,-1)
+        i = i+2
+    }
     return p.many("format",format.clone(),-1,-1,parts)
 }
 
@@ -124,7 +135,8 @@ fun callArgs(inout p: Parser): MutableList<Int> {
 fun field(inout p: Parser, base: Int): Int {
     val name = p.take()
     val key = p.atom("str",name)
-    return p.add("index","",base,key,-1)
+    val mode = if (p.eat("?")) "?" else ""
+    return p.add("index",mode,base,key,-1)
 }
 
 fun objectNode(inout p: Parser): Int {
@@ -200,6 +212,38 @@ fun patternNode(inout p: Parser): Int {
     return p.many("alt","",-1,-1,parts)
 }
 
+// Adjacent definitions share a nesting level. Save their headers until the
+// continuation is known, then emit the same right-linked nodes as before.
+value class Definition(val name: String, val body: Int, val params: MutableList<Int>)
+
+fun definitions(inout p: Parser): Int {
+    var pending: MutableList<Definition> = mutableListOf()
+    while (true) {
+        // A qualifier requires a preceding identifier. jq reports its first colon.
+        if (p.peek() == "::" || p.peek() == ":") {
+            val at = p.offset()
+            p.unexpected(at,":",", expecting IDENT")
+            return 0
+        }
+        val name = p.take()
+        val params = callArgs(&p)
+        p.expect(":")
+        val body = expr(&p,1)
+        p.expect(";")
+        if (p.issue != "") return 0
+        pending.add(Definition(name,body,params))
+        if (!p.eat("def")) break
+    }
+    var follow = 0
+    if (p.peek() != ":eof") follow = expr(&p,1)
+    else if (p.file == "<top-level>") p.note("Top-level program not given (try \".\")")
+    while (pending.size > 0) {
+        val (name,body,params) = pending.removeLast()
+        follow = p.many("def",name,body,follow,params)
+    }
+    return follow
+}
+
 fun primary(inout p: Parser): Int {
     val start = p.offset()
     val token = p.peek()
@@ -210,6 +254,7 @@ fun primary(inout p: Parser): Int {
     if (token == ":field") return field(&p,0)
     if (token == ":begin") return textNode(&p,"@text")
     var s = p.take()
+    if (token == "def") return definitions(&p)
     if (token == ":var" || letter(token.toCharArray()[0])) {
         while (p.eat("::")) { s = s+"::"+p.take() }
     }
@@ -245,16 +290,6 @@ fun primary(inout p: Parser): Int {
         var handler = -1
         if (p.eat("catch")) handler = expr(&p,11)
         return p.add("try","",body,handler,-1)
-    }
-    if (token == "def") {
-        val name = p.take()
-        val params = callArgs(&p)
-        p.expect(":")
-        val body = expr(&p,1)
-        p.expect(";")
-        if (p.peek() == ":eof" && p.file == "<top-level>") p.note("Top-level program not given (try \".\")")
-        val follow = if (p.peek() == ":eof" && p.file != "<top-level>") 0 else expr(&p,1)
-        return p.many("def",name,body,follow,params)
     }
     if (token == "label") {
         val name = p.take()
@@ -296,10 +331,19 @@ fun subscript(inout p: Parser, base: Int): Int {
         var end = -1
         if (p.peek() != "]") end = expr(&p,1)
         p.expect("]")
-        return p.add("slice","",base,key,end)
-    }
-    p.expect("]")
-    return p.add("index","",base,key,-1)
+        // jq slice keys are objects. Let the ordinary field producer
+        // suspend each bound and restart the end for each start.
+        if (key < 0) key = p.atom("const","null")
+        if (end < 0) end = p.atom("const","null")
+        val startName = p.atom("str","start")
+        val endName = p.atom("str","end")
+        val bounds = p.many("object","",-1,-1,mutableListOf(startName,key,endName,end))
+        key = bounds
+    } else p.expect("]")
+    // Only an adjacent ? belongs to this subscript. (expr)? still wraps
+    // the entire expression, including its key and base producers.
+    val mode = if (p.eat("?")) "?" else ""
+    return p.add("index",mode,base,key,-1)
 }
 
 fun expr(inout p: Parser, minimum: Int): Int {

@@ -1,0 +1,68 @@
+package csvtool
+import koven.io.*
+import koven.text.*
+import wire.asBytes
+
+// Open once on the first record for each key. A permission probe would
+// open a FIFO twice, and directory listings cannot test a symlink target.
+class PartitionWriter(val sink: FileSink, val delim: String, var pending: MutableList<UByte>) {
+    inout fun writeRow(t: Table, i: Int, header: Boolean): Result<Unit,IoError> =
+        partitionRow(this.sink,&this.pending,t,i,this.delim,header)
+    borrow fun finish(): Unit {
+        val ignored = flushPartition(this.sink,this.pending)
+    }
+}
+
+fun openPartition(path: String): Result<FileSink,IoError> {
+    val bytes = path.toBytes()
+    var end = bytes.size
+    while (end > 0 && bytes[end-1].toInt() != 47) { end = end-1 }
+    Directory.createAll(part(path,0,end-1))?
+    return File.sink(path,false)
+}
+
+// createAll can report a conflict at either the leaf or a parent. One
+// lookup without following the leaf distinguishes EEXIST from ENOTDIR.
+fun createOutputDir(path: String): Result<Unit,IoError> {
+    val made = Directory.createAll(path)
+    if (made is Err) {
+        val entry = File.linkMetadata(path)
+        if (entry is Ok) die("File exists (os error 17)")
+        if (entry.error.reason == IoErrorReason.NotADirectory) die(fileError(path,entry.error))
+        die(fileError(path,made.error))
+    }
+    return made
+}
+
+fun fileError(path: String, error: IoError): String {
+    if (error.reason == IoErrorReason.NotADirectory) return "Not a directory (os error 20)"
+    if (error.reason == IoErrorReason.NotFound) return "No such file or directory (os error 2)"
+    if (error.kind == IoErrorKind.PermissionDenied) return "Permission denied (os error 13)"
+    // These errno numbers differ between Darwin and Linux.
+    if (error.reason == IoErrorReason.LinkLoop) return "Too many levels of symbolic links"
+    if (error.reason == IoErrorReason.NameTooLong) return "File name too long"
+    if (error.kind == IoErrorKind.Other) {
+        val entry = File.metadata(path)
+        if (entry is Ok && entry.success.kind == DirectoryEntryKind.Directory) return "Is a directory (os error 21)"
+    }
+    return error.description.clone()
+}
+
+fun flushPartition(sink: FileSink, pending: MutableList<UByte>): Result<Unit,IoError> =
+    sink.writeBytes(Array<UByte>(pending.size) { j -> pending[j] })
+
+// xsv sets a 32 KiB csv::Writer buffer per key. A full buffer stays
+// pending until another byte arrives or the writer is dropped.
+fun partitionRow(sink: FileSink, inout pending: MutableList<UByte>, t: Table, i: Int, delim: String, header: Boolean): Result<Unit,IoError> {
+    val width = t.cols(0)
+    val prefix = if (header) joinRow(t,0,delim,width)+"\n" else ""
+    val bytes = asBytes(prefix+joinRow(t,i,delim,width)+"\n")
+    for (b in bytes) {
+        if (pending.size == 32768) {
+            flushPartition(sink,pending)?
+            pending.clear()
+        }
+        pending.add(b)
+    }
+    return Ok(Unit)
+}

@@ -53,7 +53,7 @@ fun durationPost(name: String, seconds: Long, line: Int, marker: String): Postin
     if (abs(seconds) > 9223372036L) unsupported("time span")
     val n = seconds*1000000000L
     val a = Amount("s",n,unitStyle())
-    return Posting(name.clone(),copyAmount(a),a,"","${seconds}s",marker.clone(),false,false,name.clone(),line,false,false)
+    return Posting(name.clone(),copyAmount(a),a,"","${seconds}s",marker.clone(),false,false,name.clone(),line,false,false,null)
 }
 
 // The time ledger counts whole seconds. A day-break creates individual
@@ -114,8 +114,9 @@ fun clockEvent(raw: String, line: Int, o: Options, names: MutableMap<String,Stri
     }
     if (active.size == 0) journalError(o,line,"","Timelog check-out event without a check-in")
     if (active.size > 1 && event.account == "") journalError(o,line,"","When multiple check-ins are active, checking out requires an account")
-    if (index < 0) journalError(o,line,"","Timelog check-out event does not match any current check-ins")
-    val start = active.removeAt(index)
+    if (active.size > 1 && index < 0) journalError(o,line,"","Timelog check-out event does not match any current check-ins")
+    // With one open clock, checkout text need not name that account.
+    val start = active.removeAt(if (active.size == 1) 0 else index)
     charge(start,event,o,names,&entries,&history)
 }
 

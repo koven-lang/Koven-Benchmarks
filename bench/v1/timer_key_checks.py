@@ -44,11 +44,22 @@ def additional_interactions():
         ("csi-ctrl-c-release", b'\x1b[99:67;5:3u'),
         ("csi-shift-Q", b'\x1b[113:81;2u'),
         ("csi-caps-Q", b'\x1b[113;65u'),
+        ("alt-csi-q", b"\x1b\x1b[113u"), ("alt-csi-cancel", b"\x1b\x1b[99;5u"),
+        ("alt-xterm-q", b"\x1b\x1b[27;1;113~"),
+        ("osc-title", b"\x1b]2;quit\x07"), ("osc-clipboard", b"\x1b]52;c;cXJzqg==\x1b\\"),
+        ("dcs-version", b"\x1bP>|qterm\x1b\\"), ("apc", b"\x1b_Gi=1;quit\x1b\\"),
+        ("pm", b"\x1b^q\x1b\\"), ("sos", b"\x1bXq\x1b\\"),
+        ("zero-multi", b"\x1b[113;1;113:0:120u"), ("zero-text-x", b"\x1b[113;1;0:120:0u"),
+        ("zero-release", b"\x1b[120;1:3;0:113u"),
         ("uppercase", b'QSR'),
         ("paste-special-keys", b'\x1b[200~\x1b[99:67;5u\x1b[120;1;113u\x1b[\x03\x1bO\x03\x1b[120;1;115u\x1b[201~'),
     ):
         yield name, [(t.TIMER, seq+b"s"), (b"start", b"q")], None
     for name, seq in (
+        ("zero-leading", b"\x1b[120;1;0:113u"), ("zero-trailing", b"\x1b[120;1;113:0u"),
+        ("zero-fallback", b"\x1b[113;1;0:0u"), ("zero-cancel", b"\x1b[99;5;0:0u"),
+        ("xterm-empty", b"\x1b[27;;113~"), ("xterm-zero", b"\x1b[27;0;113~"),
+        ("xterm-shift-q", b"\x1b[27;2;113~"),
         ("csi-text-q", b'\x1b[120;1;113u'),
         ("csi-shift-text-q", b'\x1b[113;2;113u'),
         ("csi-ctrl-c-repeat", b'\x1b[99:67;5:2u'),
@@ -58,6 +69,32 @@ def additional_interactions():
     ):
         yield name, [(t.TIMER, seq)], None
     yield "csi-text-s", [(t.TIMER, b'\x1b[120;1;115u'), (b"start", b"q")], None
+    yield "zero-pause", [(t.TIMER, b"\x1b[120;1;0:115:0u"), (b"start", b"q")], None
+    yield "zero-reset", [(b"@elapsed", b"s"), (b"@paused", b"\x1b[120;1;0:114:0uq")], b"5s"
+    # A cancelling ESC ends the reply. Only a second ESC modifies the next key.
+    for name, reply in (("osc", b"\x1b]2;q"), ("dcs", b"\x1bP>|q"), ("apc", b"\x1b_Gi=1;q")):
+        for label, keys in (("esc", b"\x1bs"), ("alt", b"\x1b\x1bqs"), ("csi", b"\x1b\x1b[115u")):
+            yield name+"-"+label, [(t.TIMER, reply+keys), (b"start", b"q")], None
+    # Lock bits block xterm's Shift-only text but leave plain q and Ctrl+C bound.
+    for lock in (64, 128, 256):
+        shifted = f"\x1b[27;{lock+2};113~".encode()
+        yield f"xterm-shift-lock-{lock}", [(t.TIMER, shifted+b"s"), (b"start", b"q")], None
+        for label, flags, code in (("quit", 1, 113), ("cancel", 5, 99)):
+            seq = f"\x1b[27;{lock+flags};{code}~".encode()
+            yield f"xterm-{label}-lock-{lock}", [(t.TIMER, seq)], None
+    # A pasted, incomplete control string must not swallow the next end marker.
+    for label, body in (("osc", b"\x1b]2;hi"), ("dcs", b"\x1bP"), ("apc", b"\x1b_"), ("plain", b"qrs")):
+        # Require a new running frame before quitting. An early q in pasted
+        # data would otherwise look like the final key of the same batch.
+        packets = [b"\x1b[200~"+body, b"\x1b[201~", b"s"]
+        yield "paste-split-"+label, [(b"@elapsed", b"s"), (b"@paused", packets), (b"stop", b"q")], rb"4\.\d+s"
+    for label, seq in (("dcs", b"\x1bP>|r\x1b\\"), ("apc", b"\x1b_Gi=1;r\x1b\\"),
+                       ("zero-multi", b"\x1b[114;1;114:0:120u")):
+        yield "ignore-reset-"+label, [(b"@elapsed", b"s"), (b"@paused", seq+b"q")], rb"4\.\d+s"
+    # A raw Ctrl+C interrupts a malformed sequence, unlike an Alt-modified CSI-u key.
+    yield "interrupt-alt-csi", [(t.TIMER, b"\x1b\x1b[\x03")], None
+    yield "alt-csi-r", [(b"@elapsed", b"s"), (b"@paused", b"\x1b\x1b[114uq")], rb"4\.\d+s"
+    yield "osc-color", [(b"@elapsed", b"s"), (b"@paused", b"\x1b]11;rgb:ffff/eeee/dddd\x07q")], rb"4\.\d+s"
     yield "csi-text-r", [(b"@elapsed", b"s"), (b"@paused", b'\x1b[120;1;114uq')], b"5s"
     yield "paste-special-reset", [(b"@elapsed", b"s"), (b"@paused", b'\x1b[200~\x1b[120;1;114u\x1b[201~q')], rb"4\.\d+s"
 
@@ -87,6 +124,17 @@ def fragmented(exe):
         "paste": [b"\x1b[2", b"00~", None, b"qr\x03s\x1b[", None, b"201~s", b"q"],
         "bare-esc": [b"\x1b", None, b"s", b"q"],
         "csi": [b"\x1b[1", b"15u", b"\x1b[113u"],
+        "alt-csi": [b"\x1b", b"\x1b[1", b"13us", b"q"],
+        "osc": [b"\x1b]", b"2;q", b"s\x07s", b"q"],
+        "dcs": [b"\x1bP>|", b"qterm\x1b", b"\\s", b"q"],
+        "xterm": [b"\x1b[27;", b"2;11", b"5~", b"q"],
+        "zero-pause": [b"\x1b[120;1;0:", b"115:0u", b"q"],
+        "osc-esc": [b"\x1b]2;q\x1b", b"s", b"q"],
+        "dcs-alt": [b"\x1bP>|q\x1b", b"\x1bqs", b"q"],
+        "apc-csi": [b"\x1b_Gi=1;q\x1b", b"\x1b[115u", b"q"],
+        "paste-osc": [b"\x1b[200~\x1b]2;q\x1b[201~s", b"q"],
+        "paste-dcs": [b"\x1b[200~\x1bP\x1b[2", b"01~s", b"q"],
+        "paste-apc": [b"\x1b[200~\x1b_\x1b", b"[201~s", b"q"],
         "oversize": [b"\x1b["+b"1"*128+b"qs", b"q"],
     }
     for name, parts in cases.items():
@@ -155,7 +203,7 @@ def check(up, exe, output, trace):
     output.write_text(json.dumps(report, indent=2)+"\n")
     print("Timer PTY", len(cases)-len(failed), "/", len(cases), failed,
           "traces", len(traces), "fragmented", len(report["chunks"]))
-    return int(bool(failed) or len(cases) != 45)
+    return int(bool(failed) or len(cases) != 94)
 
 
 if __name__ == "__main__":

@@ -81,8 +81,9 @@ fun boundary(a: Array<Char>, part: Bound, sep: Array<Char>, start: Boolean, trim
             while (i < a.size && !separator(a,i,sep)) { i = i+1 }
         }
     } else if (part.character > 0) {
-        i = i+part.character
-        if (start) i = i-1
+        val offset = if (start) part.character-1 else part.character
+        if (offset >= a.size-i) return a.size
+        i = i+offset
     }
     return if (i > a.size) a.size else i
 }

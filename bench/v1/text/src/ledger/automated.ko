@@ -14,6 +14,22 @@ fun unquote(s: String): String {
     return s.clone()
 }
 
+class AccountCheck(val account: String, val action: String, val span: Location)
+
+// Account directives run after automatic rules and use the same primary
+// date scope. Both locations are needed if the assertion rejects the entry.
+fun accountChecks(checks: MutableList<AccountCheck>, posts: MutableList<Posting>, t: Transaction,
+                  o: Options, lines: Array<String>, span: Location): Boolean {
+    for (p in posts) {
+        for (check in checks) {
+            if (p.account != check.account) continue
+            val problem = ruleCheck(t,p,o,check.action,span.first,check.span.first)
+            if (problem != "") return ruleRejected(o,lines,span,check.span,problem)
+        }
+    }
+    return true
+}
+
 fun autoCommand(expr: String, line: String, no: Int, o: Options, rules: MutableList<Automation>, inout state: MutableMap<Int,Int>): Boolean {
     var name = ""
     if (expr.contains(" :: ")) name = unquote(before(expr," :: ").trim())
@@ -37,43 +53,132 @@ fun autoCommand(expr: String, line: String, no: Int, o: Options, rules: MutableL
     return true
 }
 
+// Only predicates and checks use primary dates. Generated amounts
+// and subsequent reports still evaluate against the selected date.
+fun autoIncluded(t: Transaction, p: Posting, o: Options, filter: String): Boolean {
+    var env = bindingsAt(t,p,o,primaryPostDate(t,p))
+    env["parent.date"] = calendar(primaryDate(t))
+    env["primary_date"] = calendar(primaryPostDate(t,p))
+    return truth(evalExpression(filter,&env,0))
+}
+
 fun testAuto(t: Transaction, p: Posting, o: Options, expr: String, depth: Int): Boolean {
     if (depth > 32) unsupported("automation depth")
-    if (expr.startsWith("expr ")) return included(t,p,o,rest(expr,5))
+    if (expr.startsWith("expr ")) return autoIncluded(t,p,o,unquote(rest(expr,5).trim()))
     if (expr.contains(" or ")) return testAuto(t,p,o,before(expr," or "),depth+1) || testAuto(t,p,o,after(expr," or "),depth+1)
     if (expr.contains(" and ")) return testAuto(t,p,o,before(expr," and "),depth+1) && testAuto(t,p,o,after(expr," and "),depth+1)
     if (expr.contains(" & ")) return testAuto(t,p,o,before(expr," & "),depth+1) && testAuto(t,p,o,after(expr," & "),depth+1)
     if (expr.startsWith("not ")) return !testAuto(t,p,o,rest(expr,4),depth+1)
-    if (expr.startsWith("d>") || expr.startsWith("d<")) return included(t,p,o,"date"+rest(expr,1))
+    if (expr.startsWith("d>") || expr.startsWith("d<")) return autoIncluded(t,p,o,"date"+rest(expr,1))
+    // Blanks after a comparison are part of its operand. A blank
+    // before it ends the query word, so "amount > 2" is not shorthand.
+    val token = before(before(expr," "),"\t")
+    if ((token.contains("<") || token.contains(">")) && comparison(expr)) return autoIncluded(t,p,o,expr)
     val fold = o.has("--ignore-diacritics")
     if (expr.startsWith("@")) return accepts(reportMask(unquote(rest(expr,1).trim()),false,fold),t.payee)
     if (expr.startsWith("%")) return accepts(reportMask(unquote(rest(expr,1).trim()),false,fold),memo(t,p))
     return accepts(reportMask(unquote(expr),false,fold),p.account)
 }
 
-fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options): Amount {
+fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options, inout copied: Boolean): Amount? {
     var env = bindings(t,p,o)
+    // Both spellings carry the lot here. An explicitly written quantity
+    // of the same commodity is independent of the matched posting.
+    val original = resolve(env,"amount")
+    env["a"] = original
+    if (p.weight.symbol != p.units.symbol) env["b"] = valOf(quoteAmount(p.weight,o))
     val fixed = expr.startsWith("=")
     val raw = if (fixed) rest(expr,1).trim() else expr.clone()
     val value = if (raw.startsWith("(")) evalExpression(raw,&env,0) else valOf(amount(raw,"",o.has("--decimal-comma")))
-    if (value.kind != 1) unsupported("automated transaction amount")
-    if (value.text == "" && !fixed) return Amount(p.units.symbol.clone(),multiply(value.n,p.units.n),p.units.style)
-    return Amount(value.text.clone(),value.n,value.style)
+    if (value.kind != 1) return null
+    val coefficient = value.text == "" && !fixed
+    copied = coefficient || value.text.contains("\0")
+    if (coefficient) return Amount(p.units.symbol.clone(),multiply(value.n,p.units.n),p.units.style)
+    return Amount(before(value.text,"\0"),value.n,value.style)
 }
 
 fun extendedPost(p: Posting, note: String): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote && p.note != "",copyOrigin(p.origin))
 
 fun generatedCost(p: Posting, value: Amount, o: Options): Amount {
     if (value.symbol != p.units.symbol || p.weight.symbol == value.symbol || p.units.n == 0L) return copyAmount(value)
     val paid = costBasis(p,o)
-    val n = if (value.n == p.units.n) paid.n else multiply(paid.n,divide(value.n,p.units.n))
+    val n = quotedUnits(value.n,p.units.n,paid.n)
     return Amount(paid.symbol.clone(),n,paid.style)
 }
 
+fun sourceDates(p: Posting): PostingOrigin? {
+    val primary = postingDay(p,false)
+    val auxiliary = postingDay(p,true)
+    if (primary == "" && auxiliary == "") return null
+    return PostingOrigin(primary,auxiliary,0,0,"","",0)
+}
+
+// Format expressions run against the posting. Dollar names then use
+// account scope, in a single pass over the formatted text.
+fun ruleAccount(template: String, t: Transaction, p: Posting, o: Options): String {
+    val expanded = if (template.contains("%(")) formatted(template,t,p,o,stringOf(valOf(p.units)),"")
+                   else template.clone()
+    if (!template.contains("$")) return expanded
+    val s = expanded.toCharArray()
+    return buildString { b ->
+        var i = 0
+        while (i < s.size) {
+            if (s[i] != '$') {
+                b.append(s[i])
+                i = i+1
+                continue
+            }
+            val start = i
+            i = i+1
+            while (i < s.size && (s[i] == '_' || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z'))) { i = i+1 }
+            val name = segment(s,start+1,i)
+            if (name == "account" || name == "display_account") b.append(p.account)
+            else if (name == "account_base") b.append(labelFor(p.account,parent(p.account)))
+            else if (name != "payee") b.append(segment(s,start,i))
+        }
+    }
+}
+
+// Diagnostics print a literal in the precision of its commodity,
+// retaining additional precision explicitly requested by the check.
+fun checkText(expr: String, p: Posting): String {
+    val parts = expr.toCharArray()
+    val op = scanExpression(parts,"",false)
+    if (op.at > 0 && precedence(op.op) == 6) {
+        val rhs = segment(parts,op.at+op.op.byteLength(),parts.size).trim()
+        borrow val symbol = p.units.symbol
+        if (symbol != "" && (rhs.startsWith(symbol) || rhs.endsWith(symbol)) &&
+            matches(compile("^-?[^0-9. ]* *-?[0-9]+([.][0-9]+)? *[^0-9. ]*$",false,false),rhs)) {
+            val value = amount(rhs,"",false)
+            if (value.symbol == symbol) {
+                var styles: MutableMap<String,Style> = mutableMapOf()
+                remember(&styles,symbol,p.units.style)
+                remember(&styles,symbol,value.style)
+                return "("+renderBody(segment(parts,0,op.at),0,true)+" "+op.op+" {"+display(styles,symbol,value.n)+"})"
+            }
+        }
+    }
+    return renderBody(expr,0,true)
+}
+
+fun ruleCheck(t: Transaction, p: Posting, o: Options, raw: String, no: Int, line: Int): String {
+    val expr = after(raw," ").trim()
+    if (autoIncluded(t,p,o,expr) || raw.startsWith("expr ") || raw.startsWith("eval ")) return ""
+    val shown = checkText(expr,p)
+    if (raw.startsWith("assert ")) return "Transaction assertion failed: "+shown
+    warning(o,no,"Transaction check failed: "+shown,line)
+    return ""
+}
+
+fun ruleRejected(o: Options, lines: Array<String>, span: Location, rule: Location, problem: String): Boolean {
+    val context = located("applying automated transaction",o,lines,rule)+located("extending transaction",o,lines,span)
+    return rejected(o,span,context,problem)
+}
+
 fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<String>, line: Int,
-              inout added: MutableList<Posting>, inout styles: MutableMap<String,Style>): String {
+              no: Int, inout issue: String, inout added: MutableList<Posting>, inout styles: MutableMap<String,Style>): String {
     var at = line
     var header = ""
     var started = false
@@ -82,15 +187,13 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
         if (raw.startsWith(";")) {
             if (!started) {
                 if (header != "") header = header+"\n"
-                header = header+rest(raw,1).trim()
+                header = header+rest(raw,1)
             }
             continue
         }
-        if (raw.startsWith("assert ") || raw.startsWith("check ")) {
-            if (!included(t,p,o,after(raw," "))) {
-                if (raw.startsWith("assert ")) die("Transaction assertion failed: "+after(raw," "))
-                warning(o,p.line,"Transaction check failed: ("+after(raw," ")+")",line)
-            }
+        if (raw.startsWith("assert ") || raw.startsWith("check ") || raw.startsWith("eval ") || raw.startsWith("expr ")) {
+            issue = ruleCheck(t,p,o,raw,no,line)
+            if (issue != "") return ""
             continue
         }
         var data = before(raw,";").trim()
@@ -103,37 +206,58 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
         val sep = separator(data)
         if (sep < 1) unsupported("automated transaction without amount")
         started = true
-        val key = replaceText(cut(data,0,sep),"$account",p.account)
+        val key = ruleAccount(cut(data,0,sep),t,p,o)
         val virtual = (key.startsWith("(") && key.endsWith(")")) || (key.startsWith("[") && key.endsWith("]"))
-        val account = if (virtual) cut(key,1,key.byteLength()-1) else key.clone()
+        val expanded = if (virtual) cut(key,1,key.byteLength()-1) else key.clone()
+        val account = if (expanded.endsWith(":") && !expanded.endsWith("::")) drop(expanded,1) else expanded.clone()
+        if (account.startsWith(":") || account.contains("::") || account.endsWith(":")) {
+            issue = "Account name contains an empty sub-account name"
+            return ""
+        }
         val expr = rest(data,sep).trim()
         val hasCost = expr.contains(" @") || expr.contains(" {")
         val body = if (hasCost) before(before(expr," @")," {").trim() else expr.clone()
-        val value = generatedAmount(t,p,body,o)
-        val custom = after(raw,";").trim()
-        val note = if (custom == "") header.clone() else custom.clone()
+        var copied = false
+        val value = generatedAmount(t,p,body,o,&copied)
+        if (value == null) {
+            issue = "Amount expressions must result in a simple amount"
+            return ""
+        }
+        val custom = after(raw,";")
+        val note = if (custom == "") header.clone() else if (header == "") custom.clone() else custom+"\n"+header
         val symbol = value.symbol.clone()
         val style = value.style
         val n = value.n
-        if (!styles.contains(symbol)) remember(&styles,symbol,style)
+        if (!body.startsWith("(") && !copied && styles.contains("\0auto-cost"+symbol)) {
+            val previous = styles.remove("\0auto-cost"+symbol)
+            styles[symbol.clone()] = style
+        } else if (!styles.contains(symbol)) remember(&styles,symbol,style)
         val text = display(styles,symbol,n)
         if (hasCost) {
             var names: MutableMap<String,String> = mutableMapOf()
             val full = posting(key,key,at,expr,marker,note,false,"",o.has("--decimal-comma"),names,&styles,o)
-            added.add(Posting(account,value,copyAmount(full.weight),note,expr,marker,virtual,false,key.clone(),at,true,false))
+            added.add(Posting(account,value,copyAmount(full.weight),note,expr,marker,virtual,false,key.clone(),at,true,false,sourceDates(p)))
             continue
         }
-        val weight = generatedCost(p,value,o)
-        added.add(Posting(account,value,weight,note,text,marker,virtual,false,key.clone(),at,true,false))
+        val weight = if (copied) generatedCost(p,value,o) else copyAmount(value)
+        val annotated = copied && hasDetails(p.raw) && !hasTrade(p.raw)
+        val stored = if (annotated) p.raw.clone() else text.clone()
+        added.add(Posting(account,value,weight,note,stored,marker,virtual,false,key.clone(),at,true,false,sourceDates(p)))
     }
     return header
 }
 
 fun warning(o: Options, no: Int, message: String, checkLine: Int): Unit {
-    var detail = "Warning: \""+o.path+"\", line ${no}: "+message+"\n"
-    if (checkLine != 0) detail = detail+"  (check expression at \""+o.path+"\", line ${checkLine})\n"
+    val path = if (o.path == "/dev/stdin") "" else o.path.clone()
+    var detail = "Warning: \""+path+"\", line ${no}: "+message+"\n"
+    if (checkLine != 0) detail = detail+"  (check expression at \""+path+"\", line ${checkLine})\n"
     val result = stderr.write(detail)
     if (result is Err) die("warning output")
+}
+
+fun rulePrefix(notes: MutableMap<Int,String>, i: Int): String {
+    borrow val previous = notes.requireValue(i)
+    return previous+"\n"
 }
 
 fun automated(t: Transaction, posts: MutableList<Posting>, rules: MutableList<Automation>,
@@ -148,8 +272,16 @@ fun automated(t: Transaction, posts: MutableList<Posting>, rules: MutableList<Au
         var i = 0
         for (p in posts) {
             if (testAuto(t,p,o,rule.condition,0)) {
-                val note = additions(t,p,o,rule.actions,line,&added,&styles)
-                if (note != "") notes[i] = note
+                var issue = ""
+                val note = additions(t,p,o,rule.actions,line,span.first,&issue,&added,&styles)
+                if (issue != "") {
+                    val failed = ruleRejected(o,lines,span,Location(line,line+rule.actions.size),issue)
+                    return mutableListOf()
+                }
+                if (note != "") {
+                    val previous = if (notes.contains(i)) rulePrefix(notes,i) else ""
+                    notes[i] = previous+note
+                }
             }
             i = i+1
         }
@@ -161,6 +293,14 @@ fun automated(t: Transaction, posts: MutableList<Posting>, rules: MutableList<Au
     var result: MutableList<Posting> = mutableListOf()
     var i = 0
     for (p in posts) {
+        // Keep inferred payment presentation separate from the cost.
+        // A later written quantity can still establish the currency style.
+        val unit = p.units.symbol.clone()
+        if (added.size > 0 && posts.size == 2 && p.implied && styles.contains("\0auto-cost"+unit) &&
+            !styles.contains("\0quote"+unit) && hasExchange(posts)) {
+            styles[unit.clone()] = p.units.style
+            styles["\0fixedDefault"+unit] = unitStyle()
+        }
         if (notes.contains(i)) {
             borrow val data = notes.requireValue(i)
             val prefix = if (p.note == "") "" else p.note+"\n"

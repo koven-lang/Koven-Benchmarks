@@ -1,0 +1,36 @@
+package numbers
+import koven.math.*
+import koven.text.*
+
+fun decimalResult(own value: Result<BigDecimal, MathError>): BigDecimal? =
+    when (value) {
+        is Ok -> value.success
+        is Err -> null
+    }
+
+// Ledger omits fractional trailing zeros and never prints negative zero.
+fun compactDecimal(own value: Result<BigDecimal, MathError>): String? {
+    val number = decimalResult(value) ?: return null
+    if (number.signum() == 0) return "0"
+    val text = number.toPlainString()
+    val point = text.indexOfBytes(".")
+    if (point < 0) return text
+    val bytes = text.toBytes()
+    var end = bytes.size
+    while (end > point+1 && bytes[end-1] == 48u) { end = end-1 }
+    if (end == point+1) end = point
+    val trimmed = text.sliceBytes(0,end)
+    return when (trimmed) {
+        is Ok -> trimmed.success
+        is Err -> null
+    }
+}
+
+public fun weightedRatio(a: Long, b: Long, c: Long, d: Long, e: Long, places: Int): String? {
+    if (d == 0L || e == 0L || places < 0 || places > 4096) return null
+    val left = decimalResult(BigDecimal.fromLong(a).multiply(BigDecimal.fromLong(b))) ?: return null
+    val right = decimalResult(BigDecimal.fromLong(c).multiply(BigDecimal.fromLong(d))) ?: return null
+    val numerator = decimalResult(left.subtract(right)) ?: return null
+    val denominator = decimalResult(BigDecimal.fromLong(d).multiply(BigDecimal.fromLong(e))) ?: return null
+    return compactDecimal(numerator.divide(denominator,places,RoundingMode.HalfUp))
+}

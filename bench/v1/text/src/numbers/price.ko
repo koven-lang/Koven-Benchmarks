@@ -1,0 +1,25 @@
+package numbers
+import koven.math.*
+import koven.text.*
+
+private fun coefficient(text: String): BigDecimal? {
+    if (text.byteLength() > 4096 || text.startsWith("+")) return null
+    val n = BigInt.parse(text)
+    return when (n) {
+        is Ok -> n.success.toBigDecimal()
+        is Err -> null
+    }
+}
+
+public fun priceComponent(a: String, op: String, b: String, places: Int): String? {
+    if (places < 0 || places > 4096) return null
+    val x = coefficient(a) ?: return null
+    val y = coefficient(b) ?: return null
+    if (op == "+") return compactDecimal(x.add(y))
+    if (op == "-") return compactDecimal(x.subtract(y))
+    if (op == "*") return compactDecimal(x.multiply(y))
+    if (op == "/") return compactDecimal(x.divide(y,places,RoundingMode.HalfUp))
+    if (op == "int") return compactDecimal(x.divide(y,places,RoundingMode.HalfEven))
+    if (op == "truncated") return compactDecimal(x.divide(y,places,RoundingMode.Down))
+    return null
+}

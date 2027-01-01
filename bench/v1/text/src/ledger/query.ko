@@ -186,9 +186,9 @@ fun filterSection(section: Int, raw: String, names: MutableMap<String,String>, f
             word = rest(word,1)
         } else field = 0
         if (field == 3) {
-            if (i < terms.size && terms[i] == "=") {
+            if (i < terms.size && (terms[i] == "=" || terms[i] == "==")) {
                 if (i+1 == terms.size) die("Metadata equality operator not followed by term")
-                word = word+"="+terms[i+1]
+                word = word+terms[i]+terms[i+1]
                 i = i+2
             }
             if (word.endsWith("=")) die("Metadata equality operator not followed by term")
@@ -209,16 +209,6 @@ fun queryProgram(flags: MutableMap<String,String>, names: MutableMap<String,Stri
     return result
 }
 
-fun metadata(f: Filter, text: String): Boolean {
-    val expected = after(f.source,"=")
-    for (line in text.lines()) {
-        val key = if (line.startsWith(":")) line.clone() else before(line,":")
-        if (!line.contains(":") || !accepts(f.pattern,key)) continue
-        if (expected == "" || accepts(reportMask(expected,false,f.pattern.fold),after(line,":").trim())) return true
-    }
-    return false
-}
-
 fun evaluateTerm(f: Filter, t: Transaction, p: Posting, o: Options): Boolean {
     if (f.selector == 0) {
         if (o.has("--pivot") && !o.has("--account")) return accepts(f.pattern,pivotName(t,p,p.account,o,false))
@@ -226,7 +216,18 @@ fun evaluateTerm(f: Filter, t: Transaction, p: Posting, o: Options): Boolean {
     }
     if (f.selector == 1) return accepts(f.pattern,t.payee)
     if (f.selector == 2) return accepts(f.pattern,memo(t,p))
-    if (f.selector == 3) return metadata(f,memo(t,p))
+    if (f.selector == 3) {
+        val expected = after(f.source,"=")
+        val env = bindings(t,p,o)
+        // Two equals compare the first matching value as an exact string.
+        if (expected.startsWith("=")) {
+            val field = maskedTag("tag",f.pattern,false,nothing(),env,0)
+            if (field.kind != 0 && field.kind != 2) unsupported("non-string metadata comparison")
+            return field.kind == 2 && field.text == rest(expected,1)
+        }
+        val value = if (expected == "") nothing() else Value(5,expected,0L,unitStyle())
+        return truth(maskedTag("has_tag",f.pattern,false,value,env,0))
+    }
     if (f.selector == 4) return accepts(f.pattern,t.code)
     return included(t,p,o,f.source)
 }

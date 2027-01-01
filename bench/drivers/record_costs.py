@@ -132,6 +132,68 @@ def period_workloads():
         yield "awk-" + name, "goawk", ['{ print match($1,$2), RLENGTH }', name + ".txt"], data
 
 
+def direct_workloads():
+    # Inputs target the direct loop assignments, regex back-edges and
+    # iteration over a mutable parameter. Keep an ordinary regex as control.
+    for key, expr in (("combinations", "[combinations] | length"),
+                      ("fields", "[{a:.[],b:.[]}] | length"),
+                      ("function", "def pair($x;$y): [$x,$y]; [pair(.[];.[])] | length")):
+        values = [[0, 1]]*8 if key == "combinations" else list(range(16))
+        yield key, "jq", ["-c", expr, "input-"+key], (json.dumps(values)+"\n").encode()*4
+    for key, pattern in (("many", "a+b*c+"), ("literal", "abc")):
+        script = ('BEGIN {for(i=1;i<=120;i++){s=s "a"; re="^" s "'+pattern+
+                  '"; n+=(s "abc" ~ re)};print n}')
+        yield key, "goawk", [script, "empty"], b""
+    prices = [f"set_commodity_price(1 XYZ, [2024/04/{i:02d}], ${i+10})" for i in range(1, 21)]
+    expr = "; ".join(prices+["commodity_price(1 XYZ, [2024/04/19])"])
+    yield "quotes", "ledger", ["--args-only", "--columns=80", "eval", expr, "-f", "empty"], b""
+
+
+def awk_read_workloads():
+    # Keep the redirected old interpreter within the normal timeout.
+    # Each complete scan crosses two 64 KiB boundaries.
+    data = (b"abcdefghijklmnop" * 256 + b"\n") * 32
+    for key, script in (
+        ("awk-first", '{print length($0); exit}'),
+        ("awk-main", '{sum+=length($0)} END {print NR,sum}'),
+        ("awk-getline", 'BEGIN {while ((getline x < ARGV[1])>0) {n++; sum+=length(x)}; print n,sum; exit}'),
+    ):
+        yield key, "goawk", [script, key + ".txt"], data * 4 if key == "awk-first" else data
+
+
+def ledger_price_workloads():
+    # One terminating and one recurring per-second rate. Reject a short
+    # approximation before timing, even when the promoted column matches.
+    for key, cost in (("exact", "$-36"), ("repeating", "$-60")):
+        data = f"2024/01/01 Exchange\n    Stock    1h\n    Bank    {cost}\n\n" * 64
+        args = ["--args-only", "--columns=80", "--now=2024/02/01", "reg", "Stock",
+                "--lots", "--format", "%(amount)|%t\\n", "-f", key+".dat"]
+        yield key, "ledger", args, data.encode()
+    # Keep one previously correct expression as a cost control. The old
+    # program must match the oracle to enter the timing schedule.
+    for key, units, payment, expr in (
+        ("price-control", "1h", "$-60", "abs(-lot_price)"),
+        ("price-promote", "60m", "$-1", "lot_price * 60"),
+        ("price-wide", "0.00000001 BTC", "$-10000", "(lot_price + $1) / 7"),
+        ("price-fixed", "1 DEF {=$0.123456789123}", "", "lot_price * 3"),
+    ):
+        data = f"2024/01/01 Exchange\n    Stock    {units}\n    Bank    {payment}\n\n" * 64
+        args = ["--args-only", "--columns=80", "--now=2024/02/01", "reg", "Stock",
+                "--lots", "--format", "%(" + expr + ")\\n", "-f", key+".dat"]
+        yield key, "ledger", args, data.encode()
+
+
+def price_workloads():
+    yield from ledger_price_workloads()
+    # Start and end with the same bytes. Reading back the halfway value
+    # prevents a writer that skips the whole loop from passing validation.
+    script = ('BEGIN { for (i=0;i<300;i++) { print i > ARGV[1]; '
+              'if (close(ARGV[1]) != 0) exit 1; '
+              'if (i == 149) { if ((getline v < ARGV[1]) != 1 || v != i) exit 1; '
+              'if (close(ARGV[1]) != 0) exit 1 } }; print i }')
+    yield "reopen", "goawk", [script, "existing"], b"299\n"
+
+
 def input_cases():
     yield "cat-text", "cat", ["text"], b"hello\r\n\0" * 32768
     yield "cat-binary", "cat", ["binary"], bytes(range(256)) * 1024
@@ -214,6 +276,9 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
                      stdin_path=root/redirected if redirected else None)
         if not row['ok']:
             raise ValueError((key, side, turn, row))
+        # A later invocation would overwrite an incorrect final write.
+        if key == "reopen" and sha256_file(root / checks[key]["argv"][-1]) != checks[key]["input"]:
+            raise ValueError(("unexpected output file", key, side, turn))
         for stream in ('stdout', 'stderr'):
             del row[stream+'_b64']
         samples.append(dict(case=key, side=side, turn=turn, **row))
@@ -226,7 +291,10 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
             rows = [s for s in samples if s['case'] == key and s['side'] == side]
             if posix:
                 metrics = run_metrics(rows)
-                metrics["input_MB_s"] = check["size"] / (1000 * metrics["wall_ms"]["median"])
+                if key == "reopen":
+                    metrics["opens_per_second"] = 300000 / metrics["wall_ms"]["median"]
+                elif key != "awk-first" and check["size"] > 0:
+                    metrics["input_MB_s"] = check["size"] / (1000 * metrics["wall_ms"]["median"])
                 stats[key][side] = metrics
                 continue
             if [s['turn'] for s in rows] != list(range(MIN_ROUNDS + 1)):
@@ -237,10 +305,24 @@ def batch(root, commands, expected, checks, launcher, *, posix=False):
     return dict(stats=stats, samples=samples)
 
 
-def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False):
+def main(replay, upstream, previous, current, root, reports=False, inputs=False, gnu_wc=None, streams=False, terminal=False, period=False, prices=False, ledger_prices=False, awk_read=False, direct=False, passthrough=False):
     sys.path.insert(0, str(replay))
-    balanced = bool(gnu_wc or streams or terminal or period)
-    if period:
+    balanced = bool(gnu_wc or streams or terminal or period or prices or ledger_prices or awk_read or direct or passthrough)
+    if passthrough:
+        os.environ.pop("GZIP", None)
+        os.environ.pop("PIGZ", None)
+        plain = bytes(range(256)) * 131072
+        tools = ("pigz",)
+        workloads = [("plain", "pigz", ["-dfc", "input.bin"], plain)]
+    elif direct:
+        tools, workloads = ("jq", "goawk", "ledger"), direct_workloads()
+    elif awk_read:
+        tools, workloads = ("goawk",), awk_read_workloads()
+    elif ledger_prices:
+        tools, workloads = ("ledger",), ledger_price_workloads()
+    elif prices:
+        tools, workloads = ("ledger", "goawk"), price_workloads()
+    elif period:
         tools, workloads = ("ledger", "goawk"), period_workloads()
     elif terminal:
         tools, workloads = ("ledger",), terminal_workloads()
@@ -256,6 +338,8 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     else:
         tools, workloads = ("jq", "rg", "leveldb"), cases()
     paths = {"cat": "sbase/cat", "tsort": "sbase/tsort", "leveldb": "level-build/leveldbutil"}
+    if passthrough:
+        paths["pigz"] = "pigz/pigz"
     if gnu_wc:
         paths.update(sort="sbase/sort", wc=gnu_wc.resolve())
     bins = {
@@ -271,7 +355,19 @@ def main(replay, upstream, previous, current, root, reports=False, inputs=False,
     launcher = linux_launcher(root) if sys.platform == "linux" else None
     hashes = identities(bins)
     commands, expected, checks = prepare(root, bins, workloads)
-    if (gnu_wc or streams) and not all(c["valid"] == list(bins) for c in checks.values()):
+    if passthrough and expected != {"plain": (0, plain, b"")}:
+        raise ValueError("forced decompression did not preserve plain input")
+    if ledger_prices and len(checks) != 6:
+        raise ValueError("incomplete Ledger price inventory")
+    if direct:
+        outputs = dict.fromkeys(("combinations", "fields", "function"), b"256\n"*4)
+        outputs.update(many=b"120\n", literal=b"120\n", quotes=b"$29\n")
+        if {k: v[1] for k, v in expected.items()} != outputs:
+            raise ValueError("unexpected direct workload counts or price")
+    if awk_read and {k: v[1] for k, v in expected.items()} != {
+            "awk-first": b"4096\n", "awk-main": b"32 131072\n", "awk-getline": b"32 131072\n"}:
+        raise ValueError("unexpected GoAWK record count or byte total")
+    if (gnu_wc or streams or ledger_prices or awk_read or direct or passthrough) and not all(c["valid"] == list(bins) for c in checks.values()):
         raise ValueError("these workloads require all three outputs to match")
     save(root/'checks.json', dict(hashes=hashes, os=platform.system(), release=platform.release(),
                                    arch=platform.machine(), python=platform.python_version(), checks=checks))
@@ -302,6 +398,11 @@ if __name__ == '__main__':
     groups.add_argument("--streams", action="store_true", help="redirect matched files to tsort and countwords")
     groups.add_argument("--terminal", action="store_true", help="measure Ledger valuation and cutoff")
     groups.add_argument("--period", action="store_true", help="measure Ledger periods and GoAWK patterns")
+    groups.add_argument("--ledger-prices", action="store_true", help="require three matching Ledger price implementations")
+    groups.add_argument("--passthrough", action="store_true", help="measure pigz forced plain-file passthrough")
+    groups.add_argument("--direct", action="store_true", help="measure jq, GoAWK and Ledger lowering workarounds")
+    groups.add_argument("--awk-read", action="store_true", help="compare main and redirected file reads")
+    groups.add_argument("--prices", action="store_true", help="measure Ledger implicit prices and GoAWK file reopens")
     args = parser.parse_args()
     main(args.replay.resolve(), args.upstream.resolve(), args.previous.resolve(),
-         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period)
+         args.current.resolve(), args.root.resolve(), args.reports, args.inputs, args.posix, args.streams, args.terminal, args.period, args.prices, args.ledger_prices, args.awk_read, args.direct, args.passthrough)

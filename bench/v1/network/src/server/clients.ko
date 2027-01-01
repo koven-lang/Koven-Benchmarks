@@ -1,5 +1,7 @@
 package server
 import koven.net.*
+import koven.collections.Deque
+import koven.collections.deque
 import koven.time.*
 import koven.system.exitProcess
 
@@ -59,28 +61,28 @@ fun pump(inout c: Client, inout q: Queue, inout data: Array<UByte>, multi: Boole
     return n > 0 && !c.closed && c.waiting < 0L
 }
 
-fun incoming(listener: TcpListener, inout clients: MutableList<Client>, owner: Int): Int {
-    val wait = if (clients.size == 0) 10.seconds else 100.microseconds
+fun incoming(listener: TcpListener, inout clients: Deque<Client>, owner: Int): Int {
+    val wait = if (clients.size() == 0) 10.seconds else 100.microseconds
     val result = listener.accept(wait)
     when (result) {
         is Ok -> {
             val net = result.success
-            clients.add(client(net,owner))
+            clients.pushBack(client(net,owner))
             return 1
         }
         is Err -> {
             if (!timeout(result.error)) exitProcess(2)
-            return if (clients.size == 0) -1 else 0
+            return if (clients.size() == 0) -1 else 0
         }
     }
     return 0
 }
 
-fun visit(inout clients: MutableList<Client>, inout q: Queue, inout data: Array<UByte>, multi: Boolean): Unit {
-    var c = clients.removeAt(0)
+fun visit(inout clients: Deque<Client>, inout q: Queue, inout data: Array<UByte>, multi: Boolean): Unit {
+    var c = clients.popFront() ?: return
     // Amortize one timed accept across a bounded burst of reads when just
     // one client is connected. A timeout or blocked reserve yields at once.
-    var budget = if (multi && clients.size == 0) 16 else 1
+    var budget = if (multi && clients.size() == 0) 16 else 1
     while (budget > 0) {
         if (!pump(&c,&q,&data,multi)) break
         budget = budget-1
@@ -89,13 +91,13 @@ fun visit(inout clients: MutableList<Client>, inout q: Queue, inout data: Array<
         disconnect(&q,c.id,c.using,c.watch,c.waiting)
         return
     }
-    clients.add(c)
+    clients.pushBack(c)
 }
 
 // A shared scratch buffer, per-client frame cursors and short socket deadlines
 // replace the upstream kqueue/epoll loop. The single-session path blocks
 // between requests but processes the same protocol and ownership transitions.
-fun jobs(listener: TcpListener, args: Array<String>): Result<Unit,NetError> {
+fun jobs(listener: TcpListener, args: Array<String>, port: UShort): Result<Unit,NetError> {
     val multi = args.size > 1 && args[1] == "--serve"
     val requested = if (args.size > 2) unsigned(args[2]) else 65535L
     if (requested < 0L) exitProcess(2)
@@ -103,11 +105,13 @@ fun jobs(listener: TcpListener, args: Array<String>): Result<Unit,NetError> {
     val drain = args.size > 3 && args[3] == "--drain"
     var q = queue(limit,drain)
     if (args.size > 3 && args[3] == "--wal") restore(&q,args)
-    var clients: MutableList<Client> = mutableListOf()
+    // Only signal readiness after the queue and WAL are both usable.
+    println(port.toString())
+    var clients = deque<Client>()
     var data = Array<UByte>(65536) { i -> 0u }
     var owner = 0
     while (true) {
-        if (clients.size == 0 || multi) {
+        if (clients.size() == 0 || multi) {
             val n = incoming(listener,&clients,owner)
             if (n < 0) break
             if (n == 1) {
@@ -117,12 +121,12 @@ fun jobs(listener: TcpListener, args: Array<String>): Result<Unit,NetError> {
                 owner = owner+1
             }
         }
-        var remaining = clients.size
+        var remaining = clients.size()
         while (remaining > 0) {
             visit(&clients,&q,&data,multi)
             remaining = remaining-1
         }
-        if (!multi && clients.size == 0) break
+        if (!multi && clients.size() == 0) break
     }
     return Ok(done())
 }

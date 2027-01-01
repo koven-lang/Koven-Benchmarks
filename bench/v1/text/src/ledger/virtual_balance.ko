@@ -1,0 +1,180 @@
+package ledger
+import koven.text.*
+import koven.math.*
+
+// Keep the rounded settlement separate from its full contribution to
+// the "amount to balance against" diagnostic. A swap can contribute a
+// gain in the common cost currency only after fixed prices settle.
+class VirtualLeg(val key: String, val balance: Long, val positive: Boolean, val fixed: Boolean,
+                 val cost: Amount?, val gain: Long, val exact: BigDecimal?)
+
+// A per-unit price inherits the quantity precision. A total lot price
+// first becomes a unit price by division, which adds six guard places.
+fun virtualGainStyles(posts: MutableList<Posting>, begin: Int, o: Options): MutableMap<String,Style> {
+    var result: MutableMap<String,Style> = mutableMapOf()
+    var i = 0
+    for (p in posts) {
+        i = i+1
+        if (i <= begin || !p.original.startsWith("[") || !hasTrade(p.raw)) continue
+        val text = tradeText(p.raw)
+        val left = before(text," @")
+        val right = after(text," @")
+        if (!left.contains(" {") || !right.contains(" {")) continue
+        val held = costBasis(p,o)
+        val paid = settlementPrice(right,o,p.line)
+        if (held.symbol != paid.symbol) continue
+        val currency = priceStyle(o.lotStyles,held.symbol)
+        val u = p.units.style.precision
+        val w = p.weight.style.precision
+        val outgoing = held.style.precision+u+(if (left.contains(" {{")) u+6 else 0)
+        val incoming = paid.style.precision+w+(if (right.startsWith("@")) 0 else u)+
+            (if (right.contains(" {{")) w+6 else 0)
+        val scale = if (outgoing > incoming) outgoing else incoming
+        val digits = if (currency.precision > 0) currency.precision else scale
+        remember(&result,held.symbol,Style(digits,currency.prefix,currency.spaced,currency.grouped,currency.comma))
+    }
+    return result
+}
+
+fun virtualLeg(p: Posting, o: Options, styles: MutableMap<String,Style>,
+               gains: MutableMap<String,Style>, inout formats: MutableMap<String,Style>): VirtualLeg {
+    val trade = hasTrade(p.raw)
+    val quoted = trade && after(tradeText(p.raw)," @").contains(" {")
+    val amount = if (quoted) copyAmount(p.weight) else if (trade) settlementCost(p,o) else copyAmount(p.units)
+    val style = priceStyle(styles,amount.symbol)
+    val digits = if (trade && style.precision == 0) amount.style.precision else style.precision
+    remember(&formats,amount.symbol,Style(digits,style.prefix,style.spaced,style.grouped,style.comma))
+    val n = amount.n
+    val positive = p.units.n > 0L
+    if ((trade && !quoted) || !p.raw.contains(" {"))
+        return VirtualLeg(amount.symbol.clone(),n,positive,false,null,0L,null)
+    val raw = if (quoted) after(tradeText(p.raw)," @") else p.raw.clone()
+    val price = if (quoted) tradeLotValue(p,raw,o) else copyAmount(p.weight)
+    val key = if (n == 0L) amount.symbol.clone() else settlementKeyOf(amount,price,raw,o,true,gains)
+    if (!trade && fixedLot(p.raw)) {
+        remember(&formats,price.symbol,priceStyle(o.lotStyles,price.symbol))
+        val exact = fixedProduct(p,raw,price,o)
+        return VirtualLeg(key,n,positive,true,price,0L,exact)
+    }
+    if (quoted && before(tradeText(p.raw)," @").contains(" {")) {
+        val held = costBasis(p,o)
+        if (held.symbol == price.symbol) {
+            val gain = checkedAdd(held.n,-price.n)
+            remember(&formats,held.symbol,priceStyle(gains,held.symbol))
+            return VirtualLeg(key,n,positive,false,held,gain,null)
+        }
+    }
+    return VirtualLeg(key,n,positive,false,null,0L,null)
+}
+
+// Promotion from a single amount drops a zero balance. Once promoted,
+// components that cancel remain present for the fixed-price decision.
+fun convertFixed(legs: MutableList<VirtualLeg>): Boolean {
+    if (legs.size < 2) return false
+    val first = legs[0].key.clone()
+    var net = 0L
+    var promoted = false
+    var retained = ""
+    for (leg in legs) {
+        if (!promoted && leg.key == first) {
+            net = checkedAdd(net,leg.balance)
+            continue
+        }
+        if (!promoted && net != 0L) retained = first.clone()
+        promoted = true
+        if (leg.balance == 0L) continue
+        if (retained != "" && retained != leg.key) return true
+        retained = leg.key.clone()
+    }
+    return false
+}
+
+fun virtualBalance(posts: MutableList<Posting>, begin: Int, styles: MutableMap<String,Style>, o: Options,
+                   inout totals: MutableMap<String,Long>, inout formats: MutableMap<String,Style>,
+                   inout positive: MutableMap<String,Long>): Unit {
+    val gains = virtualGainStyles(posts,begin,o)
+    var legs: MutableList<VirtualLeg> = mutableListOf()
+    var i = 0
+    for (p in posts) {
+        i = i+1
+        if (i > begin && p.original.startsWith("[")) legs.add(virtualLeg(p,o,styles,gains,&formats))
+    }
+    val convert = convertFixed(legs)
+    var raw: MutableMap<String,Long> = mutableMapOf()
+    var fixed: MutableMap<String,BigDecimal> = mutableMapOf()
+    for (leg in legs) {
+        addLeg(leg,leg.cost,leg.exact,convert,false,&raw,&fixed)
+    }
+    for ((unit,value) in fixed) {
+        val digits = priceStyle(formats,unit).precision
+        raw[unit.clone()] = netCost(value,amountFor(raw,unit),digits)
+    }
+    // Round the remainder of each lot, not its individual postings.
+    var balanced = true
+    for ((key,value) in raw) {
+        val digits = priceStyle(formats,before(key,"\0")).precision
+        val n = if (digits > 0 && digits < 9) quoteChange(value,digits) else value
+        if (n != 0L) {
+            totals[key.clone()] = n
+            balanced = false
+        }
+    }
+    // A valid group may have a larger positive subtotal than Long holds.
+    // The unrounded subtotal is needed only when reporting a mismatch.
+    if (balanced) return
+    for (leg in legs) {
+        if (leg.positive) addLeg(leg,leg.cost,leg.exact,convert,true,&positive,&fixed)
+    }
+}
+
+fun addLeg(leg: VirtualLeg, cost: Amount?, exact: BigDecimal?, convert: Boolean, diagnostic: Boolean,
+           inout sums: MutableMap<String,Long>, inout fixed: MutableMap<String,BigDecimal>): Unit {
+    if (cost != null && (!leg.fixed || convert)) {
+        if (!leg.fixed && !diagnostic) add(&sums,leg.key,leg.balance)
+        if (!diagnostic && exact != null) addCost(&fixed,cost.symbol,exact)
+        else add(&sums,cost.symbol,if (diagnostic) cost.n else leg.gain)
+    } else add(&sums,leg.key,leg.balance)
+}
+
+fun exactCost(own value: Result<BigDecimal,MathError>): BigDecimal =
+    when (value) {
+        is Ok -> value.success
+        is Err -> unsupported("fixed lot range")
+    }
+
+// The two integer factors are billionths. Retain their exact product
+// through cancellation, even when the intermediate sum exceeds Long.
+fun productCost(units: Long, price: Long): BigDecimal =
+    exactCost(BigDecimal.fromLong(units).multiply(BigDecimal.fromLong(price)))
+
+fun fixedProduct(p: Posting, raw: String, price: Amount, o: Options): BigDecimal {
+    if (raw.contains(" {{=")) return productCost(price.n,1000000000L)
+    val rate = preciseAnnotation(raw,o,p.line)
+    if (rate == null) return productCost(p.units.n,settlementPrice(raw,o,p.line).n)
+    // A wide price may have eighteen places. Preserve its exact power
+    // of ten denominator instead of re-parsing it at nine places.
+    val product = productCost(p.units.n,rate.n)
+    return exactCost(product.divide(BigDecimal.fromLong(rate.basis/1000000000L),9,RoundingMode.HalfUp))
+}
+
+fun addCost(inout costs: MutableMap<String,BigDecimal>, key: String, value: BigDecimal): Unit {
+    val prior = costs.remove(key) ?: BigDecimal.fromLong(0L)
+    costs[key.clone()] = exactCost(prior.add(value))
+}
+
+fun netCost(value: BigDecimal, other: Long, digits: Int): Long {
+    val net = exactCost(value.add(productCost(other,1000000000L)))
+    val scale = BigDecimal.fromLong(1000000000000000000L)
+    var half = 500000000000000000L
+    var i = 0
+    while (i < digits) {
+        half = half/10L
+        i = i+1
+    }
+    if (net.abs().compareTo(BigDecimal.fromLong(half)) <= 0) return 0L
+    val amount = exactCost(net.divide(scale,digits,RoundingMode.HalfUp))
+    val raw = exactCost(amount.multiply(BigDecimal.fromLong(1000000000L)))
+    val n = raw.toLongExact()
+    if (n is Err) unsupported("fixed lot range")
+    return n.success
+}

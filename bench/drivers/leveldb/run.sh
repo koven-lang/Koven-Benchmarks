@@ -33,6 +33,8 @@ for suite in level_roundtrip level_recovery; do
     python3 -B "$P/$suite.py" level_ref write dump restore "$build/leveldbutil" "receipts/$suite.json"
 done
 
+python3 -B "$P/level_restart.py" level_ref write dump snapshot "$build/leveldbutil" receipts/restart.json
+python3 -B "$P/level_overlap.py" level_ref snapshot "$build/leveldbutil" receipts/overlap.json
 python3 -B "$P/level_db_checks.py" db_fixture snapshot receipts/db.json
 python3 -B "$P/level_directory.py" snapshot receipts/manifest.json
 python3 -B "$P/level_table_checks.py" level_fixture table_fixture snapshot dump "$build/leveldbutil" receipts/tables.json

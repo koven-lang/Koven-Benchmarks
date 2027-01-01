@@ -16,11 +16,6 @@ fun sessionQuote(name: String, args: MutableList<Value>, inout env: MutableMap<S
         env[limit] = dup(args[2])
         return nothing()
     }
-    return findQuote(key,limit,env)
-}
-
-// Iterating an inout map currently fails lowering. Borrow it for lookup.
-fun findQuote(key: String, limit: String, env: MutableMap<String,Value>): Value {
     // Including the full commodity and a separator prevents prefix matches.
     var latest = ""
     for ((slot,price) in env) {

@@ -18,16 +18,17 @@ fun integer(p: Pool, x: Int): Int {
     return n.toInt()
 }
 
-fun describe(p: Pool, x: Int): String {
+// jq reserves three bytes for an ellipsis. A partial UTF-8 scalar
+// at the cut becomes one replacement character.
+fun shortJson(p: Pool, x: Int, limit: Int): String {
     val text = json(p,x)
-    val name = typeName(p.kind(x))
-    if (text.byteLength() <= 14) return name+" ("+text+")"
-    // jq keeps 11 bytes plus ... in its 15-byte error buffer. A partial
-    // UTF-8 scalar at the end of the prefix becomes one replacement character.
+    if (text.byteLength() <= limit) return text
     val bytes = text.toBytes()
-    val prefix = Array<UByte>(11) { i -> bytes[i] }
-    return name+" ("+unicode(prefix,true)+"...)"
+    val prefix = Array<UByte>(limit-3) { i -> bytes[i] }
+    return unicode(prefix,true)+"..."
 }
+
+fun describe(p: Pool, x: Int): String = typeName(p.kind(x))+" ("+shortJson(p,x,14)+")"
 
 fun slice(inout p: Pool, x: Int, a: Int, b: Int): Int {
     if (x == 0) return 0

@@ -19,3 +19,4 @@ python3 -B "$dir/session.py" bin/clox bin/candidate bin/read-line receipts/sessi
 python3 -B "$dir/recording.py" "$P" "$SRC" bin/clox bin/candidate bin/replay receipts/recording.json
 python3 -B "$dir/captures.py" bin/clox bin/candidate bin/replay receipts/captures.json
 python3 -B "$dir/inactive.py" bin/clox bin/candidate bin/replay receipts/inactive.json
+python3 -B "$dir/lifetime.py" bin/clox bin/candidate bin/replay receipts/lifetime.json

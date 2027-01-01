@@ -1,0 +1,16 @@
+package numbers
+import koven.math.*
+import koven.text.*
+
+public fun scaledDecimal(raw: String, factor: Int, divisor: Int, places: Int): String? {
+    if (factor < 0 || factor > 10000000 || divisor <= 0 || places < 0 || places > 4096) return null
+    if (raw.startsWith("-") || raw.startsWith("+")) return null
+    val x = BigDecimal.parse(raw)
+    if (x is Err) {
+        // parse validates the whole literal before checking the precision limit.
+        if (factor == 0 && x.error == MathError.LimitExceeded) return "0"
+        return null
+    }
+    val numerator = decimalResult(x.success.multiply(BigDecimal.fromLong(factor.toLong()))) ?: return null
+    return compactDecimal(numerator.divide(BigDecimal.fromLong(divisor.toLong()),places,RoundingMode.HalfUp))
+}

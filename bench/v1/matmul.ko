@@ -23,12 +23,16 @@ fun formatted(x: Double): String {
     return prefix + "${units/1000000}." + rest
 }
 
-fun cell(k: Int, n: Int, j: Int): Int = k*n+j
+// Pass copyable indices and factors by value in the inner loop.
+// The backing arrays remain borrowed. Keep the checked index additions.
+fun cell(own k: Int, own n: Int, own j: Int): Int = k*n+j
 
-fun readAt(data: Array<Double>, base: Int, delta: Int): Double = data[base+delta]
+fun readAt(data: Array<Double>, own base: Int, own delta: Int): Double = data[base+delta]
 
 class Row(var s0: Double, var s1: Double, var s2: Double, var s3: Double, var s4: Double, var s5: Double, var s6: Double, var s7: Double) {
-    inout fun add(a: Double, b0: Double, b1: Double, b2: Double, b3: Double, b4: Double, b5: Double, b6: Double, b7: Double): Unit {
+    inout fun add(own a: Double,
+                  own b0: Double, own b1: Double, own b2: Double, own b3: Double,
+                  own b4: Double, own b5: Double, own b6: Double, own b7: Double): Unit {
         this.s0 = this.s0 + a*b0
         this.s1 = this.s1 + a*b1
         this.s2 = this.s2 + a*b2
@@ -67,7 +71,6 @@ fun main(args: Array<String>): Unit {
     var c = Array<Double>(n*n) { i -> 0.0 }
     // One 8x8 tile uses 16 inputs for 64 products. Each dot
     // product still visits k in order, with no transposed copy of b.
-    val indices = Array<Int>(n) { p -> p }
     val edge = n-n%8
     var i = 0
     while (i < edge) {
@@ -89,7 +92,8 @@ fun main(args: Array<String>): Unit {
             var row5 = row()
             var row6 = row()
             var row7 = row()
-            for (k in indices) {
+            var k = 0
+            while (k < n) {
                 val base = cell(k, n, j)
                 val a0 = readAt(a, r0, k)
                 val a1 = readAt(a, r1, k)
@@ -115,6 +119,7 @@ fun main(args: Array<String>): Unit {
                 row5.add(a5, b0, b1, b2, b3, b4, b5, b6, b7)
                 row6.add(a6, b0, b1, b2, b3, b4, b5, b6, b7)
                 row7.add(a7, b0, b1, b2, b3, b4, b5, b6, b7)
+                k = k+1
             }
             row0.save(&c, r0+j)
             row1.save(&c, r1+j)
