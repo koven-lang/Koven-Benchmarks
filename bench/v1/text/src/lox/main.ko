@@ -51,66 +51,29 @@ public fun run(args: Array<String>): Result<Unit,IoError> {
         report("Usage: clox [path]")
         exitProcess(64)
     }
+    if (args.size == 0) return byteSession(arrayOf<UByte>(),true)
     var vm = machine()
     var store: MutableMap<String,Value> = mutableMapOf()
     define(&vm,&store,"clock",Value(4,0.0,0,0,0,0,0,0))
-    if (args.size == 1) {
-        val input = readScript(args[0])
-        when (input) {
-            is Err -> {
-                report("Could not open file \"${args[0]}\".")
-                exitProcess(74)
-            }
-            is Ok -> {
-                var p = input.success
-                vm.binary = p.binary
-                val root = statements(&p,false)
-                if (p.failed) exitProcess(65)
-                val status = interpret(&vm,&store,p.nodes,root)
-                if (status is Err) exitProcess(status.error)
-            }
+    val input = readScript(args[0])
+    when (input) {
+        is Err -> {
+            report("Could not open file \"${args[0]}\".")
+            exitProcess(74)
         }
-    } else {
-        // Keep previous AST indices stable for functions defined in the REPL.
-        var p = parser("")
-        while (true) {
-            prompt()?
-            val line = stdin.readLine(67108864)?
-            if (line == null) {
-                println("")
-                break
-            }
-            // readLine strips LF/CRLF and cannot distinguish a final unterminated line.
-            if (line.byteLength() < 1023) {
-                replInput(&p,&vm,&store,line + "\n")
-                continue
-            }
-            // fgets(line,1024) gives each full 1023-byte segment its own prompt.
-            val chars = line.toCharArray()
-            var i = 0
-            var start = 0
-            var bytes = 0
-            while (i < chars.size) {
-                val width = if (chars[i].code < 128) 1 else chars[i].toString().byteLength()
-                bytes = bytes + width
-                i = i+1
-                if (bytes >= 1023) {
-                    replInput(&p,&vm,&store,slice(chars,start,i))
-                    prompt()?
-                    bytes = bytes-1023
-                    // A split scalar is non-ASCII on each side. Neither half can
-                    // be in a complete string literal, so both scan as non-ASCII.
-                    start = if (bytes > 0) i-1 else i
-                }
-            }
-            replInput(&p,&vm,&store,slice(chars,start,i) + "\n")
+        is Ok -> {
+            var p = input.success
+            vm.binary = p.binary
+            val root = statements(&p,false)
+            if (p.failed) exitProcess(65)
+            val status = interpret(&vm,&store,p.nodes,root)
+            if (status is Err) exitProcess(status.error)
         }
     }
     return stdout.flush()
 }
 
-// Both entry points feed the same byte-oriented REPL. A transport packet
-// may end in the middle of a statement, a UTF-8 scalar, or a CRLF pair.
+// Each read may split a statement, a UTF-8 scalar, or a CRLF pair.
 private fun byteSession(own initial: Array<UByte>, live: Boolean): Result<Unit,IoError> {
     var vm = machine()
     vm.binary = true
@@ -119,18 +82,11 @@ private fun byteSession(own initial: Array<UByte>, live: Boolean): Result<Unit,I
     var p = parserFromTokens(scan(""),true)
     var line = Array<Char>(1023) { i -> Char(0) }
     var used = 0
-    var bytes = initial
+    var bytes: Array<UByte>? = initial
     prompt()?
     while (true) {
-        if (live) {
-            val packet = stdin.readLine(8192)?
-            if (packet == null) break
-            val digits = packet.toCharArray()
-            if (digits.size == 0 || digits.size%2 != 0) badPacket()
-            bytes = Array<UByte>(digits.size/2) { i ->
-                (nibble(digits[i*2])*16+nibble(digits[i*2+1])).toUByte()
-            }
-        }
+        if (live) bytes = stdin.readBytes(4096)?
+        if (bytes == null) break
         // fgets(line,1024) keeps LF and consumes bytes beyond a NUL.
         for (byte in bytes) {
             line[used] = asByte(byte.toInt())
@@ -149,26 +105,6 @@ private fun byteSession(own initial: Array<UByte>, live: Boolean): Result<Unit,I
     }
     println("")
     return stdout.flush()
-}
-
-private fun badPacket(): Nothing {
-    report("Invalid clox input packet.")
-    exitProcess(65)
-}
-
-private fun nibble(c: Char): Int {
-    if (digit(c)) return c.code-48
-    if (c >= 'a' && c <= 'f') return c.code-87
-    return badPacket()
-}
-
-// The host only transports bytes as lowercase hex over the line API.
-public fun stream(args: Array<String>): Result<Unit,IoError> {
-    if (args.size != 0) {
-        report("Usage: clox-stream")
-        exitProcess(64)
-    }
-    return byteSession(arrayOf<UByte>(),true)
 }
 
 public fun replay(args: Array<String>): Result<Unit,IoError> {

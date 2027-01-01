@@ -7,8 +7,6 @@ import subprocess
 import sys
 import tempfile
 
-import byte_stream
-
 
 def digest(path):
     return sha256(path.read_bytes()).hexdigest()
@@ -40,7 +38,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("programs", "upstream", "reference", "live", "replay", "output"):
         parser.add_argument(name, type=lambda arg: Path(arg).resolve())
-    parser.add_argument("--stream", type=lambda arg: Path(arg).resolve())
     args = parser.parse_args()
     sys.path.insert(0, str(args.programs))
     from lox_checks import LIMITS, OPEN_CAPTURE, REPL, REPL_FILES, run, signature
@@ -57,10 +54,6 @@ def main():
         raise ValueError("unexpected recording inventory")
     apps = {"reference": args.reference, "live": args.live, "replay": args.replay}
     binaries = {name: digest(path) for name, path in apps.items()}
-    bridge = Path(__file__).with_name("byte_stream.py")
-    if args.stream:
-        binaries["stream"] = digest(args.stream)
-        binaries["bridge"] = digest(bridge)
     if len(set(binaries.values())) != len(binaries):
         raise ValueError("need distinct executables")
     rows, failures, counts = {}, [], {}
@@ -68,15 +61,11 @@ def main():
         recording = Path(tmp) / "recorded input"
         for group, table in cases.items():
             matched = {"live": 0, "replay": 0}
-            if args.stream:
-                matched["stream"] = 0
             for name, data in table.items():
                 key = group + "/" + name
                 recording.write_bytes(data)
                 results = {side: run(app, [recording], b"") if side == "replay" else run(app, [], data)
                            for side, app in apps.items()}
-                if args.stream:
-                    results["stream"] = byte_stream.capture(args.stream, data)
                 if recording.read_bytes() != data:
                     raise ValueError(("modified input", key))
                 ref = results["reference"]
@@ -86,33 +75,24 @@ def main():
                 row = rows[key] = dict(input=sha256(data).hexdigest(),
                                        results={k: signature(v) for k,v in results.items()},
                                        live_match=live == ref, replay_match=replay == ref)
-                if args.stream:
-                    row["stream_match"] = results["stream"] == ref
-                    if not row["stream_match"]:
-                        failures.append(("stream", key))
                 for side in matched:
                     matched[side] += int(results[side] == ref)
                 if group == "vm":
                     if live != ref or replay != ref or ref[1] != b"> > > <fn g>\n> \n":
                         failures.append(("unexpected VM control", key))
-                elif replay != ref or (group in ("repl", "upstream") and live != ref):
+                elif replay != ref or live != ref:
                     failures.append(("differential", key))
                 if any(v != ref for v in results.values()):
                     row["streams_hex"] = {k: [s.hex() for s in v[1:]] for k, v in results.items()}
-                if replay != ref:
-                    print(key, repr(ref), repr(replay))
             counts[group] = dict(total=len(table), **matched)
             print(group, counts[group])
-    # Preserve every live input, status and stream, including the existing
-    # mismatches. A working replay cannot excuse a regression in lox.run.
-    baseline = {k: [v["input"], v["results"]["live"]] for k, v in rows.items()}
-    if sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest() != "6439bd943e6af6fee1ba47d02564f9b2239feb6e1fe986bb6f01ef2439010e0f":
-        failures.append("live input or output changed")
+    # Pin all 103 inputs and clox transcripts independently of either candidate.
+    baseline = {k: [v["input"], v["results"]["reference"]] for k, v in rows.items()}
+    if sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest() != "076fe76ef3995b64bf7045910f06eb178bd206ecee6e77d76992d50cc975e7e8":
+        failures.append("recording input or clox output changed")
     for argv in ([], ["one", "two"]):
         if run(args.replay, argv, b"") != (64, b"", b"Usage: clox-replay <recording>\n"):
             failures.append(("expected arity rejection", argv))
-    if args.stream:
-        apps.update(stream=args.stream, bridge=bridge)
     if binaries != {name: digest(path) for name, path in apps.items()}:
         raise ValueError("executables changed")
     report = dict(upstream=rev, binaries=binaries, driver=digest(Path(__file__)),

@@ -245,7 +245,7 @@ def main(up, candidate, output):
     records = {}
     failures = []
 
-    def check(key, args=(), data=b"", *, golden=False, limit=False, status=None):
+    def check(key, args=(), data=b"", *, golden=False, status=None):
         if key in records:
             raise ValueError(("duplicate clox case", key))
         original = run(ref, args, b"" if args else data)
@@ -256,21 +256,7 @@ def main(up, candidate, output):
             raise ValueError(("invalid clox reference", key))
         if not args and original[0] != 0:
             raise ValueError(("reference REPL terminated", key))
-        if limit and original != actual:
-            # A known mismatch may only differ in its recorded stream.
-            if key in ("limits/missing-eof", "limits/last-unterminated"):
-                expected = (0, original[1], original[2].replace(b"[line 1]", b"[line 2]"))
-            elif key.startswith("encoding/"):
-                expected = (1, b"> ", b"error: stdin.readLine: line is not valid UTF-8\n")
-            elif key == "limits/eof-boundary":
-                expected = (0, b"> 1\n> > \n", b"")
-            elif key == "limits/crlf-boundary":
-                expected = (0, b"> 1\n> \n", b"")
-            else:
-                raise ValueError(key)
-            if actual != expected:
-                failures.append(key)
-        elif original != actual:
+        if original != actual:
             failures.append(key)
         records[key] = {"input": sha256(data).hexdigest(),
                         "reference": signature(original), "candidate": signature(actual),
@@ -279,8 +265,8 @@ def main(up, candidate, output):
     for name, data in REPL.items():
         check("repl/" + name, data=data)
     check("capture/open", data=OPEN_CAPTURE)
-    check("encoding/literal", data=b'print "\xff";\nprint 3;\n', limit=True)
-    check("encoding/comment", data=b'//\xfe\nprint 2;\n', limit=True)
+    check("encoding/literal", data=b'print "\xff";\nprint 3;\n')
+    check("encoding/comment", data=b'//\xfe\nprint 2;\n')
     with tempfile.TemporaryDirectory() as work:
         path = Path(work)/"trace.lox"
         for name, source in MULTILINE.items():
@@ -304,7 +290,7 @@ def main(up, candidate, output):
         path = up / "craftinginterpreters/test" / (name + ".lox")
         check("upstream-repl/" + name, data=path.read_bytes())
     for name, data in LIMITS.items():
-        check("limits/" + name, data=data, limit=True)
+        check("limits/" + name, data=data)
     test = up / "craftinginterpreters/test"
     selected = {test / (name + ".lox") for name in SCRIPTS}
     for folder in SCRIPT_DIRS:
