@@ -33,6 +33,33 @@ def cases():
     yield ['-Escript','unused'], 'BEGIN { ARGV[1]="x=1"; print "note" > ARGV[1] } {print $0}', {'unused':b'keep'}, b'', 0
 
 
+    for ending in (b'\n\n', b'\r\n\r\n'):
+        # EOF consumes skipped blank lines even if the next getline changes RS.
+        source = ('BEGIN { RS=""; print (getline x < "f"); RS=":"; print (getline y < "f"),length(y); '
+                  'print close("f"); print (getline y < "f"),length(y) }')
+        yield ['-fscript'], source, {'f':ending}, b'', 0
+    for first in (b'first\n', b'first', b'first\nsecond\n'):
+        for action in ('', 'nextfile', 'print (getline b),b,NR,FNR'):
+            source = ('{ print NR,FNR,FILENAME,$0; if (NR==1) { print "next" >> "./f"; '
+                      'close("./f"); '+action+' } }')
+            yield ['-fscript','f','g'], source, {'f':first,'g':b'last\n'}, b'', 0
+    for rs in ('(?i)1','(?i)中','(?i)ß','(?i)İ','(?i)ı'):
+        source = ('BEGIN {RS="'+rs+'"; getline x < "f"; print "live" >> "./f"; close("./f"); '
+                  'print x,(getline y < "f"),length(y)}')
+        yield ['-fscript'], source, {'f':('seed'+rs[-1]+'\n').encode()}, b'', 0
+    for end in (b'\n\n',b'\n\r\n',b'\r\n\n',b'\r\n\r\n',b'\r\r\n\n',b'\r\r',b'\r\n',b'\n'):
+        source = ('BEGIN {RS=""; getline x < "f"; print "live" >> "./f"; close("./f"); '
+                  'print x,length(RT),(getline y < "f"),length(y),length(RT)}')
+        yield ['-fscript'], source, {'f':b'seed'+end}, b'', 0
+    # Truncation leaves precisely the bytes buffered after the second record.
+    for prefix in (b'one\n',b'1\n',b'12345\n'):
+        source = ('BEGIN {getline x < "f"; getline x < "f"; print "new" > "./f"; '
+                  'close("./f"); print (getline y < "f"),y}')
+        data = prefix+b'a'*(65536-len(prefix))+b'\nlast\n'
+        yield ['-fscript'], source, {'f':data}, b'', 0
+    for end in (b'\n', b'\r\n'):
+        source = 'BEGIN { RS=""; getline x < "f"; print length(x),length(RT) }'
+        yield ['-fscript'], source, {'f':b'\n'*65536+b'abc'+end}, b'', 0
     yield from streams()
     for args, source, status in directories():
         yield args, source, {'ok': b'first\n', 'tail': b'last\n'}, STDIN, status
@@ -128,7 +155,7 @@ def run(ref, app, report):
             raise ValueError((args, source, expected))
         rows.append(dict(args=args, source=source, initial={k:v.hex() for k,v in files.items()},
                          stdin=data.hex(), reference=expected, candidate=actual, match=expected==actual))
-    if len(rows) != 208 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 208:
+    if len(rows) != 237 or len({(tuple(r["args"]), r["source"], tuple(r["initial"].items()), r["stdin"]) for r in rows}) != 237:
         raise ValueError(len(rows))
     report.write_text(json.dumps(rows,indent=2)+'\n')
     passed = sum(r['match'] for r in rows)

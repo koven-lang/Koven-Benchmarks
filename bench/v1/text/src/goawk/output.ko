@@ -162,6 +162,7 @@ fun closeStream(inout vm: Machine, inout store: MutableMap<String,Value>, path: 
         val status = store.remove("!"+path)
         val data = store.remove("<"+path)
         val pos = store.remove("#"+path)
+        val reader = vm.readers.remove(path)
         return code
     }
     return -1
@@ -231,32 +232,45 @@ fun redirected(inout vm: Machine, inout store: MutableMap<String,Value>, path: S
             store[key.clone()] = vm.str(result.data.clone())
             store["!"+path] = integer(result.code)
         } else if (path == "-" && store.contains(":stdin")) store[key.clone()] = vm.str("")
-        else {
+        else if (path == "-") {
             val file = if (vm.relay == "") "/dev/stdin" else vm.relay+"/input"
-            val source = File.readBytes(if (path == "-") file.clone() else path.clone(),67108864)
-            when (source) {
-                is Ok -> store[key.clone()] = vm.str(decoded(source.success))
-                is Err -> {
-                    // A local read limit must not enable an AWK fallback that overwrites the input.
-                    if (source.error.kind == IoErrorKind.LimitExceeded) runtimeError(vm,source.error.description)
-                    val failure = Value(-1,0.0,0)
-                    // A directory opened before the read failed. Keep its stream until close().
-                    if (source.error.kind == IoErrorKind.Other && isDirectory(path)) store[key.clone()] = failure
-                    return failure
-                }
+            val source = File.readBytes(file,67108864)
+            if (source is Err) {
+                if (source.error.kind == IoErrorKind.LimitExceeded) runtimeError(vm,source.error.description)
+                return Value(-1,0.0,0)
             }
-            if (path == "-") store[":stdin"] = integer(1)
+            store[key.clone()] = vm.str(decoded(source.success))
+            store[":stdin"] = integer(1)
+        } else {
+            val open = File.source(path)
+            if (open is Err) {
+                val failure = Value(-1,0.0,0)
+                // A directory opened before the read failed. Keep its stream until close().
+                if (open.error.kind == IoErrorKind.Other && isDirectory(path)) store[key.clone()] = failure
+                return failure
+            }
+            vm.readers.put(path.clone(),checkedReader(vm,open.success))
+            store[key.clone()] = nil()
         }
     }
     val stream = global(store,key)
     if (stream.tag < 0) return stream
-    val a = text(vm,stream).toCharArray()
-    val pos = asInt(global(store,"#"+path).n)
     val rs = setting(vm,store,"RS")
     val id = if (rs.toCharArray().size > 1) cache(&vm,&store,rs) else -1
-    val r = record(a,pos,rs,vm.regexes,id)
+    val r = if (vm.readers.contains(path)) {
+        var reader = vm.readers.remove(path) ?: runtimeUnsupported(vm,"missing reader")
+        val row = fileRecord(&reader,rs,id,vm)
+        vm.readers.put(path.clone(),reader)
+        if (row is Err) return Value(-1,0.0,0)
+        row.success
+    } else {
+        val a = text(vm,stream).toCharArray()
+        val pos = asInt(global(store,"#"+path).n)
+        val row = record(a,pos,rs,vm.regexes,id)
+        store["#"+path] = integer(if (row.next >= 0) row.next else a.size)
+        row
+    }
     if (r.next < 0) return nil()
-    store["#"+path] = integer(r.next)
     // Only paragraph and regex splitters update RT during a redirected read.
     if (byteSize(rs) != 1) store["RT"] = vm.str(r.rt.clone())
     return vm.dual(r.text.clone())

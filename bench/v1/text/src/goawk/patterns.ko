@@ -3,10 +3,12 @@ import koven.text.*
 import koven.io.*
 import koven.system.exitProcess
 import pattern.segment
+import pattern.Op
 import pattern.Regex
 import pattern.RuneSet
 import pattern.compileWith
 import runes.properties
+import runes.lower
 import wire.asBytes
 import runes.intervalOffset
 import runes.printableRanges
@@ -504,4 +506,79 @@ fun compileAwk(pattern: String): Regex {
         }
     }
     return p
+}
+
+// A regex separator can be final at the edge of a read even when it
+// contains captures or singleton classes. Reuse the validated rune parser.
+fun separatorRune(view: CharView, op: Op): Int {
+    if (op.kind == 1) return view.chars[op.a].code
+    if (op.kind == 6) return classRune(view,op.a,op.end).code
+    if (op.kind != 5 || view.chars[op.a+1] == '^') return -1
+    var i = op.a+1
+    var code = -1
+    while (i < op.end-1) {
+        val low = classRune(view,i,op.end-1)
+        if (low.code < 0 || (code >= 0 && code != low.code)) return -1
+        code = low.code
+        i = low.end
+        if (i+1 < op.end-1 && view.chars[i] == '-') {
+            val high = classRune(view,i+1,op.end-1)
+            if (high.code != code) return -1
+            i = high.end
+        }
+    }
+    return code
+}
+
+// Go factors equal literal alternatives before expanding counted repeats.
+// A quantified atom and a plain one keep separate paths even for {1}.
+fun separatorCount(view: CharView, op: Op): Int {
+    var i = op.end
+    while (i < view.chars.size && view.chars[i] == ')') { i = i+1 }
+    if (i == view.chars.size || view.chars[i] != '{') return -1
+    var count = 0
+    i = i+1
+    while (i < view.chars.size && digit(view.chars[i])) {
+        count = count*10+view.chars[i].code-48
+        i = i+1
+    }
+    return count
+}
+
+// Go Unicode 17.0.0: compare SimpleFold(c) != c with the union of
+// ToUpper and ToLower changes. These nine scalars are the exceptions.
+fun hasFold(vm: Machine, c: Int): Boolean {
+    if (c == 304 || c == 305) return false
+    if (c == 223 || c == 912 || c == 944 || c == 8147 || c == 8163 || c == 64261 || c == 64262) return true
+    return (c >= 97 && c <= 122) || lower(c,vm.lower) != c || lower(c,vm.upper) != c
+}
+
+fun literalSeparator(vm: Machine, p: Regex): Boolean {
+    val view = charView(Array<Char>(p.source.size) { j -> p.source[j] })
+    // The compiler emits each suffix first. Collapse equal literal arms,
+    // never follow a repeat back-edge or merge independent captures.
+    var head = Array<Int>(p.code.size) { i -> i }
+    var i = -1
+    for (op in p.code) {
+        i = i+1
+        if (i == 0) continue
+        if (op.kind == 9) {
+            if (op.a >= i || op.next >= i) return false
+            var left = head[op.a]
+            var right = head[op.next]
+            head[i] = left
+            while (left != right) {
+                val c = separatorRune(view,p.code[left])
+                if (c < 0 || c != separatorRune(view,p.code[right])) return false
+                if (separatorCount(view,p.code[left]) != separatorCount(view,p.code[right])) return false
+                left = head[p.code[left].next]
+                right = head[p.code[right].next]
+            }
+        } else if (op.kind != 10 && op.kind != 11) {
+            val c = separatorRune(view,op)
+            if (c < 0 || c == 65533) return false
+            if (p.ignore && hasFold(vm,c)) return false
+        }
+    }
+    return true
 }

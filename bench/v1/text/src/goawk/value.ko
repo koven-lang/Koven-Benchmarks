@@ -28,7 +28,7 @@ class Machine(
     var csvSep: Char, var csvComment: Char, var outputSep: Char,
     var convfmt: String, var ofmt: String, var outPath: String, var bytes: MutableList<UByte>,
     var random: Array<ULong>, var seed: Double, var tap: Int, var relay: String,
-    var writers: MutableMap<String,Writer>
+    var writers: MutableMap<String,Writer>, var readers: MutableMap<String,FileReader>
 ) {
     borrow fun string(id: Int): String = textAt(this.strings,id)
     borrow fun field(i: Int): Value {
@@ -60,7 +60,7 @@ class Machine(
 
 fun machine(chars: Boolean, noArgVars: Boolean, darwin: Boolean): Machine =
     Machine(mutableListOf(""),mutableListOf(),mutableListOf(),lowerRanges(),upperRanges(),chars,noArgVars,darwin,nil(),"",nil(),
-            0,0,0,0,0,arrayOf<Char>(),0,1,false,"","","\n",false,',',Char(0),',',"%.6g","%.6g","",mutableListOf(),arrayOf<ULong>(),1.0,0,"",mutableMapOf())
+            0,0,0,0,0,arrayOf<Char>(),0,1,false,"","","\n",false,',',Char(0),',',"%.6g","%.6g","",mutableListOf(),arrayOf<ULong>(),1.0,0,"",mutableMapOf(),mutableMapOf())
 
 fun numericText(s: String, strict: Boolean): Decimal {
     val src = s.toCharArray()
