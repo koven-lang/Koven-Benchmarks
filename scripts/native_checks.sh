@@ -229,6 +229,8 @@ rg)
 jq)
     bash "$p/upstream.sh" jq-cli
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
+    mkdir "$WORK/jq-home"
+    export HOME="$WORK/jq-home"
     ref="$up/bin/jq"
     sha256sum "$ref" "$WORK/jq" > "$EVIDENCE/jq.sha256"
     for check in jq_atom_checks jq_line_checks jq_loop_checks jq_parameter_checks \
@@ -236,6 +238,7 @@ jq)
         python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
     done
     python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"
+    python3 -B "$p/jq_home_checks.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_home_checks.json"
     python3 -B "$p/jq_path_checks.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_path_checks.json"
     python3 -B "$p/jq_definition_checks.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_definition_checks.json"
     python3 -B "$p/jq_module_checks.py" "$WORK/extended/ref/jq" "$ref" "$WORK/jq" "$EVIDENCE/jq_module_checks.json"
