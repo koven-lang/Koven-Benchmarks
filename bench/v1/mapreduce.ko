@@ -1,3 +1,4 @@
+import koven.algorithms.*
 import koven.concurrent.*
 import koven.text.*
 import koven.io.*
@@ -83,20 +84,21 @@ fun drain(source: Receiver<String>, count: Int): Unit {
     }
 }
 
-fun dispatch(words: MutableList<String>, sender: Sender<String>, streaming: Boolean): Int {
+fun dispatch(inout words: MutableList<String>, sender: Sender<String>, streaming: Boolean): Int {
     var workers: MutableList<Thread<Int>> = mutableListOf()
-    for (word in words) {
+    while (words.size > 0) {
+        val word = words.removeLast()
         val index = workers.size
         val line = announced(index,word)
         if (streaming) {
             if (!sender.send(line)) exitProcess(2)
         } else emit(line)
-        workers.add(enqueue(index,word.clone(),sender.clone()))
+        workers.add(enqueue(index,word,sender.clone()))
     }
     return reduce(&workers,false)
 }
 
-fun byChannel(words: MutableList<String>, streaming: Boolean): Int {
+fun byChannel(inout words: MutableList<String>, streaming: Boolean): Int {
     val (sender,receiver) = channel<String>()
     val count = words.size
     if (streaming) {
@@ -106,21 +108,21 @@ fun byChannel(words: MutableList<String>, streaming: Boolean): Int {
             drain(receiver,count*2)
             return 0
         })
-        val sum = dispatch(words,sender,true)
+        val sum = dispatch(&words,sender,true)
         val done = writer.join()
         return sum
     }
-    val sum = dispatch(words,sender,false)
+    val sum = dispatch(&words,sender,false)
     drain(receiver,count)
     return sum
 }
 
-fun byJoin(words: MutableList<String>): Int {
+fun byJoin(inout words: MutableList<String>): Int {
     var workers: MutableList<Thread<Int>> = mutableListOf()
-    for (word in words) {
+    while (words.size > 0) {
+        val word = words.removeLast()
         emit(announced(workers.size,word))
-        val segment = word.clone()
-        workers.add(thread(move { return digitSum(segment) }))
+        workers.add(thread(move { return digitSum(word) }))
     }
     return reduce(&workers,true)
 }
@@ -142,9 +144,11 @@ fun main(args: Array<String>): Result<Unit,IoError> {
                "69920216438980873548808413720956532\n" +
                "16278424637452589860345374828574668"
     val data = if (standard) File.readText("/dev/stdin",1048576)? else initial.clone()
-    val words = segments(data)
+    var words = segments(data)
     if (words.size > 256) exitProcess(2)
-    val total = if (mode == "--after-join") byJoin(words) else byChannel(words,mode == "")
+    // Pop owned segments in input order without cloning them for each worker.
+    words.reverse()
+    val total = if (mode == "--after-join") byJoin(&words) else byChannel(&words,mode == "")
     emit("Final sum result: ${total}")
     return stdout.flush()
 }
