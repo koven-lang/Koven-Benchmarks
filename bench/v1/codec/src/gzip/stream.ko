@@ -115,7 +115,7 @@ fun readRest(input: Input, first: Array<UByte>): Result<Array<UByte>,IoError> {
         val chunk = input.next(if (remaining < 65536) remaining+1 else 65536)?
         if (chunk == null) break
         if (chunk.size > remaining)
-            return Err(IoError(IoErrorKind.LimitExceeded,"File.readBytes",null,"file is larger than maxBytes"))
+            return Err(IoError(IoErrorKind.LimitExceeded,"File.readBytes",null,"file is larger than maxBytes",IoErrorReason.Unspecified))
         append(&data,chunk)
     }
     return Ok(bytes(data))

@@ -281,23 +281,21 @@ def check(candidate, reference):
             print("short read", args, "matches", matched)
 
         # A read failure retains the prefix and continues with the next
-        # operand. IoErrorKind.Other does not expose the host errno.
+        # operand. The host error must match as well.
         ref, got = read_error(reference, work), read_error(candidate, work)
         if ref[:2] != (1, PREFIX + b"after\xff") or not ref[2].startswith(b"cat: read <stdin>: "):
             raise ValueError(("unexpected read error", ref))
-        generic = b"cat: read <stdin>: could not read standard input\n"
-        if got[:2] != ref[:2] or got[2] not in (ref[2], generic):
+        if got != ref:
             failures += 1
             print("unexpected read error", got)
         print("read error prefix and status match", got[:2] == ref[:2], "diagnostic matches", got[2] == ref[2])
 
-        # Keep unresolved differences separate from the strict file cases.
-        # The host also reports Other on a link to an overlong component.
+        # The path itself is short. Only the host sees the long target.
         ref = run(reference, ["link"], "file")
         got = run(candidate, ["link"], "file")
         if ref[0] != 1 or ref[2] != b"cat: open link: File name too long\n":
             raise ValueError(("unexpected link error", ref))
-        if got not in (ref, (1, ref[1], b"cat: open link: file operation failed\n")):
+        if got != ref:
             raise ValueError(("unexpected link diagnosis", got))
         print("link to long name matches", got == ref)
         if sys.platform == "darwin":

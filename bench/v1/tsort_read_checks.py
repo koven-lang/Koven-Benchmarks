@@ -9,7 +9,6 @@ import tempfile
 
 ODD = b"tsort: odd number of tokens in input\n"
 READ = b"tsort: ferror <stdin>: Resource temporarily unavailable\n"
-GENERIC = b"tsort: ferror <stdin>: could not read standard input\n"
 
 
 def cases():
@@ -79,22 +78,20 @@ def reference(sbase):
 
 def check(exe, target, host):
     for glibc in (False, True):
-        generic = same_priority = exact = 0
+        same_priority = exact = 0
         for count, (data, darwin_error, glibc_error) in enumerate(cases(), 1):
             expected = glibc_error if glibc else darwin_error
             direct = run(exe, data, glibc)
             same_priority += (direct == ODD) == (host[data] == ODD)
             exact += direct == host[data]
-            if expected == READ and direct == GENERIC:
-                generic += 1  # IoError.Other does not expose errno.
-            elif direct != expected:
+            if direct != expected:
                 raise ValueError((data, glibc, expected, direct))
             if run(exe, data, glibc, target) != direct:
                 raise ValueError((data, glibc, "different file-output diagnostic"))
         if count != 24 or len(host) != count:
             raise ValueError("read error inventory")
         print("glibc" if glibc else "default", count, "policy checks per output mode,",
-              generic, "generic read errors, host priority", same_priority, "/", count,
+              "host priority", same_priority, "/", count,
               "host diagnostics", exact, "/", count)
 
 

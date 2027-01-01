@@ -2,26 +2,6 @@ import koven.io.*
 import koven.text.*
 import koven.system.exitProcess
 
-// NotFound merges ENOENT and ENOTDIR. Follow parent symlinks without
-// opening a parent for reading (it could be a pipe). Keep literal "..".
-fun missingReason(path: String): String {
-    val bytes = path.toBytes()
-    var end = bytes.size
-    while (end > 0) {
-        end = end-1
-        if (end == 0 || bytes[end] != 47u) continue
-        val parent = path.sliceBytes(0,end)
-        if (parent is Err) break
-        val meta = File.metadata(parent.success)
-        if (meta is Ok) {
-            if (meta.success.kind != DirectoryEntryKind.Directory) return "Not a directory"
-            break
-        }
-        if (meta.error.kind != IoErrorKind.NotFound) break
-    }
-    return "No such file or directory"
-}
-
 // Only regular stdout can feed writes back into a regular input.
 // Never use two equal size samples as a file identity test: another
 // writer can append between them, and Darwin stat("/dev/stdout") may
@@ -39,7 +19,7 @@ fun inputLimit(path: String, source: FileSource?): Result<Long, IoError> {
     }
     val same = File.isSameFile(if (source == null) "/dev/stdin" else path.clone(),"/dev/stdout")
     if (same is Ok && same.success)
-        return Err(IoError(IoErrorKind.InvalidInput,"cat",null,"input file is output file"))
+        return Err(IoError(IoErrorKind.InvalidInput,"cat",null,"input file is output file",IoErrorReason.Unspecified))
     return Ok(if (pos >= size) 0L else size-pos)
 }
 
@@ -85,36 +65,17 @@ fun isDirectory(path: String, error: IoError): Boolean {
     return info is Ok && info.success.kind == StreamKind.Directory
 }
 
-fun otherReason(path: String, fallback: String): String {
-    // A whole-path limit can fail before the first component is resolved.
-    // Probe the same byte length with only separators, independent of cwd.
-    val n = path.byteLength()
-    if (n >= 1024) {
-        val root = buildString { b ->
-            var i = 0
-            while (i < n) {
-                b.append('/')
-                i = i+1
-            }
-        }
-        val probe = File.metadata(root)
-        if (probe is Err && probe.error.kind == IoErrorKind.Other) return "File name too long"
+fun reason(error: IoError): String = when (error.reason) {
+    IoErrorReason.NotADirectory -> "Not a directory"
+    IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+    IoErrorReason.NameTooLong -> "File name too long"
+    IoErrorReason.WouldBlock -> "Resource temporarily unavailable"
+    IoErrorReason.BadHandle -> "Bad file descriptor"
+    else -> when (error.kind) {
+        IoErrorKind.NotFound -> "No such file or directory"
+        IoErrorKind.PermissionDenied -> "Permission denied"
+        else -> error.description.clone()
     }
-    val parts = path.split("/")
-    if (parts is Ok) {
-        var start = 0
-        for (part in parts.success) {
-            if (part.byteLength() > 255) {
-                // A failing prefix (e.g. a symlink loop) takes precedence.
-                if (start == 0) return "File name too long"
-                val parent = path.sliceBytes(0,start)
-                if (parent is Ok && File.metadata(parent.success) is Ok) return "File name too long"
-                break
-            }
-            start = start + part.byteLength() + 1
-        }
-    }
-    return fallback.clone()
 }
 
 // Preserve bytes and missing final newlines without reopening the inherited output.
@@ -158,15 +119,9 @@ fun main(args: Array<String>): Result<Unit, IoError> {
             if (isDirectory(path,error)) {
                 stderr.write("cat: read ${label}: Is a directory\n")?
             } else if (error.operation == "File.source") {
-                val reason = when (error.kind) {
-                    IoErrorKind.NotFound -> missingReason(path)
-                    IoErrorKind.PermissionDenied -> "Permission denied"
-                    IoErrorKind.Other -> otherReason(path,error.description)
-                    else -> error.description.clone()
-                }
-                stderr.write("cat: open ${path}: ${reason}\n")?
+                stderr.write("cat: open ${path}: ${reason(error)}\n")?
             } else {
-                stderr.write("cat: read ${label}: ${error.description}\n")?
+                stderr.write("cat: read ${label}: ${reason(error)}\n")?
             }
             failed = true
         }

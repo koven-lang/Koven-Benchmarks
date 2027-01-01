@@ -1,8 +1,7 @@
 """Compare a Koven tsort with sbase under the same argv[0] and LC_ALL=C.
 
 Run: python3 -B tsort_paths.py SBASE KOVEN REPORT_JSON
-Direct and --bytes-to results are checked separately. Host limits are recorded
-outside the strict cases and never included in the passing totals.
+Direct and --bytes-to must both preserve the upstream diagnostics.
 """
 from hashlib import sha256
 import json
@@ -45,8 +44,9 @@ def cases(work):
         yield "protected", ["locked"]
     finally:
         locked.chmod(0o700)
-    yield "host", ["loop"]
-    yield "host", ["loop/" + "x"*256]
+    for name in ("loop", "loop/" + "x"*256, "long-link", "bad-child", "bad-child/sub",
+                 "absent-child", "absent-child/sub"):
+        yield "link", [name]
 
 
 def directory_stdin(name, exe, cwd, args):
@@ -79,7 +79,8 @@ def fixtures(work):
     (work / "odd").write_bytes(b"single")
     (work / "cycle").write_bytes(b"\xff a a \xff")
     for name, target in (("link-dir", "dir"), ("link-file", "input"),
-                         ("dangling", "missing"), ("loop", "loop")):
+                         ("dangling", "missing"), ("loop", "loop"), ("long-link", "x"*256),
+                         ("bad-child", "input/child"), ("absent-child", "missing/child")):
         (work / name).symlink_to(target)
     os.mkfifo(work / "fifo")
 
@@ -103,19 +104,12 @@ def check(original, candidate, report):
             target = work / str(index)
             adapted = run(candidate, work, ["--bytes-to", target, *args], group)
             data = target.read_bytes() if target.is_file() else None
-            if group == "host":
-                # Only tolerate the generic error for a symlink loop, never a
-                # process failure or a write of partial bytes on input error.
-                fallback = "file operation failed"
-                limit = (2, b"", f"tsort: fopen {args[0]}: {fallback}\n".encode())
-                if direct not in (ref, limit) or adapted != direct or data is not None:
-                    raise ValueError(("unexpected host result", args, ref, direct, adapted, data))
             rows.append(dict(group=group, args=args, reference=repr(ref), direct=repr(direct),
                              adapted=repr(adapted), output=repr(data), direct_ok=direct == ref,
                              adapted_ok=adapted == (code, b"", err) and data == (None if code == 2 else out)))
     if binaries != (digest(original), digest(candidate)):
         raise ValueError("executable changed during replay")
-    if len(rows) != 58:
+    if len(rows) != 63:
         raise ValueError("incomplete inventory")
     with report.open("x") as f:
         json.dump(dict(system=platform.system(), machine=platform.machine(), driver=digest(Path(__file__)),
@@ -125,7 +119,7 @@ def check(original, candidate, report):
         cases_in_group = [r for r in rows if r["group"] == group]
         print(group, len(cases_in_group), "direct", sum(r["direct_ok"] for r in cases_in_group),
               "adapted", sum(r["adapted_ok"] for r in cases_in_group))
-    return int(any(not (r["direct_ok"] and r["adapted_ok"]) for r in rows if r["group"] != "host"))
+    return int(any(not (r["direct_ok"] and r["adapted_ok"]) for r in rows))
 
 
 if __name__ == "__main__":

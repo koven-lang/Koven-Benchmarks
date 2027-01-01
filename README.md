@@ -17,7 +17,7 @@ GoAWK、countwords、Lox、cronexpr、rg、jq、b2sum、FFT、矩阵乘法、Led
 ## 快速验证
 
 在 macOS ARM64 或 Linux x86_64 的仓库根目录运行。需要 Python 3.11 或更高版本、原生 `kovenc` 和可用的本机链接工具链。
-先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。jq 和 b2sum 使用 v0.109 的调用名接口。当前工作流固定在 [Koven 9bd7cdbef](https://github.com/Halckon/Koven/commit/9bd7cdbef37322d7bfa0d9d8e2221be0ea6c4ba3)。
+先将 `CLI` 设为本机编译器的绝对路径。cat、tsort 和 minigrep 使用 IoError.reason，countwords 使用 stdin.awaitBytes。队列使用 koven.collections 的 PriorityQueue 和 Deque。请使用含上述接口和五参数 IoError 构造器的编译器。当前工作流固定在 [Koven 057d5d296](https://github.com/Halckon/Koven/commit/057d5d2961e19a717831a7c6d4f132803eea373c)。
 
 ```sh
 CLI=/path/to/kovenc

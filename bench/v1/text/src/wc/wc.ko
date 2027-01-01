@@ -157,7 +157,7 @@ fun stdinBytes(): Result<Array<UByte>, IoError> {
         val chunk = stdin.readBytes(if (remaining < 65536) remaining+1 else 65536)?
         if (chunk == null) break
         if (chunk.size > remaining)
-            return Err(IoError(IoErrorKind.LimitExceeded, "stdin.readBytes", null, "file is larger than maxBytes"))
+            return Err(IoError(IoErrorKind.LimitExceeded, "stdin.readBytes", null, "file is larger than maxBytes",IoErrorReason.Unspecified))
         for (byte in chunk) { data.add(byte) }
     }
     return Ok(Array<UByte>(data.size) { i -> data[i] })
@@ -174,7 +174,7 @@ fun readNames(path: String): Result<String, IoError> {
     if (path != "-") return File.readText(path, 67108864)
     val bytes = stdinBytes()?
     val text = decodeUtf8(bytes)
-    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding, "stdin.readBytes", null, "file is not valid UTF-8"))
+    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding, "stdin.readBytes", null, "file is not valid UTF-8",IoErrorReason.Unspecified))
     return Ok(text.success)
 }
 

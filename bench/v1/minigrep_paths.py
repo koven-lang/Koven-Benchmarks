@@ -24,6 +24,10 @@ def paths(work):
     for name in ('input/child', 'input/', 'input//child', './input/./child',
                  'input/../child', 'input/sub/child', 'dir/雪/child', 'link-dir/雪/child'):
         yield name, name, NON_DIRECTORY
+    for name in ('bad-child', 'bad-child/sub'):
+        yield name, name, NON_DIRECTORY
+    for name in ('absent-child', 'absent-child/sub'):
+        yield name, name, MISSING
     yield 'fifo/child', 'fifo/child', NON_DIRECTORY
     yield 'absolute', str(work / 'dir/雪/child'), NON_DIRECTORY
     for name in ('missing', 'missing/child', 'missing/input/child', 'dir/input/child',
@@ -54,6 +58,8 @@ def check(original, book, output):
         (work / 'dir').mkdir()
         (work / 'dir/雪').write_bytes(b'file')
         (work / 'link-dir').symlink_to('dir')
+        (work / 'bad-child').symlink_to('input/child')
+        (work / 'absent-child').symlink_to('missing/child')
         os.mkfifo(work / 'fifo')
         (work / 'link-file').symlink_to('input')
         (work / 'é').write_bytes(b'file')
@@ -80,7 +86,7 @@ def check(original, book, output):
                 raise ValueError(('environment', name, a, b))
             env[name] = dict(IGNORE_CASE_hex=None if value is None else value.hex(),
                              original=a, book=b, exact=a == b)
-    if len(rows) != 24 or len(env) != 6 or len(limits) != 3:
+    if len(rows) != 28 or len(env) != 6 or len(limits) != 3:
         raise ValueError('incomplete minigrep coverage')
     if binaries != (digest(original), digest(book)):
         raise ValueError('executable changed during replay')

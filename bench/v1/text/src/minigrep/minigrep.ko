@@ -4,7 +4,6 @@ import koven.text.*
 import koven.system.exitProcess
 import koven.system.getenv
 import runes.*
-import pattern.segment
 
 fun cased(a: Array<Char>, at: Int, direction: Int, context: Array<Int>): Boolean {
     var i = at+direction
@@ -67,28 +66,6 @@ public fun run(args: Array<String>): Result<Unit, IoError> =
 
 public fun testInsensitive(args: Array<String>): Result<Unit, IoError> = execute(args,true)
 
-// NotFound covers ENOENT and ENOTDIR. Only report ENOTDIR for a
-// confirmed non-directory component. Never read a parent as a file:
-// it could be a pipe. Preserve literal ".." across links.
-fun missingReason(path: String): String {
-    val a = path.toCharArray()
-    var end = a.size
-    while (end > 0) {
-        end = end-1
-        if (end == 0 || a[end] != '/') continue
-        // Resolve the prefix on the host, including links and aliases.
-        // A metadata query never opens a FIFO for reading.
-        val parent = File.metadata(segment(a,0,end))
-        if (parent is Ok) {
-            if (parent.success.kind != DirectoryEntryKind.Directory)
-                return "Not a directory (os error 20)"
-            break
-        }
-        if (parent.error.kind != IoErrorKind.NotFound) break
-    }
-    return "No such file or directory (os error 2)"
-}
-
 fun otherReason(path: String, fallback: String): String {
     val probe = File.metadata(path)
     if (probe is Ok && probe.success.kind == DirectoryEntryKind.Directory) return "Is a directory (os error 21)"
@@ -111,7 +88,8 @@ fun execute(args: Array<String>, ignoreCase: Boolean): Result<Unit, IoError> {
         }
         is Err -> {
             val reason = when (text.error.kind) {
-                IoErrorKind.NotFound -> missingReason(args[1])
+                IoErrorKind.NotFound -> if (text.error.reason == IoErrorReason.NotADirectory)
+                    "Not a directory (os error 20)" else "No such file or directory (os error 2)"
                 IoErrorKind.Other -> otherReason(args[1],text.error.description)
                 IoErrorKind.PermissionDenied -> "Permission denied (os error 13)"
                 IoErrorKind.InvalidEncoding -> "stream did not contain valid UTF-8"

@@ -7,8 +7,7 @@ import runes.*
 
 class Count(val word: String, val n: Int)
 
-// Keep loop state local to the builder. Capturing a mutable outer cursor
-// currently fails at code generation (repro/builder_capture.ko).
+// The cursor belongs to this token and is not needed after the builder returns.
 fun folded(data: Array<UByte>, start: Int, end: Int, table: Array<Int>): String =
     buildString { b ->
         var i = start
@@ -31,20 +30,18 @@ fun wordKey(data: Array<UByte>, start: Int, end: Int, table: Array<Int>, ascii: 
 }
 
 fun readChunk(limit: Int): Result<Array<UByte>?, IoError> {
-    val input = stdin.readBytes(limit)
+    // Match Go's pollable stdin. Other read failures are terminal.
+    val input = stdin.awaitBytes(limit)
     if (input is Err && input.error.kind == IoErrorKind.Other) {
-        // errno is unavailable. Distinguish the directory and write-only
-        // pipe cases by inspecting fd 0 without reopening it.
-        val info = stdin.info()
-        if (info is Ok) {
-            if (info.success.kind == StreamKind.Directory)
-                stderr.write("read /dev/stdin: is a directory\n")?
-            else if (info.success.kind == StreamKind.Pipe)
-                stderr.write("read /dev/stdin: bad file descriptor\n")?
-            else return Err(input.error)
-            stderr.flush()?
-            exitProcess(1)
+        if (input.error.reason == IoErrorReason.BadHandle) {
+            stderr.write("read /dev/stdin: bad file descriptor\n")?
+        } else {
+            val info = stdin.info()
+            if (!(info is Ok && info.success.kind == StreamKind.Directory)) return Err(input.error)
+            stderr.write("read /dev/stdin: is a directory\n")?
         }
+        stderr.flush()?
+        exitProcess(1)
     }
     return input
 }

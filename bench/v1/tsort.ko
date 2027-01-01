@@ -93,31 +93,17 @@ fun usage(): Nothing {
     exitProcess(2)
 }
 
-// NotFound merges ENOENT and ENOTDIR. Follow parent symlinks without
-// opening a parent for reading (it could be a pipe). Keep literal "..".
-fun missingReason(path: String): String {
-    val bytes = path.toBytes()
-    var end = bytes.size
-    while (end > 0) {
-        end = end-1
-        if (end == 0 || bytes[end] != 47u) continue
-        val parent = path.sliceBytes(0,end)
-        if (parent is Err) break
-        val meta = File.metadata(parent.success)
-        if (meta is Ok) {
-            if (meta.success.kind != DirectoryEntryKind.Directory) return "Not a directory"
-            break
-        }
-        if (meta.error.kind != IoErrorKind.NotFound) break
+fun reason(error: IoError): String = when (error.reason) {
+    IoErrorReason.NotADirectory -> "Not a directory"
+    IoErrorReason.LinkLoop -> "Too many levels of symbolic links"
+    IoErrorReason.NameTooLong -> "File name too long"
+    IoErrorReason.WouldBlock -> "Resource temporarily unavailable"
+    IoErrorReason.BadHandle -> "Bad file descriptor"
+    else -> when (error.kind) {
+        IoErrorKind.NotFound -> "No such file or directory"
+        IoErrorKind.PermissionDenied -> "Permission denied"
+        else -> error.description.clone()
     }
-    return "No such file or directory"
-}
-
-// A prefix can fail before a later oversized component is examined.
-// Limit the length diagnostic to a single overlong filename.
-fun otherReason(path: String, fallback: String): String {
-    if (!path.contains("/") && path.toCharArray().size > 255) return "File name too long"
-    return fallback.clone()
 }
 
 fun stdinIsDirectory(): Boolean {
@@ -132,16 +118,10 @@ fun inputError(path: String, error: IoError, fromStdin: Boolean): Unit {
     }
     if (error.operation != "File.source") {
         val op = if (error.operation == "FileSource.close") "fclose" else "ferror"
-        warn(op+" "+path+": "+error.description)
+        warn(op+" "+path+": "+reason(error))
         return
     }
-    val reason = when (error.kind) {
-        IoErrorKind.NotFound -> missingReason(path)
-        IoErrorKind.PermissionDenied -> "Permission denied"
-        IoErrorKind.Other -> otherReason(path,error.description)
-        else -> error.description.clone()
-    }
-    warn("fopen "+path+": "+reason)
+    warn("fopen "+path+": "+reason(error))
 }
 
 fun lineBytes(text: String): Array<UByte> {

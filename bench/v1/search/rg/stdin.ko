@@ -23,7 +23,7 @@ fun appendStdin(inout data: MutableList<UByte>, limit: Int, inout plain: PlainIn
     val chunk = stdin.readBytes(if (remaining < limit) remaining+1 else limit)?
     if (chunk == null) return Ok(false)
     if (chunk.size > remaining)
-        return Err(IoError(IoErrorKind.LimitExceeded,"stdin.readBytes",null,"file is larger than maxBytes"))
+        return Err(IoError(IoErrorKind.LimitExceeded,"stdin.readBytes",null,"file is larger than maxBytes",IoErrorReason.Unspecified))
     if (plain.enabled && plain.nul < 0) {
         for (b in chunk) {
             data.add(b)
@@ -45,7 +45,7 @@ fun readList(path: String): Result<String,IoError> {
     var plain = PlainInput(false,-1,0,0)
     while (appendStdin(&data,65536,&plain)?) {}
     val text = decodeUtf8(Array<UByte>(data.size) { i -> data[i] })
-    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding,"stdin.readBytes",null,"file is not valid UTF-8"))
+    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding,"stdin.readBytes",null,"file is not valid UTF-8",IoErrorReason.Unspecified))
     return Ok(text.success)
 }
 

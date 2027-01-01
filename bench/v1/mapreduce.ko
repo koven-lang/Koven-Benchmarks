@@ -39,7 +39,7 @@ fun finishWord(inout digits: MutableList<UByte>, inout words: MutableList<Array<
 }
 
 fun badText(): IoError =
-    IoError(IoErrorKind.InvalidEncoding,"File.readText",null,"file is not valid UTF-8")
+    IoError(IoErrorKind.InvalidEncoding,"File.readText",null,"file is not valid UTF-8",IoErrorReason.Unspecified)
 
 fun segments(data: String, standard: Boolean): Result<MutableList<Array<UByte>>,IoError> {
     var words: MutableList<Array<UByte>> = mutableListOf()
