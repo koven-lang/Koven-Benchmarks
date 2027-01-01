@@ -158,7 +158,8 @@ fun declareStyle(key: String, style: Style, inout styles: MutableMap<String,Styl
 }
 
 fun declaration(line: String, content: MutableList<String>, comma: Boolean, inout names: MutableMap<String,String>,
-                inout styles: MutableMap<String,Style>, inout o: Options, lineNumber: Int): Unit {
+                inout styles: MutableMap<String,Style>, inout o: Options, lineNumber: Int,
+                inout checks: MutableList<AccountCheck>): Unit {
     val kind = before(line," ")
     val local = after(line," ").trim()
     val scope = get(names,"account")
@@ -194,6 +195,9 @@ fun declaration(line: String, content: MutableList<String>, comma: Boolean, inou
         else if ((kind == "commodity" || kind == "account") && sub == "value") {
             names["lot-valuation"] = "1"
             names[code(if (kind == "commodity") "value" else "account-value",key)] = value.clone()
+        }
+        else if (kind == "account" && (sub == "assert" || sub == "check")) {
+            checks.add(AccountCheck(key.clone(),row.clone(),Location(lineNumber-content.size,lineNumber)))
         }
         else if (sub == "note" || sub == "assert" || sub == "check" || sub == "tag") names[code(kind+"-"+sub,key)] = value.clone()
         else if (row != "" && !row.startsWith(";") && !row.startsWith("#")) unsupported(kind+" subdirective "+sub)

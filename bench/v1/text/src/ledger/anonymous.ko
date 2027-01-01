@@ -5,9 +5,43 @@ import pattern.Regex
 import pattern.compile
 import pattern.matches
 
-// Print accepts a single literal payee search. Balance and register
-// retain their numeric-only formats and internal account keys.
-fun anonymousReport(command: String, flags: MutableMap<String,String>): Unit {
+// Allow only explicit, literal metadata requests. No general expression
+// or output of raw comments is permitted on this path.
+fun anonymousTags(format: String): Boolean {
+    if (!tagExpression(format)) return false
+    val literal = compile("^(has_tag|has_meta|tag|meta)[(](\"[A-Za-z0-9_-]+\"|'[A-Za-z0-9_-]+')[)]$",false,false)
+    val a = format.toCharArray()
+    var found = false
+    var i = 0
+    while (i < a.size) {
+        val c = a[i]
+        i = i+1
+        if (c == '\\' && i < a.size) i = i+1
+        else if (c == '%' && i < a.size) {
+            val part = spec(a,i)
+            if (matches(literal,part.key)) found = true
+            else if (part.key != "note" && part.key != "code" && part.key != "%") return false
+            i = part.end
+        }
+    }
+    return found
+}
+
+fun anonymousMetadata(row: String): String {
+    if (!row.contains(";")) return ""
+    val fields = tagFields(after(row,";"))
+    var data = ""
+    for ((key,value) in fields) {
+        // A typed field may require access to the unmasked journal.
+        if (value.typed) unsupported("anonymous computed metadata")
+        if (key.contains(":") || key.contains("[") || key.contains("]") || value.raw.contains("[") ||
+            key == "payee" || key == "uuid") unsupported("anonymous special metadata")
+        data = data+"    ; "+(if (value.raw == "") ":"+key+":" else key+": "+value.raw)+"\n"
+    }
+    return data
+}
+
+fun anonymousReport(command: String, inout flags: MutableMap<String,String>): Unit {
     val format = get(flags,"--format")
     if (command == "print") {
         if (!matches(compile("^@[A-Za-z0-9:_ -]+$",false,false),get(flags,"filter")))
@@ -40,6 +74,14 @@ fun anonymousReport(command: String, flags: MutableMap<String,String>): Unit {
                 key != "--now" && key != "position-date" && key != "--by-payee" && key != "--sort")
                 unsupported("anonymous register option")
         }
+        return
+    }
+    if (command == "reg" && anonymousTags(format)) {
+        for ((key,value) in flags) {
+            if (key != "--anon" && key != "--args-only" && key != "--columns" && key != "--format" &&
+                key != "--now" && key != "position-date") unsupported("anonymous metadata option")
+        }
+        flags["anonymous-tags"] = "1"
         return
     }
     if (command != "bal" || format == "") unsupported("anonymous balance format")
@@ -164,21 +206,21 @@ fun anonymousJournal(input: String, inout flags: MutableMap<String,String>): Str
         // the display labels only and provides no security guarantee.
         val now = systemNow()
         val salt = now.epochSeconds.toString()+"."+now.nanosecondsOfSecond.toString()
-        val hidden = maskJournal(input,true,rest(query,1),true,salt,&labels)
+        val hidden = maskJournal(input,true,rest(query,1),true,salt,false,&labels)
         flags["filter"] = "@^[0-9a-f]"
-        return maskJournal(input,true,rest(query,1),false,salt,&labels)
+        return maskJournal(input,true,rest(query,1),false,salt,false,&labels)
     }
     if (lots && query != "") {
         // Label selected amounts first. Other accounts are still needed
         // for the journal to balance and to infer counterpostings.
-        val hidden = maskJournal(input,lots,query,true,"",&labels)
+        val hidden = maskJournal(input,lots,query,true,"",false,&labels)
         flags["filter"] = "^selected"
     }
-    return maskJournal(input,lots,query,false,"",&labels)
+    return maskJournal(input,lots,query,false,"",flags.contains("anonymous-tags"),&labels)
 }
 
 fun maskJournal(input: String, lots: Boolean, query: String, preload: Boolean,
-                salt: String, inout labels: MutableMap<String,String>): String {
+                salt: String, metadata: Boolean, inout labels: MutableMap<String,String>): String {
     var parts: MutableList<String> = mutableListOf()
     val number = "[0-9]+([.][0-9]+)?"
     val unit = "[A-Za-z$]+"
@@ -198,7 +240,11 @@ fun maskJournal(input: String, lots: Boolean, query: String, preload: Boolean,
             continue
         }
         val line = before(row,";").trim()
-        if (line == "" || line.startsWith("#")) continue
+        if (line == "" || line.startsWith("#")) {
+            if (metadata && row.trimStart().startsWith(";") && (row.startsWith(" ") || row.startsWith("\t")))
+                parts.add(anonymousMetadata(row))
+            continue
+        }
         if (!row.startsWith(" ") && !row.startsWith("\t")) {
             val date = before(line," ")
             if (!matches(day,date)) unsupported("anonymous journal directive")
@@ -213,6 +259,7 @@ fun maskJournal(input: String, lots: Boolean, query: String, preload: Boolean,
                 val label = if (selected) cut(csvId(salt+"payee"+parts.size.toString()),0,8) else "hidden"
                 parts.add("\n"+date+" "+marker+label+"\n")
             } else parts.add("\n"+date+" *\n")
+            if (metadata) parts.add(anonymousMetadata(row))
             continue
         }
         val body = if (line.startsWith("* ") || line.startsWith("! ")) rest(line,2).trim() else line.clone()
@@ -243,6 +290,7 @@ fun maskJournal(input: String, lots: Boolean, query: String, preload: Boolean,
         }
         if (virtual && fixed) unsupported("anonymous virtual lot")
         parts.add("\n")
+        if (metadata) parts.add(anonymousMetadata(row))
     }
     return buildString { b ->
         for (part in parts) { b.append(part) }

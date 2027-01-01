@@ -65,7 +65,7 @@ fun badTypes(op: String, x: Value, y: Value, env: MutableMap<String,Value>): Uni
         if (x.kind == 2 && (op == "+" || (op == "*" && (right || y.kind == 4 || y.kind == 2)))) return
         if ((x.kind == 3 || x.kind == 12) && (op == "+" || op == "-") && right) return
     }
-    evalProblem(env)
+    if (env.contains("\0tag-root")) tagProblem("",env) else evalProblem(env)
     val l = errorOperand(x)
     val r = errorOperand(y)
     var context = ""
@@ -91,7 +91,8 @@ fun badTypes(op: String, x: Value, y: Value, env: MutableMap<String,Value>): Uni
         if (reverse) reason = "compare "+b+" to "+a else reason = "compare "+a+" to "+b
     }
     reportEvalError("While "+context+":\n")
-    evalFrames(env)
+    if (env.contains("\0row-context")) reportEvalError(resolve(env,"\0row-context").text)
+    if (env.contains("\0frames")) evalFrames(env)
     die("Cannot "+reason)
 }
 

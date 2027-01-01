@@ -5,7 +5,7 @@ import koven.text.*
 // projecting it. Different generated postings can share a source line.
 fun needsOrigin(o: Options): Boolean {
     if (o.command != "reg") return false
-    if (o.has("--bold-if") || o.has("--amount") || readsNote(o)) return true
+    if (needsContext(o) || readsNote(o)) return true
     for ((key,v) in o.flags) {
         if (v.contains("xact_id") || v.contains("account_id")) return true
     }
@@ -29,15 +29,48 @@ fun sourceNote(p: Posting, lines: Array<String>): String {
     val raw = lines[p.line-1].trim()
     val at = splitMemo(raw)
     var note = if (at < 0) "" else rest(raw,at+1)
+    var remaining = if (note.trim() == "") p.note.clone() else after(p.note,"\n")
     var i = p.line
     while (i < lines.size && lines[i].trim().startsWith(";")) {
         if (note != "") note = note+"\n"
-        note = note+rest(lines[i].trim(),1)
+        val part = rest(lines[i].trim(),1)
+        note = note+part
+        // Once a note begins, even an empty continuation contributes
+        // one line to the normalized memo. Never replay the next tag.
+        if (note.trim() != "") remaining = after(remaining,"\n")
         i = i+1
     }
     // Deferred notes from an automatic rule have no text at this line.
     if (note == "") return p.note.clone()
+    return if (remaining == "") note else note+"\n"+remaining
+}
+
+// Transaction notes, like posting notes, preserve whitespace after ';'.
+fun headerNote(lines: Array<String>, first: Int, last: Int): String {
+    var note = after(lines[first-1],";")
+    var i = first
+    while (i < last && lines[i].trim().startsWith(";")) {
+        if (note != "") note = note+"\n"
+        note = note+rest(lines[i].trim(),1)
+        i = i+1
+    }
     return note
+}
+
+// Passing the map separately avoids lowering a borrowed result
+// directly from the Options field.
+fun readHeader(notes: MutableMap<Int,String>, id: Int): String {
+    if (!notes.contains(id)) return ""
+    borrow val stored = notes.requireValue(id)
+    return stored.clone()
+}
+
+fun parentFields(t: Transaction, o: Options, inout env: MutableMap<String,Value>): Unit {
+    val note = readHeader(o.parentNotes,t.id)
+    val separator = if (note.byteLength() > 15) "\n    ;" else "  ;"
+    env["parent.note"] = text(note)
+    env["parent.comment"] = text(if (note == "") "" else separator+replaceText(note,"\n","\n    ;"))
+    env["parent.filename"] = text(if (o.path == "/dev/stdin") "" else o.path.clone())
 }
 
 fun indexedOrigin(p: Posting, xact: Int, account: Int, own context: String, own note: String): PostingOrigin {
@@ -46,10 +79,13 @@ fun indexedOrigin(p: Posting, xact: Int, account: Int, own context: String, own 
     return PostingOrigin(prior.primary.clone(),prior.auxiliary.clone(),xact,account,context,note,prior.costLine)
 }
 
+fun needsContext(o: Options): Boolean =
+    o.has("--bold-if") || o.has("--amount") || tagExpression(o.opt("--format")) || tagExpression(o.opt("--limit"))
+
 fun assignPosition(inout p: Posting, position: Int, inout accounts: MutableMap<String,Int>, o: Options, lines: Array<String>): Unit {
     val n = (accounts[p.account] ?: 0)+1
     accounts[p.account.clone()] = n
-    val context = if (o.has("--bold-if") || o.has("--amount")) postingContext(o,p.line,lines) else ""
+    val context = if (needsContext(o)) postingContext(o,p.line,lines) else ""
     val note = if (readsNote(o)) sourceNote(p,lines) else ""
     val info = indexedOrigin(p,position,n,context,note)
     p.origin = info

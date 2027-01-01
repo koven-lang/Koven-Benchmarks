@@ -184,7 +184,7 @@ fun advance(inout sums: MutableMap<String,Long>, inout units: MutableList<String
 // history used for rounding is independent of this output window.
 class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int, var count: Int, var started: Boolean,
                      var lot: String, var zeroLot: Boolean, var lotUnits: MutableList<String>, var annotated: Boolean,
-                     var title: String, var ordinal: Int, var quotes: Int) {
+                     var title: String, var ordinal: Int, var quotes: Int, var textTotal: String?) {
     // Empty groups have no heading or separator. Print at the first row
     // that has passed the display predicate and the transaction window.
     inout fun beginRow(): Unit {
@@ -237,7 +237,12 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     } else if (o.has("--amount")) {
         var env = registerBindings(t,p,o,position,last)
         env["\0amount-context"] = if (env.contains("\0row-context")) resolve(env,"\0row-context") else text("")
-        val v = evalExpression(o.opt("--amount"),&env,0)
+        val v = reportValue(o.opt("--amount"),o,false,&env)
+        if (v.kind == 0 || v.kind == 2 || window.textTotal != null) {
+            val prior = if (symbols.size == 0) nothing() else totalField("",sums,symbols,styles,o)
+            renderTextAmount(t,p,o,v,prior,position,&env,&window,&last)
+            return
+        }
         if (v.kind != 1) unsupported("non-numeric amount")
         // Opening rows already carry the requested lot fields, with
         // no source text left for symbolFor after a scalar transform.
@@ -275,6 +280,8 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
     if (scaled) checkPayment(&sums,"",symbol,p.units.n)
     val delta = if (scaled) paymentUnits(a.n,scale.precision) else a.n
     advance(&sums,&symbols,symbol,delta)
+    // An explicit zero still contributes to the running average's divisor.
+    if (a.n == 0L && o.has("--amount") && !totalAmount && !o.has("--empty") && !o.has("--average") && !wantPrices(o)) return
     var second = ""
     var costFirst = false
     // A trade cost keeps its extended digits until a native amount
@@ -911,12 +918,12 @@ fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: Str
         var scratch: MutableMap<String,Long> = mutableMapOf()
         var units: MutableList<String> = mutableListOf()
         copyOpening(sums,symbols,&scratch,&units)
-        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0)
+        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null)
         if (aggregate) grouped(entries,book,o,&count,&scratch,&units)
         else registerPass(entries,order,book,o,&count,&scratch,&units)
         size = count.count
     }
-    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0)
+    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0,null)
     if (aggregate) grouped(entries,book,o,&window,&sums,&symbols)
     else registerPass(entries,order,book,o,&window,&sums,&symbols)
     return window.title == ""

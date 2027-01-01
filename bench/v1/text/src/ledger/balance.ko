@@ -313,7 +313,8 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             budgetAmount(&sums,account,symbol,n,t.header == "budget")
             budgetAmount(&sums,"",symbol,n,t.header == "budget")
         }
-        val origin = if (hasTrade(p.raw) || p.raw.contains(" {")) "\0\0basis" else "\0\0native"
+        val derived = p.generated && p.units.symbol != p.weight.symbol
+        val origin = if (derived || hasTrade(p.raw) || p.raw.contains(" {")) "\0\0basis" else "\0\0native"
         val basis = o.has("--basis") && !o.has("--exchange")
         if (basis) {
             sums[code(origin+account,symbol)] = 1L

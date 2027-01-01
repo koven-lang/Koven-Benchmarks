@@ -52,6 +52,12 @@ fun allSingle(entries: MutableList<Entry>, o: Options): Boolean {
 
 value class SourcePost(val id: Int, val index: Int)
 
+// An effective depth subtotal belongs to one transaction and one day.
+// Date sorting is local to that transaction, before any report-wide sort.
+fun datedDepth(o: Options): Boolean =
+    o.has("--depth") && integer(o.opt("--depth")) > 0 && useAuxDate(o) &&
+    !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") && !o.has("--subtotal")
+
 fun collectBand(t: Transaction, posts: MutableList<Posting>, o: Options, keyBand: String, anchor: String,
                 inout groups: MutableMap<String,Long>, inout days: MutableMap<String,String>,
                 inout ends: MutableMap<String,String>, inout titles: MutableMap<String,String>,
@@ -60,14 +66,16 @@ fun collectBand(t: Transaction, posts: MutableList<Posting>, o: Options, keyBand
                 inout costs: MutableMap<String,Long>): Unit {
     val base = dateOf(t,o)
     val depth = if (o.has("--depth")) integer(o.opt("--depth")) else 0
+    val dated = datedDepth(o)
     val ordinary = directCollapse(o) || (o.has("--collapse") && !o.has("interval") && t.header == "revaluation")
     val index = if (ordinary) singlePost(t,posts,o) else -1
     if (index >= 0) originals[keyBand.clone()] = SourcePost(t.id,index)
     val total = index == -2 || ((o.has("--collapse") || o.has("--equity")) && o.has("--depth") && depth == 0)
     for (p in posts) {
         if (!selected(t,p,o)) continue
-        val date = if (o.has("--collapse")) postDate(t,p,o) else base.clone()
-        val band = if (date != base && o.has("interval")) bandKey(t,date,o,anchor) else keyBand.clone()
+        val date = if (dated || o.has("--collapse")) postDate(t,p,o) else base.clone()
+        val band = if (dated) code(keyBand,date)
+                   else if (date != base && o.has("interval")) bandKey(t,date,o,anchor) else keyBand.clone()
         val a = unit(p,o)
         // The generated equity offset is a root account even though its
         // literal name contains a colon.
@@ -483,7 +491,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
     borrow val styles = book.styles
     val plot = o.has("--plot-amount") || o.has("--plot-total")
-    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0)
+    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null)
     if (o.has("--dc") && o.has("--collapse") && !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") &&
         !o.has("--subtotal") && !o.has("--format") && !o.has("--display") && !o.has("--amount") && !o.has("--total") &&
         !o.has("--average") && !o.has("--deviation") && !o.has("--percent") && !o.has("--plot-amount") && !o.has("--plot-total")) {
@@ -541,6 +549,20 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
     val sourceOrder = byAccount && !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") &&
         !o.has("--subtotal")
     if (opening && sourceOrder) orderOpeningGroups(&encountered)
+    val dated = sourceOrder && datedDepth(o)
+    if (dated) {
+        var ranks: MutableMap<String,Int> = mutableMapOf()
+        var pos = 0
+        for (key in encountered) {
+            ranks[key.clone()] = pos
+            pos = pos+1
+        }
+        encountered.sortWith { x,y ->
+            val a = before(x,"\n")
+            val b = before(y,"\n")
+            if (a < b) -1 else if (a > b) 1 else (ranks[x] ?: 0)-(ranks[y] ?: 0)
+        }
+    }
     // Payee subtotals participate in a single amount sort across bands.
     val payeeAmounts = o.has("--by-payee") && simple && (byAmount || o.opt("--sort") == "-amount")
     val reorder = (o.has("--sort") || o.has("--sort-xacts")) && !opening && quoted.size == 0 &&
@@ -635,7 +657,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             if (entries[source.id].transaction.header != "revaluation") continue
         }
         // Effective-date collapse emits one transaction per account.
-        if (band != previous || id == 0 || (opening && o.has("--effective") && !o.has("--primary-date"))) id = id+1
+        if (band != previous || id == 0 || (dated || (opening && useAuxDate(o)))) id = id+1
         previous = band.clone()
         val inverted = quoted.contains(band) && invertedPeriod(o)
         if (quoted.contains(band) && !inverted) window.started = true

@@ -384,6 +384,16 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         die("Expression recursion depth exceeded (257)")
     }
     if (env.contains(key)) return evalBinding(key,env)
+    if (env.contains("\0defined-at") && callFrame(env) != "" && env.contains("\0caller:"+key))
+        return resolve(env,"\0caller:"+key)
+    if (env.contains("\0definitions") && env.contains("\0def:"+s)) return journalVariable(s,env,depth)
+    if (!env.contains("\0eval") && env.contains("parent.date")) {
+        if (s == "actual_date") return resolve(env,"primary_date")
+        if (s == "effective_date") return resolve(env,"aux_date")
+        if (s == "parent.actual_date") return resolve(env,"parent.primary_date")
+        if (s == "parent.effective_date") return resolve(env,"parent.aux_date")
+        if (s == "parent.d" || s == "parent.value_date") return resolve(env,"parent.date")
+    }
     if (s == "display_account" && env.contains("\0display-account")) {
         val expr = resolve(env,"\0display-account")
         return evalExpression(expr.text,&env,depth+1)
@@ -403,6 +413,15 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         val answer = evalExpression(condition.text,&env,depth+1)
         val _ = env.remove("\0active-bold")
         return answer
+    }
+    if ((s == "filebase" || s == "filepath" || s == "parent.filebase" || s == "parent.filepath") && env.contains("filename")) {
+        val file = resolve(env,"filename")
+        if (file.text == "/dev/stdin") return text("")
+        val bytes = file.text.toBytes()
+        var i = bytes.size
+        while (i > 0 && bytes[i-1].toInt() != 47) { i = i-1 }
+        if (s == "filebase" || s == "parent.filebase") return text(rest(file.text,i))
+        return text(if (i == 0) "" else cut(file.text,0,i-1))
     }
     if (standardColor(s) != "") return text(s)
     val standalone = env.contains("\0eval")
@@ -473,7 +492,8 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         // Null and an empty string display identically but compare unequal.
         if (standalone && (op == "==" || op == "!=") && (x.kind == 0 || y.kind == 0))
             return flagValue((x.kind == y.kind) == (op == "=="))
-        if (standalone) badTypes(op,x,y,env)
+        if (standalone || (env.contains("\0tag-root") && (op == "<" || op == ">" || op == "<=" || op == ">=") &&
+                ((x.kind == 4 && y.kind == 1) || (x.kind == 1 && y.kind == 4)))) badTypes(op,x,y,env)
         if ((x.kind == 11 || y.kind == 11) && precedence(op) == 6 && op != "=~" && op != "!~")
             return sequenceCompare(x,op,y,env)
         if (standalone && x.kind == 1 && y.kind == 1 && x.text != "" && y.text != "" && x.text != y.text &&
@@ -548,6 +568,12 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (((x.kind == 7 || x.kind == 8) && y.kind == 1) || ((y.kind == 7 || y.kind == 8) && x.kind == 1)) {
             return quoteOperation(op,x,y,env)
         }
+        // Report expressions preserve VOID as the additive identity.
+        if (!standalone && (op == "+" || op == "-")) {
+            if (y.kind == 0) return x
+            if (x.kind == 0 && op == "+") return y
+            if (x.kind == 0 && y.kind == 1) return Value(1,y.text.clone(),-y.n,y.style)
+        }
         return apply(op,x,y,env.contains("\0fold"))
     }
     if (s == "true") return flagValue(true)
@@ -561,7 +587,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (s.startsWith("-")) {
         val v = evalStep("u",rest(s,1),&env,depth+1)
         if (standalone && v.kind == 4) return flagValue(!truth(v))
-        if (standalone && v.kind == 0) return v
+        if (v.kind == 0) return v
         if (standalone && (v.kind == 3 || v.kind == 12)) negateDate(s,v,env)
         if (v.kind == 19) return v
         if (v.kind == 17) return negatePrice(v)
@@ -606,9 +632,18 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
     if (s.contains("(") && s.endsWith(")")) {
         val name = before(s,"(").trim()
         var tail = drop(after(s,"("),1)
+        if (!standalone && env.contains("\0definitions") && env.contains("\0def:"+name)) {
+            val fn = journalBinding(name,env)
+            return callEval(fn,name,tail,&env,depth)
+        }
         if (standalone && (evalNeedsPair(name) || name == "print")) tail = evalArgumentList(tail,depth)
         if (standalone && evalReportCall(name)) return evalReportFunction(name,tail.trim(),&env,depth)
         if (name == "should_bold" && tail.trim() == "") return evalExpression(name,&env,depth+1)
+        val tag = !standalone && (tagFunction(name) || (name.startsWith("parent.") && tagFunction(rest(name,7))))
+        if (tag && tail.contains(",")) {
+            val pending = pendingArgs(tail)
+            if (pending.size > 2) tagFailure(name,s,pending,env,"Too many arguments to function")
+        }
         var args: MutableList<Value> = if (standalone) builtinArgs(name,tail,&env,depth) else mutableListOf<Value>()
         while (!standalone && tail != "") {
             val chars = tail.toCharArray()
@@ -616,7 +651,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
             val arg = if (comma.at < 0) tail.clone() else segment(chars,0,comma.at)
             if (name == "ansify_if" && args.size == 1) args.add(colorArgument(arg,&env,depth+1))
             else {
-                val value = evalExpression(arg,&env,depth+1)
+                val value = evalStep("a"+args.size.toString(),arg,&env,depth+1)
                 if (value.kind == 15) args.add(scalarValue(value.n,1L,0))
                 else if (reportComponent(value,env)) args.add(singleAmount(value,env))
                 else args.add(value)
@@ -624,7 +659,12 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
             if (comma.at < 0) break
             tail = segment(chars,comma.at+1,chars.size)
         }
+        if (tag) validateTag(name,s,args,env)
         if (standalone) checkEvalArguments(name,args,env)
+        if (tag) {
+            val second = if (args.size > 1) dup(args[1]) else nothing()
+            return reportTag(name,args[0],second,env,depth)
+        }
         if (standalone && name == "print") {
             printText("\n")
             return flagValue(true)
@@ -804,6 +844,7 @@ fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Va
     if (name == "to_boolean" || name == "bool") return flagValue(truth(x))
     if (name == "to_sequence") return text("("+s+")")
     if (name == "quoted" || name == "quoted_rfc") return text(quoted(s))
+    if (name == "join") return text(replaceText(s,"\n","\\n"))
     if (name == "to_mask") return Value(5,s,0L,unitStyle())
     if (name == "trim") return text(s.trim())
     if (name == "length") return num(s.toCharArray().size.toLong()*1000000000L)
@@ -816,10 +857,6 @@ fun builtin(name: String, x: Value, y: Value, env: MutableMap<String,Value>): Va
     if ((name == "scrub" || name == "strip") && x.kind == 1 && x.text.contains("\0") && env.contains("\0eval"))
         return stripEvalLot(x,env)
     if (name == "scrub" || name == "strip" || name == "unround" || name == "to_balance" || name == "to_amount") return dup(x)
-    if (name == "has_tag" || name == "tagged" || name == "tag" || name == "meta") {
-        val note = resolve(env,if (env.contains("\0tags")) "\0tags" else "note")
-        return tagValue(note.text,x,y,name == "tag" || name == "meta",env)
-    }
     unsupported("function "+name)
 }
 
@@ -829,50 +866,9 @@ fun bracketedDate(s: String, env: MutableMap<String,Value>): Value {
     return calendar(range.start)
 }
 
-fun matchesTag(mask: ReportMask, name: String, literal: Boolean): Boolean {
-    if (name == "") return false
-    val source = if (mask.fold) foldMask(name) else name.clone()
-    return find(mask.pattern,source.toCharArray(),0,literal,false).start >= 0
-}
-
-fun tagValue(note: String, key: Value, value: Value, lookup: Boolean, env: MutableMap<String,Value>): Value {
-    val fold = env.contains("\0fold")
-    val literal = key.kind != 5
-    val re = reportMask(key.text,literal,fold)
-    for (row in note.lines()) {
-        if (!row.contains(":")) continue
-        var line = row.trim()
-        while (line.startsWith(";")) { line = rest(line,1).trim() }
-        var head = before(before(line," "),"\t")
-        while (head.byteLength() == 1) {
-            line = rest(line,1).trim()
-            head = before(before(line," "),"\t")
-        }
-        // Only a leading Key: or Key:: owns the rest of the line.
-        // A date directive can precede a series of valueless :tags:.
-        if (head.startsWith(":") || !head.endsWith(":")) {
-            if (value.kind != 0) continue
-            for (word in split(replaceText(line,"\t"," ")," ")) {
-                if (!word.startsWith(":") || !word.endsWith(":")) continue
-                for (tag in split(word,":")) {
-                    if (matchesTag(re,tag,literal)) return if (lookup) nothing() else flagValue(true)
-                }
-            }
-            continue
-        }
-        if (!matchesTag(re,before(head,":"),literal)) continue
-        if (!lookup && value.kind == 0) return flagValue(true)
-        val raw = rest(line,head.byteLength()).trim()
-        val field = if (head.endsWith("::") && raw.startsWith("[") && raw.endsWith("]"))
-            bracketedDate(raw,env) else text(after(line,":").trim())
-        if (value.kind != 0 && !accepts(reportMask(value.text,value.kind != 5,fold),stringOf(field))) continue
-        return if (lookup) field else flagValue(true)
-    }
-    return if (lookup) nothing() else flagValue(false)
-}
-
 fun initial(o: Options): MutableMap<String,Value> {
     var env: MutableMap<String,Value> = mutableMapOf()
+    if (o.definitions.size > 0) bindDefinitions(o.definitions,&env)
     // Reports run with redirected stdout. Only --force-color overrides it.
     val color = if (o.command == "eval") o.has("--color") else o.has("--force-color")
     env["color"] = flagValue(color)
@@ -903,8 +899,30 @@ fun bindingsAt(t: Transaction, p: Posting, o: Options, day: String): MutableMap<
     env["display_account"] = text(p.account)
     val aux = postingAux(t,p)
     env["aux_date"] = if (aux == "") nothing() else calendar(aux)
+    // A posting without an explicit primary date inherits the parent's
+    // selected date. The parent itself still exposes its original date.
+    env["primary_date"] = calendar(if (postingDay(p,false) == "") dateOf(t,o) else primaryPostDate(t,p))
+    env["uncleared"] = flagValue(p.marker == "")
+    env["parent.date"] = calendar(dateOf(t,o))
+    if (t.note.contains("::") || p.note.contains("::")) {
+        env["\0header-day"] = calendar(t.date)
+        env["\0header-aux"] = if (t.effective != t.date || before(t.header," ").contains("=")) calendar(t.effective) else nothing()
+        env["\0use-aux"] = flagValue(useAuxDate(o))
+    }
+    env["parent.cleared"] = flagValue(t.marker == "*")
+    env["parent.pending"] = flagValue(t.marker == "!")
+    env["parent.uncleared"] = flagValue(t.marker == "")
+    env["payee_changed"] = flagValue(false)
+    env["parent.primary_date"] = calendar(primaryDate(t))
+    val parentAux = transactionAux(t)
+    env["parent.aux_date"] = if (parentAux == "") nothing() else calendar(parentAux)
     env["account_base"] = text(labelFor(p.account,parent(p.account)))
     env["note"] = text(memo(t,p))
+    if (p.note != "") {
+        if (p.generated) env["\0detached-tags"] = flagValue(true)
+        env["\0post-tags"] = text(p.note)
+        env["\0parent-tags"] = text(t.note)
+    }
     env["code"] = text(t.code)
     env["cleared"] = flagValue(p.marker == "*")
     env["pending"] = flagValue(p.marker == "!")
@@ -940,7 +958,7 @@ fun bindingsAt(t: Transaction, p: Posting, o: Options, day: String): MutableMap<
 
 fun included(t: Transaction, p: Posting, o: Options, filter: String): Boolean {
     var env = bindings(t,p,o)
-    return truth(evalExpression(filter,&env,0))
+    return truth(reportValue(filter,o,filter == o.opt("--limit"),&env))
 }
 
 fun evaluate(o: Options): Unit {

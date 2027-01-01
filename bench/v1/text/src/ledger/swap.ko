@@ -112,10 +112,18 @@ fun paymentValue(symbol: String, n: Long, style: Style, places: Int): Value {
 fun swapStyles(entries: MutableList<Entry>, names: MutableMap<String,String>, o: Options, inout styles: MutableMap<String,Style>): Unit {
     for (entry in entries) {
         for (p in entry.posts) {
-            if (entry.posts.size == 2 && p.implied && !p.virtual) {
+            // A rule appends its postings after the original exchange.
+            // Only the implied payment keeps the quote's fractional scale.
+            val extended = p.implied && entry.posts.size > 2 && entry.posts[2].generated &&
+                styles.contains("\0auto-cost"+p.units.symbol) && !styles.contains("\0quote"+p.units.symbol)
+            if ((entry.posts.size == 2 || extended) && p.implied && !p.virtual) {
                 val other = if (entry.posts[0].implied) 1 else 0
                 counterLayout(entry.posts[other],names,o,&styles)
                 tradeOffset(entry.posts[other],p,o,&styles)
+                if (extended && tradePayment(p,styles)) {
+                    styles[p.units.symbol.clone()] = priceStyle(o.lotStyles,p.units.symbol)
+                    styles["\0settle"+p.units.symbol] = unitStyle()
+                }
             }
             val unit = swapCurrency(p,o)
             if (unit == "") continue

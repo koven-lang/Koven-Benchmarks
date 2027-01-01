@@ -123,6 +123,15 @@ fun collectLotStyles(entries: MutableList<Entry>, known: MutableMap<String,Style
         recordLotStyles(entry.posts,&styles)
         if (trades) rememberTradeScale(entry.posts,&styles)
     }
+    // A computed cost copied by an automated rule is not a declaration.
+    for ((key,style) in known) {
+        if (key.startsWith("\0auto-cost")) {
+            val unit = after(key,"\0auto-cost")
+            if (!known.contains("\0quote"+unit)) {
+                val old = styles.remove(unit)
+            }
+        }
+    }
     return styles
 }
 
@@ -568,6 +577,13 @@ fun bindLot(t: Transaction, p: Posting, o: Options, inout env: MutableMap<String
 fun hiddenSettlement(posts: MutableList<Posting>, p: Posting, o: Options): Boolean {
     if (o.command != "reg" && o.command != "bal") return false
     if (o.has("--unround")) return false
+    // Sub-cent generated quantities still accumulate in full. The report
+    // hides their zero rows unless the caller requests the raw amounts.
+    if (p.generated && !p.implied && p.units.symbol != "" && p.units.symbol == p.weight.symbol &&
+        !o.has("--empty") && !o.has("--amount") && !wantPrices(o)) {
+        val style = registerStyle(p,o)
+        return style.precision > 0 && p.units.n != 0L && rounded(p.units.n,style.precision) == 0L
+    }
     if (!p.implied || p.units.symbol == "" || posts.size != 2 || p.units.n == 0L || o.has("--empty") || o.has("--amount")) return false
     if (o.has("--exchange") || o.has("--basis") || o.has("--round")) return false
     for (source in posts) {

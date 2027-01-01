@@ -1,0 +1,102 @@
+package ledger
+import koven.text.*
+import pattern.segment
+
+// An assignment installs an expression, not its result. A function's body
+// resolves names at the call site, including parameters and posting fields.
+class JournalDefinition(val name: String, val binding: Value)
+
+fun expressionDirective(kind: String): Boolean =
+    kind == "def" || kind == "define" || kind == "eval" || kind == "expr" || kind == "assert" || kind == "check"
+
+fun journalExpression(kind: String, raw: String, line: Int, inout o: Options): Boolean {
+    checkEvalSyntax(raw,"")
+    val chars = raw.toCharArray()
+    val splitAt = scanExpression(chars,"",false)
+    var env = initial(o)
+    if (splitAt.op == "=" && kind != "check" && kind != "assert") {
+        val left = segment(chars,0,splitAt.at).trim()
+        val right = segment(chars,splitAt.at+1,chars.size).trim()
+        val name = before(left,"(").trim()
+        if (right == "" || !parameterName(name)) unsupported("journal definition")
+        var value = text(right)
+        if (left.contains("(")) {
+            if (!left.endsWith(")")) unsupported("journal function")
+            value = lambdaValue(drop(after(left,"("),1),right,&env)
+        }
+        o.definitions.add(JournalDefinition(name,Value(value.kind,value.text.clone(),line.toLong(),value.style)))
+        return true
+    }
+    val result = evalExpression(raw,&env,0)
+    if (truth(result)) return true
+    if (kind == "assert") return rejected(o,Location(line,line),"","Assertion failed: "+raw)
+    if (kind == "check") warning(o,line,"Check failed: "+raw,0)
+    return true
+}
+
+// Only redefinitions need a history link. The binding's line also gives
+// each named function an independent identity for callEval.
+fun bindDefinitions(definitions: MutableList<JournalDefinition>, inout env: MutableMap<String,Value>): Unit {
+    env["\0frames"] = text("")
+    env["\0definitions"] = flagValue(true)
+    for (entry in definitions) {
+        val key = "\0def:"+entry.name
+        if (env.contains(key)) env["\0prior:"+entry.binding.n.toString()] = resolve(env,key)
+        env[key] = dup(entry.binding)
+    }
+}
+
+fun copyDefinitions(env: MutableMap<String,Value>, inout scope: MutableMap<String,Value>): Unit {
+    scope["\0frames"] = text("")
+    for ((key,value) in env) {
+        if (key == "\0definitions" || key == "\0tag-line" || key.startsWith("\0def:") || key.startsWith("\0prior:"))
+            scope[key.clone()] = dup(value)
+    }
+}
+
+fun journalBinding(name: String, env: MutableMap<String,Value>): Value {
+    var binding = resolve(env,"\0def:"+name)
+    // A typed tag sees only declarations before its source posting.
+    if (env.contains("\0tag-line")) {
+        val line = resolve(env,"\0tag-line").n/1000000000L
+        while (binding.n >= line) {
+            val prior = "\0prior:"+binding.n.toString()
+            if (!env.contains(prior)) unsupported("undefined tag identifier "+name)
+            binding = resolve(env,prior)
+        }
+    }
+    // A variable captures existing definitions. A name that was not
+    // bound yet can still resolve later, when the variable is read.
+    if (env.contains("\0defined-at") && callFrame(env) == "") {
+        val line = resolve(env,"\0defined-at").n
+        val latest = dup(binding)
+        while (binding.n >= line) {
+            val prior = "\0prior:"+binding.n.toString()
+            if (!env.contains(prior)) {
+                if (binding.n == line) unsupported("unbound accumulator "+name)
+                return latest
+            }
+            binding = resolve(env,prior)
+        }
+    }
+    return binding
+}
+
+fun journalVariable(name: String, env: MutableMap<String,Value>, depth: Int): Value {
+    val binding = journalBinding(name,env)
+    if (binding.kind == 13) unsupported("function used as value")
+    var scope: MutableMap<String,Value> = mutableMapOf()
+    copyDefinitions(env,&scope)
+    scope["\0defined-at"] = num(binding.n)
+    for (key in arrayOf("today","now","\0fold")) {
+        if (env.contains(key)) scope[key.clone()] = resolve(env,key)
+    }
+    // A variable is evaluated outside the posting scope. A function
+    // reached through it still resolves free fields at the original call.
+    for (key in arrayOf("amount","a","b","cost","account","payee","date","code","note","cleared","pending","virtual","real")) {
+        val saved = "\0caller:"+key
+        if (env.contains(saved)) scope[saved.clone()] = resolve(env,saved)
+        else if (env.contains(key)) scope[saved.clone()] = resolve(env,key)
+    }
+    return evalExpression(binding.text,&scope,depth+1)
+}

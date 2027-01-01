@@ -62,10 +62,13 @@ fun header(line: String, id: Int, year: String, entries: MutableList<String>, na
     else if (alias != "") payee = alias.clone()
     val tag = get(names,"tag")
     if (tag != "") {
+        // Defaults are read outermost first. Explicit keys come last.
+        var defaults = ""
         for (key in tag.lines()) {
             val value = if (key.contains(":")) key.clone() else ":"+key+":"
-            note = if (note == "") value.clone() else note+"\n"+value
+            defaults = defaults+value+"\n"
         }
+        note = (defaults+note).trim()
     }
     return Transaction(id,day,aux,marker,label,payee,note,line.clone())
 }
@@ -143,6 +146,9 @@ fun posting(key: String, original: String, at: Int, input: String, marker: Strin
     }
     if (a.symbol != "" && a.symbol != parsed.symbol) styles[a.symbol.clone()] = a.style
     else if (get(names,code("format",a.symbol)) == "") remember(&styles,a.symbol,a.style)
+    if (styles.contains("\0auto-cost"+a.symbol)) {
+        val prior = styles.remove("\0auto-cost"+a.symbol)
+    }
     var cost = copyAmount(a)
     if (base.contains(" {") && !raw.contains(" @")) {
         val text = before(after(base," {"),"}").trim()
@@ -255,7 +261,7 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
             n = n+1
         }
         val expanded = accountName(names,key,o,at,raw,t.payee)
-        var p = posting(expanded,key,at,value,marker,note,comment < 0,defaultUnit,comma,names,&styles,o)
+        var p = posting(expanded,key,at,value,marker,note,comment < 0 || n > at-no,defaultUnit,comma,names,&styles,o)
         // An unannotated amount takes the active fixed lot before any trade.
         // A plain register transfer never needs to multiply the mirrored lot.
         val rate = get(names,code("fixed",p.units.symbol))
@@ -266,7 +272,7 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
                 lines.size == 2 && separator(lines[1-(at-no-1)]) < 0 && value == units
             if (!native && !hasDetails(units)) {
                 val lot = units+" {="+rate+"}"+rest(value,units.byteLength())
-                p = posting(expanded,key,at,lot,marker,note,comment < 0,defaultUnit,comma,names,&styles,o)
+                p = posting(expanded,key,at,lot,marker,note,comment < 0 || n > at-no,defaultUnit,comma,names,&styles,o)
             }
         }
         if (p.raw.contains(" {") && p.raw.contains(" [")) p = namedPrice(t,p,o,&pool)
@@ -356,6 +362,9 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
         if (swapUnits.contains(name) && transferRequired(p)) continue
         val old = styles[name] ?: unitStyle()
         if (!styles.contains(name) || (old.precision == 0 && w.style.precision > 0 && get(names,code("format",name)) == "")) {
+            // Track prices whose commodity has only appeared as a cost.
+            if (styles.contains("\0automation") && !styles.contains(name) && hasTrade(p.raw))
+                styles["\0auto-cost"+name] = w.style
             val exchange = virtualTrade(p.raw) || (p.raw.contains(" @") && before(p.raw," @").contains(" {") && costBasis(p,o).symbol != name)
             if (exchange && !styles.contains(name)) remember(&styles,name,counterStyle(p,name,balances[name] ?: w.n,w.style))
             else if ((roundedRegister(o) && transferRequired(p) && p.raw.contains(" {")) ||
@@ -463,6 +472,7 @@ fun journal(text: String, inout o: Options): Book {
     var history: MutableList<Prior> = mutableListOf()
     var cycles: MutableList<Schedule> = mutableListOf()
     var rules: MutableList<Automation> = mutableListOf()
+    var checks: MutableList<AccountCheck> = mutableListOf()
     var rewrites: MutableList<Rewrite> = mutableListOf()
     for (key in arrayOf("--account-rewrite","--payee-rewrite")) {
         if (o.has(key)) {
@@ -503,6 +513,11 @@ fun journal(text: String, inout o: Options): Book {
         if ((line.startsWith("account-rewrite") || line.startsWith("payee-rewrite") || line.startsWith("--")) &&
             rewriteLine(line,i,o,&rewrites)) continue
         if (line.startsWith("--") && localSetting(before(before(line," "),"="))) continue
+        val directive = before(before(line," "),"\t")
+        if (expressionDirective(directive)) {
+            if (!journalExpression(directive,rest(line,directive.byteLength()).trim(),i,&o)) errors = errors+1
+            continue
+        }
         if (line == "--day-break") {
             names["day-break"] = "1"
             continue
@@ -551,6 +566,7 @@ fun journal(text: String, inout o: Options): Book {
                 actions.add(lines[i].trim())
                 i = i+1
             }
+            styles["\0automation"] = unitStyle()
             rules.add(Automation(name,selector,no,actions))
             continue
         }
@@ -632,13 +648,15 @@ fun journal(text: String, inout o: Options): Book {
             i = i+1
         }
         if (!digit(chars[0])) {
-            declaration(line,content,comma,&names,&styles,&o,i)
+            declaration(line,content,comma,&names,&styles,&o,i,&checks)
             if (line.startsWith("commodity ") && names.contains("default-commodity")) defaultUnit = get(names,"default-commodity")
             continue
         }
         val applied = get(names,"year")
         val y = if (applied == "") year.clone() else applied.clone()
         val t = header(line,entries.size,y,content,names,o)
+        if (o.opt("--format").contains("parent.") && t.note != "")
+            o.parentNotes[t.id] = headerNote(lines,no,i)
         val uuid = tagValue(t.note,"UUID")
         val span = Location(no,i)
         val begin = history.size
@@ -681,6 +699,11 @@ fun journal(text: String, inout o: Options): Book {
                 revertHistory(&history,begin)
                 continue
             }
+        }
+        if (checks.size > 0 && !accountChecks(checks,posts,t,o,lines,span)) {
+            errors = errors+1
+            revertHistory(&history,begin)
+            continue
         }
         if (uuid != "") {
             val prev = seen[uuid] ?: -1

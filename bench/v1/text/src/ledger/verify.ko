@@ -18,7 +18,8 @@ fun excerpt(lines: Array<String>, span: Location): String = buildString { b ->
 }
 
 fun located(label: String, o: Options, lines: Array<String>, span: Location): String =
-    "While "+label+" from \""+o.path+"\", lines "+span.first.toString()+"-"+span.last.toString()+":\n"+excerpt(lines,span)
+    if (o.path == "/dev/stdin") "While "+label+" from streamed input:\n"
+    else "While "+label+" from \""+o.path+"\", lines "+span.first.toString()+"-"+span.last.toString()+":\n"+excerpt(lines,span)
 
 fun rejected(o: Options, span: Location, context: String, description: String): Boolean {
     // The original file path can identify the owner even after the journal is scrubbed.
@@ -186,7 +187,11 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
         val unit = weighted.symbol.clone()
         val cost = hasTrade(p.raw) || p.raw.contains(" {=")
         if (cost) explicit = true
-        var format = styles[unit] ?: Style(0,true,false,'\0',false)
+        var format = priceStyle(styles,unit)
+        // A generated cost retains the scale of the quote for verification,
+        // even when its integral counterposting displays no fractional digits.
+        if (rule.first > 0 && styles.contains("\0auto-cost"+unit) && !styles.contains("\0quote"+unit))
+            format = Style(weighted.style.precision,true,false,'\0',false)
         if (cost && format.precision == 0) {
             // An explicit per-unit cost multiplies two decimal quantities.
             // Only the current balancing group inherits the combined scale.
@@ -233,8 +238,7 @@ fun balanced(posts: MutableList<Posting>, begin: Int, existing: MutableList<Post
     } else magnitude(posts,virtual,&positive)
     val group = if (virtual) " of balanced virtual postings" else if (hasVirtual) " of real postings" else ""
     val periodic = lines[span.first-1].trim().startsWith("~")
-    val lead = if (periodic) "" else if (o.path == "/dev/stdin")
-        "While balancing transaction from streamed input:\n" else located("balancing transaction",o,lines,span)
+    val lead = if (periodic) "" else located("balancing transaction",o,lines,span)
     var context = lead+"Unbalanced remainder"+group+" is:\n"
     var tails: MutableMap<String,Long> = mutableMapOf()
     var positiveTails: MutableMap<String,Long> = mutableMapOf()

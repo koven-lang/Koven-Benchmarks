@@ -76,12 +76,12 @@ fun get(m: MutableMap<String,String>, k: String): String {
 }
 
 class Options(val command: String, val path: String, var flags: MutableMap<String,String>, var filters: MutableList<Filter>,
-              var facts: Facts, var related: MutableMap<Int,Boolean>, var lotStyles: MutableMap<String,Style>,
+              var facts: Facts, var definitions: MutableList<JournalDefinition>, var related: MutableMap<Int,Boolean>, var lotStyles: MutableMap<String,Style>,
               var payees: MutableMap<String,String>, var settlements: MutableMap<String,DecimalPrice>,
               var actualLots: MutableMap<String,String>, var namedRates: MutableMap<Int,LotRate>, var pairRates: MutableMap<Int,PairRate>,
               var inheritedLots: MutableMap<Int,Boolean>, var lotValues: MutableMap<String,String>, var lotQuotes: MutableMap<String,String>,
               var largerUnits: MutableMap<String,Conversion>, var smallerUnits: MutableMap<String,Conversion>,
-              var commaFrom: MutableMap<String,Int>) {
+              var commaFrom: MutableMap<String,Int>, var parentNotes: MutableMap<Int,String>) {
     inout fun prepare(names: MutableMap<String,String>, entries: MutableList<Entry>, inout styles: MutableMap<String,Style>): Unit {
         var known = collectLotStyles(entries,styles,wideLotReport(this))
         // A declared precision overrides extra digits on unrelated postings.
@@ -137,6 +137,7 @@ fun op(s: String): String {
 }
 
 fun flag(s: String): String {
+    if (s == "--aux-date") return "--effective"
     if (s == "--actual-dates") return "--primary-date"
     if (s == "-E") return "--empty"
     if (s == "-n") return "--collapse"
@@ -245,7 +246,7 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
     var path = ""
     if (args.size == 2 && (args[0] == "balance" || args[0] == "accounts") && !args[1].startsWith("-")) {
         flags["legacy"] = "true"
-        return Options(op(args[0]),args[1].clone(),flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+        return Options(op(args[0]),args[1].clone(),flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableListOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
     }
     var i = 0
     var terms: MutableList<String> = mutableListOf()
@@ -475,7 +476,7 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
         !flags.contains("--total") && !flags.contains("--amount") && !flags.contains("--average") &&
         !flags.contains("--deviation") && !flags.contains("--percent")) flags["lot-total"] = "true"
     if (cmd == "select") cmd = selectReport(&flags)
-    return Options(cmd,path,flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
+    return Options(cmd,path,flags,filters,Facts(mutableListOf(),mutableMapOf()),mutableListOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf(),mutableMapOf())
 }
 
 public fun run(args: Array<String>): Result<Unit,IoError> = report(args,false)
@@ -485,7 +486,7 @@ public fun runLinux(args: Array<String>): Result<Unit,IoError> = report(args,tru
 
 fun report(args: Array<String>, gnu: Boolean): Result<Unit,IoError> {
     var o = parse(args,false)
-    if (o.has("--anon")) anonymousReport(o.command,o.flags)
+    if (o.has("--anon")) anonymousReport(o.command,&o.flags)
     if (gnu && o.command == "bal") o.flags["gnu-sort"] = "true"
     // The bare identity keeps the default market report, including its
     // cost basis and display options. Even (amount) is a custom expression.
