@@ -163,6 +163,7 @@ fun renderTextAmount(t: Transaction, p: Posting, o: Options, v: Value, prior: Va
 }
 
 fun registerField(units: MutableMap<String,Style>, k: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, payment: Value, total: Value, position: RegisterPosition, last: LastRow): String {
+    if (last.lookups.contains(k)) return accountProjection(k,get(last.lookups,k))
     if (k == "D" || k == "date") return postDate(t,p,o)
     if (k == "d" || k == "format_date(date)") return shortDate(postDate(t,p,o),o.opt("--date-format"))
     if (k == "P" || k == "payee") return postPayee(t,p,o)
@@ -279,7 +280,7 @@ fun readsLotField(fmt: String, amount: Boolean): Boolean {
 }
 
 fun formatted(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String): String =
-    formattedTotals(fmt,t,p,o,money,sum,"",false,"","",nothing(),nothing(),RegisterPosition(1,0),LastRow(-1,"","","",""))
+    formattedTotals(fmt,t,p,o,money,sum,"",false,"","",nothing(),nothing(),RegisterPosition(1,0),LastRow(-1,"","","","",mutableMapOf()))
 
 fun formattedTotals(fmt: String, t: Transaction, p: Posting, o: Options, money: String, sum: String, full: String, changed: Boolean, rawMoney: String, rawSum: String, payment: Value, total: Value, position: RegisterPosition, last: LastRow): String {
     val a = fmt.toCharArray()

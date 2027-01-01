@@ -3,7 +3,7 @@ import koven.text.*
 import koven.time.systemNow
 import koven.algorithms.*
 
-class LastRow(var transaction: Int, var day: String, var payee: String, var tags: String, var context: String)
+class LastRow(var transaction: Int, var day: String, var payee: String, var tags: String, var context: String, var lookups: MutableMap<String,String>)
 class OrderKey(val text: String, val n: Long, val sign: Int, val predicate: Boolean, val numeric: Boolean)
 class Order(val id: Int, val index: Int, val run: Int, val sequence: Int, val keys: MutableList<OrderKey>, val contextLine: Int)
 
@@ -185,7 +185,7 @@ fun advance(inout sums: MutableMap<String,Long>, inout units: MutableList<String
 // history used for rounding is independent of this output window.
 class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int, var count: Int, var started: Boolean,
                      var lot: String, var zeroLot: Boolean, var lotUnits: MutableList<String>, var annotated: Boolean,
-                     var title: String, var ordinal: Int, var quotes: Int, var textTotal: String?) {
+                     var title: String, var ordinal: Int, var quotes: Int, var textTotal: String?, var period: PeriodAccounts) {
     // Empty groups have no heading or separator. Print at the first row
     // that has passed the display predicate and the transaction window.
     inout fun beginRow(): Unit {
@@ -200,7 +200,11 @@ class RegisterWindow(val head: Int, val tail: Int, val size: Int, var prior: Int
             this.prior = id
             this.count = this.count+1
         }
-        if (this.size < 0) return false
+        if (this.size < 0) {
+            // Positive --head stops on the first visible row of the next transaction.
+            if (this.tail == 0 && this.head > 0 && this.count > this.head) this.period.buffered = true
+            return false
+        }
         return shown(this.count-1,this.size,this.head,this.tail)
     }
 }
@@ -398,6 +402,7 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         if (larger != null) money = display(styles,larger.symbol,larger.n)
     }
     if (second != "") money = if (costFirst) second+"\n"+money else money+"\n"+second
+    if (window.period.fields.size > 0 && !collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
     val checkBold = o.has("--bold-if") && !o.has("--format") && !o.has("--plot-total") && !o.has("--plot-amount")
     var bold = false
     if (o.has("--display") || o.has("--total") || checkBold) {
@@ -407,6 +412,7 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
             else if (switched) totalField("",sums,symbols,styles,o)
             else if (scaled) scaledTotal(symbol,n,scale) else Value(1,symbol.clone(),n,a.style)
         if (o.has("--display") && !truth(evalExpression(o.opt("--display"),&env,0))) return
+        if (window.period.fields.size > 0 && collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
         if (!window.includes(t.id)) return
         // Evaluate against the numeric running total before any display transformation.
         if (checkBold) bold = truth(evalExpression("should_bold",&env,0))
@@ -415,7 +421,10 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
             sum = stringOf(custom)
             negativeTotal = custom.kind == 1 && custom.n < 0L
         }
-    } else if (!window.includes(t.id)) return
+    } else {
+        if (window.period.fields.size > 0 && collapseRows(o)) window.period.record(p.account,p.units.symbol,p.units.n)
+        if (!window.includes(t.id)) return
+    }
     // Ordinary postings affect the balance and the window even when hidden.
     // Match the synthetic transaction, never the account or payee text.
     if (onlyRevaluations(o) && t.header != "revaluation") return
@@ -447,6 +456,9 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         val total = if (scaled && (symbols.size == 1 || scalar)) scaledTotal(symbol,running,scale)
             else if (cash && symbols.size == 1) paymentValue(symbol,running,scale,places)
             else if (scalar) paymentValue(symbol,running,fmt,places) else nothing()
+        if (window.period.fields.size > 0) {
+            window.period.display(styles,o,&last.lookups)
+        }
         printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed,rawMoney,rawSum,payment,total,position,last))
     }
     else if (o.has("--plot-total") || o.has("--plot-amount")) {
@@ -745,6 +757,9 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
     val zero = Amount("",0L,unitStyle())
     val row = Posting(account.clone(),copyAmount(zero),zero,"","","",kind != "",false,kind.clone(),0,true,false,null)
     val sum = totals(sums,symbols,styles,"",0,o)
+    if (window.period.fields.size > 0 && !collapseRows(o)) {
+        for (unit in keys) { window.period.record(account,unit,amountFor(change,code("",unit))) }
+    }
     if (!filtered && (o.filters.size > 0 || o.has("--display"))) {
         var env = bindings(t,row,o)
         if (t.header == "group" || account == "<Adjustment>" || account == "<Revalued>") bindSubtotal(change,keys,styles,o,&env)
@@ -752,11 +767,18 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
         if (!matchBound(o.filters,t,row,o,1,&env) || !matchBound(o.filters,t,row,o,2,&env)) return
         if (o.has("--display") && !truth(evalExpression(o.opt("--display"),&env,0))) return
     }
+    if (window.period.fields.size > 0 && collapseRows(o)) {
+        for (unit in keys) { window.period.record(account,unit,amountFor(change,code("",unit))) }
+    }
     if (!window.includes(t.id)) return
     window.beginRow()
     val money = totals(change,keys,styles,"",0,o)
     val day = postDate(t,row,o)
-    if (o.has("--format")) printText(formatted(o.opt("--format"),t,row,o,money,sum))
+    if (o.has("--format") && window.period.fields.size > 0) {
+        window.period.display(styles,o,&last.lookups)
+        printText(formattedTotals(o.opt("--format"),t,row,o,money,sum,"",false,"","",
+                                 nothing(),nothing(),RegisterPosition(1,0),last))
+    } else if (o.has("--format")) printText(formatted(o.opt("--format"),t,row,o,money,sum))
     else if (o.has("--plot-amount") || o.has("--plot-total")) {
         val n = if (o.has("--plot-total")) plotQuantity(sums,symbols,styles,o)
                 else plotQuantity(change,keys,styles,o)
@@ -913,16 +935,21 @@ fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: Str
     // Count the tail window against the same opening balance without
     // adding its postings to the balance used for actual display.
     var size = 0
-    if (tail != 0) {
+    // A truncated account projection observes postings visited while
+    // buffering rows. Reuse the display pass so filters run in the same order.
+    var period = periodAccounts(book,o)
+    if (tail != 0 || (head != 0 && period.fields.size > 0)) {
         var scratch: MutableMap<String,Long> = mutableMapOf()
         var units: MutableList<String> = mutableListOf()
         copyOpening(sums,symbols,&scratch,&units)
-        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null)
+        var count = RegisterWindow(head,tail,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null,period)
         if (aggregate) grouped(entries,book,o,&count,&scratch,&units)
         else registerPass(entries,order,book,o,&count,&scratch,&units)
         size = count.count
+        period = replace(&count.period,newPeriod(mutableMapOf(),false))
+        period.buffered = true
     }
-    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0,null)
+    var window = RegisterWindow(head,tail,size,-1,0,false,"",false,mutableListOf(),false,title.clone(),0,0,null,period)
     if (aggregate) grouped(entries,book,o,&window,&sums,&symbols)
     else registerPass(entries,order,book,o,&window,&sums,&symbols)
     return window.title == ""
@@ -1051,7 +1078,7 @@ fun rewindBalance(p: Posting, styles: MutableMap<String,Style>, o: Options, inou
 fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: Book,
                  o: Options, inout window: RegisterWindow,
                  inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
-    var last = LastRow(-1,"","","","")
+    var last = LastRow(-1,"","","","",mutableMapOf())
     val quote = registerQuote(o)
     var change: MutableMap<String,Long> = mutableMapOf()
     var keys: MutableList<String> = mutableListOf()

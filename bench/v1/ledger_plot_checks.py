@@ -45,8 +45,6 @@ ORIGINAL = {
     "regress/coverage-multi-null-posts": (13,),
 }
 INVENTORY = "5ab7e9ca809cf09815ba874fbc6000dce6a58e4e1ed48b4cec43fca1464babb9"
-COLLAPSED = "regress/2985.test#27"
-UNSUPPORTED = (64, b"", b"unsupported: expression account('Allocation:Cash').total\n")
 
 
 def derived():
@@ -125,7 +123,7 @@ def check(candidate, upstream, repo, output):
 
         rows[key] = dict(source=digest(data), args=args, reference=portable(ref), candidate=portable(got),
                          match=got == ref)
-        if got != ref and not (key == COLLAPSED and got == UNSUPPORTED):
+        if got != ref:
             failures += 1
             print(key, args, ref, got)
 
@@ -142,7 +140,7 @@ def check(candidate, upstream, repo, output):
     inventory = [(key, row["source"], row["args"], row["reference"]) for key, row in rows.items()]
     signature = digest(json.dumps(inventory, separators=(",", ":")).encode())
     print("plot", count, "original", len(seen), "derived", sum(r["match"] for r in rows.values()),
-          "matched", int(not rows[COLLAPSED]["match"]), "unsupported", failures, "different")
+          "matched", failures, "different")
     if signature != INVENTORY:
         raise ValueError(("changed plot inventory", signature))
     output.write_text(json.dumps(dict(binaries=binaries, inventory=signature, cases=rows), indent=2) + "\n")

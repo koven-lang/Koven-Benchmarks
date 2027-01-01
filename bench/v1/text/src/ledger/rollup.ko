@@ -612,7 +612,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
     }
     borrow val styles = book.styles
     val plot = o.has("--plot-amount") || o.has("--plot-total")
-    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null)
+    var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null,newPeriod(mutableMapOf(),false))
     if (o.has("--dc") && o.has("--collapse") && !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") &&
         !o.has("--subtotal") && !o.has("--format") && !o.has("--display") && !o.has("--amount") && !o.has("--total") &&
         !o.has("--average") && !o.has("--deviation") && !o.has("--percent") && !o.has("--plot-amount") && !o.has("--plot-total")) {
@@ -668,9 +668,14 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
         (!o.has("--collapse-if-zero") || o.has("--collapse") || opening || o.has("--group-by"))
     // --sort amount orders output after collapse. Its components still arrive in account order.
     val byAmount = o.opt("--sort") == "amount" && (filter.op == "" || byAccount)
+    val sortedRows = o.has("--sort") || o.has("--sort-xacts")
+    if (window.size >= 0 && window.period.fields.size > 0 && (bufferPeriods(o) || sortedRows))
+        window.period.attach(sortedGroups(groups,false),sortedRows,bufferPeriods(o),false)
     if (!byAccount && (o.has("--collapse") || o.has("--collapse-if-zero"))) {
         val sorted = sortedGroups(groups,byAmount)
         groups = collapsed(sorted,groups,o,&lots,&costs)
+        if (window.size >= 0 && window.period.fields.size > 0 && sortedRows)
+            window.period.attach(sortedGroups(groups,false),true,false,true)
     }
     // Depth limits within a transaction preserve the first occurrence of
     // each account. Period subtotals arrive in account order instead.
@@ -705,7 +710,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             if (!quoted.contains(before(key,"\n"))) count = count+1
         }
     }
-    var last = LastRow(-1,"","","","")
+    var last = LastRow(-1,"","","","",mutableMapOf())
     var previous = ""
     var delta: MutableMap<String,Long> = mutableMapOf()
     var nextChange = 0
@@ -720,6 +725,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
         val k = keys[i].clone()
         i = i+1
         val band = before(k,"\n")
+        if (window.size >= 0 && window.period.fields.size > 0) window.period.enter(band)
         if (count == 1 && quoted.contains(band)) continue
         var account = before(after(k,"\n"),"\0")
         val item = after(k,"\n")
