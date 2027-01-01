@@ -82,7 +82,8 @@ fun parameterStream(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: I
     // A path consumer needs the body expression, not its resulting values.
     if (next >= 0 && out.pending[next].node == -3) {
         val target = out.pending[next]
-        out.work.add(Task.TracePath(Trace(left(t,def),x,local,target.source,target.env),target.next))
+        val path = out.traces[target.source]
+        out.work.add(Task.TracePath(Trace(left(t,def),x,local,path.prefix,path.near,path.expected),target.next))
     } else schedule(&out,left(t,def),x,local,next)
 }
 
@@ -95,6 +96,19 @@ fun argumentStream(name: String): Boolean =
     name == "strflocaltime" || name == "join" || name == "split" || name == "ltrimstr" ||
     name == "rtrimstr" || name == "bsearch" ||
     name == "contains" || name == "inside" || name == "has" || name == "in"
+
+fun streamCount(inout p: Pool, v: Int, name: String): Int {
+    var count = integer(p,v)
+    if (name == "nth") {
+        if (count < 0) {
+            val err = p.fail("nth doesn't support negative indices")
+            return 0
+        }
+        if (count > 1000000) unsupported("index limit")
+        count = count+1
+    }
+    return count
+}
 
 fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: Emission): Unit {
     if (v < 0 || out.rejected) return
@@ -110,10 +124,41 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
     val env = step.env
     val tail = step.next
     val x = step.source
+    if (id == -13) {
+        val loop = out.traces[x]
+        if (step.secondOperand) loopTest(t,loop,tail,truth(v),&out)
+        else {
+            val value = pathSuffix(&p,loop,v)
+            if (value >= 0) nextLoopPath(t,Trace(loop.id,value,env,v,loop.near,value),tail,&out)
+        }
+        return
+    }
+    if (id == -12) {
+        out.work.add(Task.Value(v,tail))
+        return
+    }
+    if (id == -11) {
+        val path = out.traces[x]
+        val value = pathSuffix(&p,path,v)
+        if (step.secondOperand) out.pending[next] = Receiver(-11,value,x,tail,true)
+        else if (truth(value)) {
+            out.pending[next] = Receiver(-11,1,x,tail,false)
+            out.work.add(Task.Value(v,tail))
+        }
+        return
+    }
+    if (id == -10) {
+        val path = out.traces[x]
+        pathResult(t,&p,path,v,tail,&out)
+        return
+    }
     if (id == -9) {
         val part = out.patterns[x]
-        val item = patternIndex(&p,part,v)
-        if (item >= 0) matchPattern(t,&p,PatternPart(part.id,item,-1,part.rest,false,false),env,tail,step.secondOperand,&out)
+        val item = patternIndex(&p,part.value,v,part.expected)
+        if (item < 0) return
+        val prefix = if (part.prefix >= 0) plusPath(&p,part.prefix,v) else -1
+        val expected = if (prefix >= 0) item else -1
+        matchPattern(t,&p,PatternPart(part.id,item,-1,part.rest,false,prefix,expected),env,tail,step.secondOperand,&out)
         return
     }
     if (id == -8) {
@@ -258,15 +303,7 @@ fun deliver(t: MutableList<Node>, inout p: Pool, v: Int, next: Int, inout out: E
     } else if (kind == "call" && step.secondOperand) {
         // Drive this count's stream before requesting another count. A
         // downstream match can cancel both producers, leaving inputs unread.
-        var count = integer(p,v)
-        if (nameAt(t,id) == "nth") {
-            if (count < 0) {
-                val err = p.fail("nth doesn't support negative indices")
-                return
-            }
-            if (count > 1000000) unsupported("index limit")
-            count = count+1
-        }
+        val count = streamCount(&p,v,nameAt(t,id))
         if (count > 0) {
             val at = out.pending.size
             receive(&out,Receiver(id,env,count,tail,false))
@@ -352,7 +389,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             out.pending.add(Receiver(id,env,x,next,true))
             out.work.add(Task.Pop(out.values.size))
             val prefix = p.array(empty())
-            out.work.add(Task.TracePath(Trace(n.a,x,env,prefix,-1),at))
+            out.work.add(Task.TracePath(Trace(n.a,x,env,prefix,-1,x),at))
         } else {
             val at = out.pending.size
             receive(&out,Receiver(id,env,x,next,false))
@@ -425,7 +462,7 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             val at = out.pending.size
             receive(&out,Receiver(id,x,0,next,false))
             val prefix = p.array(empty())
-            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1),at))
+            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1,x),at))
             return
         }
         if (operandCall(n.name,argc(n))) {
@@ -438,7 +475,10 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
         }
         if (n.name == "path" && argc(n) == 1) {
             val prefix = p.array(empty())
-            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1),next))
+            // Keep the path end outside any try nested in its argument.
+            val at = out.pending.size
+            receive(&out,Receiver(-12,0,0,next,false))
+            out.work.add(Task.TracePath(Trace(arg(n,0),x,env,prefix,-1,x),at))
             return
         }
         if (quantifier(n.name)) {

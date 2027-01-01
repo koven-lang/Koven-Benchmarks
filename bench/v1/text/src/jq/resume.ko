@@ -16,6 +16,7 @@ enum class Task {
     Inputs(next: Int),
     Repeat(id: Int, x: Int, env: Int, next: Int),
     TracePath(step: Trace, next: Int),
+    CatchPath(step: Trace, next: Int),
     Alternative(id: Int, value: Int, next: Int, pos: Int),
     EndPattern(start: Int),
     EndText(start: Int)
@@ -83,7 +84,13 @@ fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
                 if (r.node == -6) {
                     val frame = out.arguments.removeLast()
                 }
-                if (r.node == -4 && !r.secondOperand) {
+                if (r.node == -11) {
+                    val path = out.traces.removeLast()
+                    if (active && r.secondOperand) pathResult(t,&p,path,r.env,r.next,&out)
+                    else if (active && r.env == 0)
+                        out.work.add(Task.TracePath(Trace(right(t,path.id),path.x,path.env,path.prefix,path.near,path.expected),r.next))
+                }
+                if (r.node == -13 || r.node == -10 || r.node == -3 || (r.node == -4 && !r.secondOperand)) {
                     val frame = out.traces.removeLast()
                 }
                 if (r.node >= 0) {
@@ -118,11 +125,26 @@ fun resume(t: MutableList<Node>, inout p: Pool, inout out: Emission): Unit {
                         schedule(&out,right(t,r.node),job.source,r.env,r.next)
                 }
             }
+            is Task.CatchPath -> {
+                // PATH_END and consumers are outside the inner try.
+                if (p.error >= 0 && p.error != p.untraced && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
+                    val error = p.error
+                    p.error = -1
+                    out.failed = -1
+                    val path = job.step
+                    val handler = right(t,path.id)
+                    if (handler >= 0) out.work.add(Task.TracePath(Trace(handler,error,path.env,path.prefix,path.near,path.expected),job.next))
+                }
+            }
             is Task.Catch -> {
-                if (p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
+                // A condition inside the outstanding trace must not
+                // turn an unsupported location into a parent update.
+                val outer = p.depth == 1 && out.traces.size == 0
+                if ((p.error != p.untraced || outer) && p.error >= 0 && !out.rejected && (out.failed < 0 || out.failed > job.next)) {
                     out.failed = -1
                     val error = p.error
                     p.error = -1
+                    if (error == p.untraced) p.untraced = -1
                     schedule(&out,job.handler,error,job.env,job.next)
                 }
             }

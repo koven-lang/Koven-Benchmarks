@@ -111,6 +111,86 @@ def patterns():
     yield '(try path({} as {("a",input):$x} ?// $z | .[$x]) catch .), [inputs]', '"Cannot index null with null"\n[1,2,3,4,5]'
     yield 'try path({} as {(error("key")):$x} | .[$x]) catch .', '"key"'
 
+    # Pattern lookups are part of the path. Updating the old dot must
+    # never silently overwrite a parent after the matcher advanced.
+    yield '(. as {a:$x} | .b) = 9', '{"a":{"b":9}}'
+    yield '(. as {a:$x} | .) |= 9', '{"a":9}'
+    yield 'path(. as {a:{b:$x}} | .c)', '["a","b","c"]'
+    yield 'path(. as {a:$x,b:$y} | .)', '["a","b"]'
+    yield 'path(. as [$x,$y] | .)', '[1,0]'
+    yield 'path(.k | . as {a:$x} | .z)', '["k","a","z"]'
+    yield '{a:1} | try ((. as {a:$x} | .) |= 9) catch .', json.dumps('Invalid path expression with result {"a":1}')
+    yield '{a:1} | try path(. as {a:$x} | .b) catch .', json.dumps('Invalid path expression near attempt to access element "b" of {"a":1}')
+    yield '{a:1} | try path(. as {a:$x,b:$y} | .) catch .', json.dumps('Invalid path expression near attempt to access element "b" of {"a":1}')
+    yield '{a:1} | try path(. as {a:$x} | .[]) catch .', json.dumps('Invalid path expression near attempt to iterate through {"a":1}')
+    yield '{a:1} | (try path(. as {a:$x} | .[input]) catch .),[inputs]', json.dumps('Invalid path expression near attempt to access element 1 of {"a":1}')+'\n[2,3,4,5]'
+    yield '{a:1} | [path(. as {a:$x} | .[empty])]', '[]'
+    yield '{a:1} | path(. as {a:$x} ?// $y | .)', '[]'
+    yield '{a:{b:1}} | (. as {a:$x} | $x.b) |= .+2', '{"a":{"b":3}}'
+    yield '{a:{b:1}} | path(. as {a:$x} | $x as {b:$y} | $y)', '["a","b"]'
+    yield '{a:1,b:2} | [path(. as {("a","b"):$x} | $x)]', '[["a"],["b"]]'
+    yield '{a:1,b:2} | del(. as {a:$x} | $x)', '{"b":2}'
+    yield 'def f: .b; path(. as {a:$x} | f)', '["a","b"]'
+    yield '{a:1,b:2} | path(. as {a:$x} ?// $y | .a?)', '["a"]'
+    yield '{a:1} | [path(. as {a:$x} | (.a)?)]', '[]'
+    yield '{a:1} | try path(. as {a:$x} | .a?) catch .', json.dumps('Invalid path expression near attempt to access element "a" of {"a":1}')
+    yield '{a:1} | try path(. as {a:$x} ?// $y | $x.b) catch .', json.dumps('Invalid path expression near attempt to access element "b" of null')
+    yield '{a:1} | [path(. as {a:$x} ?// $y | ..)]', '[[],["a"]]'
+    yield '{a:1} | path(. as {a:$x} | if . then $x else . end)', '["a"]'
+    yield 'path(. as {a:$x} | def f: .b; f)', '["a","b"]'
+    yield '{a:1} | try path(. as {a:$x} | $x.b) catch .', json.dumps('Cannot index number with string "b"')
+    yield 'try path({a:"012345678901234567890123456789"} as {a:$x} | .) catch .', json.dumps('Invalid path expression near attempt to access element "a" of {"a":"01234567890123456789...')
+    yield '{a:null} | [try path(. as {a:$x} | (inputs | if . < 3 then null else . end)) catch .],[inputs]', '[["a"],["a"],"Invalid path expression with result 3"]\n[4,5]'
+    # A rejected path must never delete a field or replace the root.
+    for source in ('.a // .b', 'limit(1; .a)', 'nth(0; .a)'):
+        yield '{a:1,b:2} | try ((. as {a:$x} | ('+source+')) |= empty) catch "rejected"', '"rejected"'
+        yield '{a:1,b:2} | try ((. as $x | ('+source+') | $x) = 9) catch "rejected"', '"rejected"'
+    yield '(.a // .b) = 9', '{"b":9}'
+    yield '{a:1,b:2} | (. as {a:$x} | try .a catch $x) |= empty', '{"b":2}'
+    yield '{k:{a:1},b:2} | (.k | . as {a:$x} ?// $y | .?) |= 9', '{"k":9,"b":2}'
+    yield '{a:1} | (try path(. as {a:$x} ?// $y | if input==1 then .? else $x end) catch .), [inputs]', '"Invalid path expression with result null"\n[3,4,5]'
+    yield '{a:null,b:2} | [path((.a,.b) // .c)]', '[["b"]]'
+    yield '{a:1,b:2} | [path(limit(2; .a,.b,.c))]', '[["a"],["b"]]'
+    yield '{a:1,b:2} | [path(nth(1; .a,.b,.c))]', '[["b"]]'
+    # last(g) reduces to a value. Unlike first(g), it does not retain
+    # a child path and it must still validate field reads in g.
+    yield '{a:1,b:2} | try ((. as {a:$x} | last(.a)) |= empty) catch "rejected"', '"rejected"'
+    yield '{a:1,b:2} | try path(last(.a,.b)) catch .', '"Invalid path expression with result 2"'
+    yield '{a:1,b:2} | path(last(.a,.))', '[]'
+    yield '{a:1,b:2} | path(. as {a:$x} | last($x))', '["a"]'
+    yield '[1,2] | path(nth(-1))', '[-1]'
+    yield '{a:1,b:2} | [path(limit(-1; .a,.b))]', '[["a"],["b"]]'
+    yield '{a:1} | path(. as {a:$x} ?// $y | first(.)?)', '[]'
+    yield '{a:1} | try path(. as {a:$x} | (. | $x)? | .b) catch .', json.dumps('Cannot index number with string "b"')
+    # Ignoring an emitted value does not suppress an invalid index.
+    yield '{a:1,b:2} | (. as {a:$x} ?// $y | if input==1 then nth(1; .,$x) else . end) = 9,[inputs]', '{"a":9,"b":2}\n[2,3,4,5]'
+    yield '{a:1,b:2} | (. as {a:$x} ?// $y | if $x then nth(1; .a,$x) else . end) = 9', '9'
+    yield '{a:1,b:2} | path(nth(1; 1,.b))', '["b"]'
+    yield '{a:1,b:2} | (. as $x | first(input) | $x) = 9, [inputs]', '9\n[2,3,4,5]'
+    for source in ('until(. == 1; .a)', 'while(. != null; .a?) | select(. == 1)',
+                   'recurse(.a? // empty) | select(. == 1)', 'recurse(.a?; .!=null) | select(. == 1)',
+                   'label $l | .a', 'first(repeat(.a))'):
+        yield '{a:1,b:2} | try ((. as $x | ('+source+') | $x) = 9) catch "rejected"', '"rejected"'
+        yield '{a:1,b:2} | path('+source+')', '["a"]'
+    yield '{a:1,b:2} | try ((. as $x | (foreach .a as $v (.; $v)) | $x) = 9) catch "rejected"', '"rejected"'
+    yield '{a:1,b:2} | try ((. as $x | (reduce .a as $v (.; .a)) | $x) = 9) catch "rejected"', '"rejected"'
+    # An untraced compound result cannot authorize a root write. On the
+    # other hand, first(..) only consumes the seed, not its children.
+    for source in ('(.a and true)', '(.a or false)', 'map_values(.)', '(.a |= .)', '(.a += 1)'):
+        yield '{a:1,b:2} | try ((. as $x | '+source+' | $x) = 9) catch "rejected"', '"rejected"'
+    for source in ('first(..)', 'first(recurse)', 'limit(1; ..)', 'nth(0; ..)'):
+        yield '{a:1,b:2} | (. as {a:$x} ?// $y | if input==1 then '+source+' | $x else . end) = 9,[inputs]', '{"a":9,"b":2}\n[2,3,4,5]'
+    yield '{a:1} | [try path(. as {a:$x} | .. | $x) catch .]', json.dumps([['a'],'Invalid path expression near attempt to iterate through {"a":1}'],separators=(',',':'))
+    # A value-only subexpression must not spuriously retry ?// at
+    # the parent. Each update deletes just the selected field.
+    for source in ('length', '-1', 'type', 'keys', 'objects', '{c:.a}', '(.a = 9)'):
+        yield '{a:1,b:2} | (. as {a:$x} ?// $y | if $x then ('+source+' | $x) else . end) |= empty', '{"b":2}'
+    yield '{a:1} | (. as {a:$x} ?// $y | if input==1 then (length | $x) else . end) = 9,[inputs]', '{"a":9}\n[2,3,4,5]'
+    yield '{a:1} | try path(. as {a:$x} ?// $y | [$x][]) catch .', '"Invalid path expression near attempt to iterate through [null]"'
+    yield '{a:1} | try ((. as {a:$x} ?// $y | if $x then (tostring | $x) else . end) = 9) catch "rejected"', '{"a":9}'
+    yield '{a:1,b:2} | (. as {a:$x} ?// $y | if $x then (del(. as $r | [.] | $r) | $x) else . end) |= empty', '{"b":2}'
+    yield '{a:1,b:2} | (. as {a:$x} ?// $y | if (try path(. as $r | [.] | $r) catch false) then $x else . end) = 9', '{"a":9,"b":2}'
+
 
 def streams():
     pair = 'def f($a;$b): [$a,$b]; '
@@ -201,7 +281,7 @@ def check(ref, app, report):
             rows.append(dict(group=group, args=args, exact=a == b, codes=[a[0], b[0]],
                              stdout=[r[1].hex() for r in (a, b)],
                              stderr=[r[2].decode() for r in (a, b)]))
-    for group, size in (('lexical', 48), ('patterns', 88), ('streams', 88)):
+    for group, size in (('lexical', 48), ('patterns', 266), ('streams', 88)):
         results = [r for r in rows if r['group'] == group]
         if len(results) != size or len({tuple(r['args']) for r in results}) != size:
             raise ValueError(('incomplete parameter checks', group))

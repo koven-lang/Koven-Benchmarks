@@ -67,7 +67,7 @@ fun put(inout keys: MutableList<String>, inout items: MutableList<Int>, own name
 }
 
 class Pool(var values: MutableList<Json>, var bindings: MutableList<Binding>,
-           var error: Int, var depth: Int, var steps: Int, var special: Int,
+           var error: Int, var untraced: Int, var depth: Int, var steps: Int, var special: Int,
            var data: MutableList<Int>, var cursor: Int, var home: String?,
            var locale: Int, var colors: Array<String>, var context: Context) {
     borrow fun kind(i: Int): Int = this.values[i].kind
@@ -148,7 +148,7 @@ fun pool(darwin: Boolean): Pool {
     values.add(primitive(0,"null",0.0))
     values.add(primitive(1,"false",0.0))
     values.add(primitive(2,"true",1.0))
-    return Pool(values,mutableListOf(),-1,0,0,-1,empty(),0,null,-1,arrayOf<String>(),environment(darwin))
+    return Pool(values,mutableListOf(),-1,-1,0,0,-1,empty(),0,null,-1,arrayOf<String>(),environment(darwin))
 }
 
 fun typeName(kind: Int): String {

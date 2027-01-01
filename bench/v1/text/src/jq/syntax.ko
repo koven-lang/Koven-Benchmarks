@@ -135,7 +135,8 @@ fun callArgs(inout p: Parser): MutableList<Int> {
 fun field(inout p: Parser, base: Int): Int {
     val name = p.take()
     val key = p.atom("str",name)
-    return p.add("index","",base,key,-1)
+    val mode = if (p.eat("?")) "?" else ""
+    return p.add("index",mode,base,key,-1)
 }
 
 fun objectNode(inout p: Parser): Int {

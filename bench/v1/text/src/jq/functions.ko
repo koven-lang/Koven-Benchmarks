@@ -6,7 +6,7 @@ fun signature(name: String, count: Int): String = name+"/"+count.toString()
 // A key can yield more than once. Keep the remaining fields linked by
 // index so each result resumes the same suffix with its own bindings.
 value class PatternPart(val id: Int, val value: Int, val key: Int, val rest: Int,
-                        val array: Boolean, val detached: Boolean)
+                        val array: Boolean, val prefix: Int, val expected: Int)
 
 fun bindBody(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, next: Int,
              pos: Int, inout out: Emission): Unit {
@@ -22,17 +22,18 @@ fun bindBody(t: MutableList<Node>, id: Int, inout p: Pool, value: Int, next: Int
         pattern = argAt(t,id,pos)
         if (pos+1 < arity(t,id)) out.work.add(Task.Alternative(id,value,next,pos+1))
     }
-    // A path may bind an arbitrary value, but its first index must
-    // address the current dot. Wait for an actual key before failing.
-    val detached = target.node == -4 && out.traces[target.source].x != value
-    matchPattern(t,&p,PatternPart(pattern,value,-1,-1,false,detached),scope,next,alternative,&out)
+    // Pattern indices also advance a path. Save both the location and
+    // its value so a suspended key or a retry starts at its own cursor.
+    val prefix = if (target.node == -4) out.traces[target.source].prefix else -1
+    val expected = if (target.node == -4) out.traces[target.source].expected else -1
+    matchPattern(t,&p,PatternPart(pattern,value,-1,-1,false,prefix,expected),scope,next,alternative,&out)
 }
 
 // jq implements first, limit and nth with a break. A ?// between the
 // producer and that consumer catches the break like any other exception.
 // The bound has already been reached, so the next output stops it again.
 fun retryPattern(t: MutableList<Node>, inout p: Pool, inout out: Emission): Boolean {
-    if (out.rejected) return false
+    if (out.rejected || (p.error >= 0 && p.error == p.untraced)) return false
     if (out.stopped >= 0) {
         val r = out.pending[out.stopped]
         if (r.node < 0 || kindAt(t,r.node) != "call") return false
@@ -53,6 +54,8 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
     val outer = out.pending[next].env
     var scope = env
     var step = part
+    var prefix = part.prefix
+    var expected = part.expected
     if (part.rest >= 0 || kindAt(t,part.id) != "var") out.work.add(Task.EndPattern(out.patterns.size))
     while (true) {
         val id = step.id
@@ -65,7 +68,7 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
             if (alternative || scope == outer || p.lookup(scope,name) <= outer)
                 scope = p.bind(scope,name,step.value,-1,-1)
             if (kind == "alias") {
-                step = PatternPart(right(t,id),step.value,-1,rest,false,step.detached)
+                step = PatternPart(right(t,id),step.value,-1,rest,false,prefix,expected)
                 continue
             }
         } else if (kind == "array") {
@@ -79,7 +82,7 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
                     stack.add(right(t,child))
                     stack.add(left(t,child))
                 } else {
-                    out.patterns.add(PatternPart(child,step.value,pos,rest,true,step.detached))
+                    out.patterns.add(PatternPart(child,step.value,pos,rest,true,-1,-1))
                     rest = out.patterns.size-1
                     pos = pos+1
                 }
@@ -88,7 +91,7 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
             var i = arity(t,id)
             while (i > 0) {
                 i = i-2
-                out.patterns.add(PatternPart(argAt(t,id,i+1),step.value,argAt(t,id,i),rest,false,step.detached))
+                out.patterns.add(PatternPart(argAt(t,id,i+1),step.value,argAt(t,id,i),rest,false,-1,-1))
                 rest = out.patterns.size-1
             }
         } else syntaxError("Invalid destructuring pattern")
@@ -96,12 +99,20 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
         step = out.patterns[rest]
         if (step.array) {
             val key = p.int(step.key)
-            val value = patternIndex(&p,step,key)
+            val value = patternIndex(&p,step.value,key,expected)
             if (value < 0) return
-            step = PatternPart(step.id,value,-1,step.rest,false,false)
+            if (prefix >= 0) {
+                prefix = plusPath(&p,prefix,key)
+                expected = value
+            }
+            step = PatternPart(step.id,value,-1,step.rest,false,prefix,expected)
         } else {
             val at = out.pending.size
-            receive(&out,Receiver(-9,scope,rest,next,alternative))
+            // A sibling may have advanced the cursor since this field
+            // was queued. Leave the queued suffix immutable for retries.
+            val field = out.patterns.size
+            out.patterns.add(PatternPart(step.id,step.value,step.key,step.rest,false,prefix,expected))
+            receive(&out,Receiver(-9,scope,field,next,alternative))
             schedule(&out,step.key,step.value,if (alternative) scope else outer,at)
             return
         }
@@ -110,7 +121,7 @@ fun matchPattern(t: MutableList<Node>, inout p: Pool, part: PatternPart, env: In
     val target = out.pending[next]
     if (target.node == -4) {
         val path = out.traces[target.source]
-        out.work.add(Task.TracePath(Trace(t[path.id].c,path.x,scope,path.prefix,path.near),target.next))
+        out.work.add(Task.TracePath(Trace(t[path.id].c,path.x,scope,prefix,path.near,expected),target.next))
     } else if (kindAt(t,target.node) == "bind") {
         schedule(&out,t[target.node].c,target.source,scope,target.next)
     } else {

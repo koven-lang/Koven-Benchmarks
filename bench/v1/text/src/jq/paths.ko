@@ -138,34 +138,133 @@ fun children(inout p: Pool, x: Int, prefix: Int, deep: Boolean, inout out: Mutab
     }
 }
 
-fun patternIndex(inout p: Pool, part: PatternPart, key: Int): Int {
-    if (!part.detached) return index(&p,part.value,key)
-    return p.fail("Invalid path expression near attempt to access element "+json(p,key)+" of "+json(p,part.value))
+fun invalidIndex(inout p: Pool, value: Int, key: Int): Int =
+    p.fail("Invalid path expression near attempt to access element "+shortJson(p,key,14)+" of "+shortJson(p,value,29))
+
+fun patternIndex(inout p: Pool, value: Int, key: Int, expected: Int): Int {
+    if (expected >= 0 && value != expected) return invalidIndex(&p,value,key)
+    return index(&p,value,key)
 }
 
-fun invalidPath(inout p: Pool, x: Int, next: Int, t: MutableList<Node>): MutableList<Int> {
-    val s = json(p,x)
-    if (next >= 0 && kindAt(t,next) == "each") return one(p.fail("Invalid path expression near attempt to iterate through "+s))
-    if (next >= 0 && kindAt(t,next) == "index") {
-        val key = right(t,next)
+fun invalidPath(inout p: Pool, x: Int, near: Int, t: MutableList<Node>, next: Int, out: Emission): Int {
+    val s = shortJson(p,x,29)
+    if (near >= 0 && kindAt(t,near) == "each") return p.fail("Invalid path expression near attempt to iterate through "+s)
+    if (near >= 0 && kindAt(t,near) == "index") {
+        if (next >= 0 && out.pending[next].node == -4 && out.pending[next].secondOperand)
+            return invalidIndex(&p,x,out.pending[next].env)
+        val key = right(t,near)
         val name = nameAt(t,key)
         val repr = if (kindAt(t,key) == "str") quote(name,false) else name.clone()
-        return one(p.fail("Invalid path expression near attempt to access element "+repr+" of "+s))
+        return p.fail("Invalid path expression near attempt to access element "+repr+" of "+s)
     }
-    return one(p.fail("Invalid path expression with result "+s))
+    return p.fail("Invalid path expression with result "+s)
 }
 
 // A path traverses the same producer stack as values, but keeps the
 // location instead of evaluating the body and losing its provenance.
-value class Trace(val id: Int, val x: Int, val env: Int, val prefix: Int, val near: Int)
+value class Trace(val id: Int, val x: Int, val env: Int, val prefix: Int, val near: Int, val expected: Int)
 
 fun tracePath(t: MutableList<Node>, id: Int, inout p: Pool, x: Int, env: Int, prefix: Int, near: Int): MutableList<Int> {
     var paths = emission(false)
-    paths.work.add(Task.TracePath(Trace(id,x,env,prefix,near),-1))
+    receive(&paths,Receiver(-12,0,0,-1,false))
+    paths.work.add(Task.TracePath(Trace(id,x,env,prefix,near,x),0))
     resume(t,&p,&paths)
     var result = empty()
     append(&result,paths.values)
     return result
+}
+
+// The input already accounts for the prefix on entry.
+fun pathSuffix(inout p: Pool, step: Trace, path: Int): Int {
+    var base = step.expected
+    var i = p.size(step.prefix)
+    while (i < p.size(path)) {
+        val key = p.at(path,i)
+        base = index(&p,base,key)
+        if (base < 0) return -1
+        i = i+1
+    }
+    return base
+}
+
+// Loop predicates return ordinary booleans. Updates must trace the next
+// location, even when a downstream filter ignores the current iteration.
+fun loopPath(t: MutableList<Node>, step: Trace, next: Int, test: Boolean, inout out: Emission): Unit {
+    val at = out.pending.size
+    val frame = out.traces.size
+    receive(&out,Receiver(-13,step.env,frame,next,test))
+    out.traces.add(step)
+    val name = nameAt(t,step.id)
+    if (test) schedule(&out,argAt(t,step.id,if (name == "recurse") 1 else 0),step.x,step.env,at)
+    else {
+        val update = argAt(t,step.id,if (name == "recurse") 0 else 1)
+        out.work.add(Task.TracePath(Trace(update,step.x,step.env,step.prefix,step.near,step.expected),at))
+    }
+}
+
+fun nextLoopPath(t: MutableList<Node>, step: Trace, next: Int, inout out: Emission): Unit {
+    if (nameAt(t,step.id) == "recurse") {
+        if (arity(t,step.id) == 1 && step.x == 0) return
+        if (arity(t,step.id) == 2) {
+            loopPath(t,step,next,true,&out)
+            return
+        }
+    }
+    out.work.add(Task.TracePath(step,next))
+}
+
+fun loopTest(t: MutableList<Node>, step: Trace, next: Int, ok: Boolean, inout out: Emission): Unit {
+    if (ok != (nameAt(t,step.id) == "until")) loopPath(t,step,next,false,&out)
+    if (ok) out.work.add(Task.TracePath(Trace(0,step.x,step.env,step.prefix,step.near,step.expected),next))
+}
+
+// A pipe can restore the selected value before its next index. Check
+// identity at an access or at the end of the path, not between filters.
+fun pathResult(t: MutableList<Node>, inout p: Pool, step: Trace, v: Int, next: Int, inout out: Emission): Unit {
+    if (v < 0) return
+    if (next >= 0 && out.pending[next].node == -13) {
+        val r = out.pending[next]
+        val loop = out.traces[r.source]
+        nextLoopPath(t,Trace(loop.id,v,loop.env,step.prefix,loop.near,step.expected),r.next,&out)
+        return
+    }
+    if (next >= 0 && out.pending[next].node >= 0) {
+        val r = out.pending[next]
+        val name = nameAt(t,r.node)
+        if (kindAt(t,r.node) == "call" && (name == "first" || name == "limit" || name == "nth")) {
+            if (r.source == 1) out.work.add(Task.Stop(next))
+            else out.pending[next] = Receiver(r.node,r.env,r.source-1,r.next,false)
+            if (r.source == 1 || name != "nth")
+                out.work.add(Task.TracePath(Trace(0,v,step.env,step.prefix,step.near,step.expected),r.next))
+            return
+        }
+    }
+    if (next >= 0 && out.pending[next].node == -11) {
+        val r = out.pending[next]
+        if (r.secondOperand) out.pending[next] = Receiver(-11,v,r.source,r.next,true)
+        else if (truth(v)) {
+            out.pending[next] = Receiver(-11,1,r.source,r.next,false)
+            out.work.add(Task.TracePath(Trace(0,v,step.env,step.prefix,step.near,step.expected),r.next))
+        }
+        return
+    }
+    if (next >= 0 && out.pending[next].node == -4) {
+        val r = out.pending[next]
+        val outer = out.traces[r.source]
+        if (kindAt(t,outer.id) == "op" && nameAt(t,outer.id) == "|") {
+            var full = p.list(outer.prefix)
+            append(&full,p.list(step.prefix))
+            val prefix = p.array(full)
+            out.work.add(Task.Cross(next))
+            out.work.add(Task.TracePath(Trace(right(t,outer.id),v,outer.env,prefix,outer.near,step.expected),r.next))
+            return
+        }
+    }
+    if (v == step.expected) out.work.add(Task.Value(step.prefix,next))
+    else {
+        val error = invalidPath(&p,v,step.near,t,next,out)
+        out.failed = next
+    }
 }
 
 fun traceNode(t: MutableList<Node>, inout p: Pool, step: Trace, next: Int, inout out: Emission): Unit {
@@ -178,7 +277,18 @@ fun traceNode(t: MutableList<Node>, inout p: Pool, step: Trace, next: Int, inout
     val name = nameAt(t,id)
     val at = out.pending.size
     if (k == "id") {
-        out.work.add(Task.Value(prefix,next))
+        pathResult(t,&p,step,x,next,&out)
+        return
+    }
+    if (k == "label") {
+        val label = p.bind(env,"*"+name,-1,-1,-1)
+        out.work.add(Task.Label(label))
+        out.work.add(Task.TracePath(Trace(left(t,id),x,label,prefix,near,step.expected),next))
+        return
+    }
+    if (k == "def") {
+        val local = p.bind(env,signature(name,arity(t,id)),-1,id,env)
+        out.work.add(Task.TracePath(Trace(right(t,id),x,local,prefix,near,step.expected),next))
         return
     }
     if (k == "call") {
@@ -186,24 +296,55 @@ fun traceNode(t: MutableList<Node>, inout p: Pool, step: Trace, next: Int, inout
         if (slot >= 0 && p.value(slot) == -3) slot = p.closure(slot)
         if (slot >= 0) {
             if (p.value(slot) == -2) {
-                out.work.add(Task.TracePath(Trace(p.function(slot),x,p.closure(slot),prefix,near),next))
+                out.work.add(Task.TracePath(Trace(p.function(slot),x,p.closure(slot),prefix,near,step.expected),next))
             } else {
-                receive(&out,Receiver(-3,near,prefix,next,false))
+                val frame = out.traces.size
+                receive(&out,Receiver(-3,env,frame,next,false))
+                out.traces.add(step)
                 schedule(&out,id,x,env,at)
             }
             return
         }
-        if (name == "first" || name == "last") {
+        if (name == "repeat" && arity(t,id) == 1) {
+            out.work.add(Task.TracePath(step,next))
+            out.work.add(Task.TracePath(Trace(argAt(t,id,0),x,env,prefix,near,step.expected),next))
+            return
+        }
+        if (looping(name) && arity(t,id) > 0) {
+            if (name == "recurse") loopTest(t,step,next,true,&out)
+            else loopPath(t,step,next,true,&out)
+            return
+        }
+        if (name == "last" && arity(t,id) == 1) {
+            // last(g) reduces values. Only the value of the final result
+            // survives, not the path that produced it.
+            val frame = out.traces.size
+            receive(&out,Receiver(-11,0,frame,next,true))
+            out.traces.add(step)
+            out.work.add(Task.TracePath(Trace(argAt(t,id,0),x,env,prefix,near,step.expected),at))
+            return
+        }
+        if (name == "first" || (name == "last" && arity(t,id) == 0)) {
             if (arity(t,id) == 1) {
-                receive(&out,Receiver(id,env,if (name == "first") 1 else -1,next,false))
-                out.work.add(Task.TracePath(Trace(argAt(t,id,0),x,env,prefix,near),at))
+                receive(&out,Receiver(id,env,1,next,false))
+                out.work.add(Task.TracePath(Trace(argAt(t,id,0),x,env,prefix,near,step.expected),at))
             } else {
                 val key = p.int(if (name == "first") 0 else -1)
-                out.work.add(Task.Value(plusPath(&p,prefix,key),next))
+                if (x != step.expected) {
+                    val error = invalidIndex(&p,x,key)
+                } else if (index(&p,x,key) >= 0) out.work.add(Task.Value(plusPath(&p,prefix,key),next))
             }
             return
         }
         if (name == ".." || (name == "recurse" && arity(t,id) == 0)) {
+            if (x != step.expected) {
+                // The seed is observable before any attempt to descend.
+                // A bounded consumer may never request the first child.
+                val error = p.fail("Invalid path expression near attempt to iterate through "+shortJson(p,x,29))
+                deferError(&p,&out)
+                out.work.add(Task.TracePath(Trace(0,x,env,prefix,near,step.expected),next))
+                return
+            }
             var paths = one(prefix)
             children(&p,x,prefix,true,&paths)
             emitValues(paths,next,&out)
@@ -211,83 +352,127 @@ fun traceNode(t: MutableList<Node>, inout p: Pool, step: Trace, next: Int, inout
         }
     }
     if (k == "op" && name == ",") {
-        out.work.add(Task.TracePath(Trace(right(t,id),x,env,prefix,near),next))
-        out.work.add(Task.TracePath(Trace(left(t,id),x,env,prefix,near),next))
+        out.work.add(Task.TracePath(Trace(right(t,id),x,env,prefix,near,step.expected),next))
+        out.work.add(Task.TracePath(Trace(left(t,id),x,env,prefix,near,step.expected),next))
+        return
+    }
+    if (k == "op" && name == "//") {
+        val frame = out.traces.size
+        receive(&out,Receiver(-11,0,frame,next,false))
+        out.traces.add(step)
+        out.work.add(Task.TracePath(Trace(left(t,id),x,env,prefix,near,step.expected),at))
         return
     }
     if (k == "try") {
-        out.work.add(Task.Catch(-1,env,next))
-        out.work.add(Task.TracePath(Trace(left(t,id),x,env,prefix,near),next))
+        out.work.add(Task.CatchPath(step,next))
+        out.work.add(Task.TracePath(Trace(left(t,id),x,env,prefix,near,step.expected),next))
         return
     }
-    if (k == "bind" || k == "each" || k == "index" || (k == "op" && name == "|") ||
-        (k == "call" && (name == "select" || name == "getpath") && arity(t,id) == 1)) {
+    if (k == "if" || k == "bind" || k == "each" || k == "index" || (k == "op" && name == "|") ||
+        (k == "call" && (name == "limit" || name == "nth") && arity(t,id) == 2) ||
+        (k == "call" && (name == "select" || name == "getpath" || name == "nth") && arity(t,id) == 1)) {
         val frame = out.traces.size
         receive(&out,Receiver(-4,env,frame,next,false))
         out.traces.add(step)
-        if (k == "bind") schedule(&out,left(t,id),x,env,at)
+        if (k == "bind" || k == "if") schedule(&out,left(t,id),x,env,at)
         else if (k == "call") schedule(&out,argAt(t,id,0),x,env,at)
         else if (k == "index") schedule(&out,right(t,id),x,env,at)
         else {
             val start = p.array(empty())
             val target = if (k == "each") id else right(t,id)
-            out.work.add(Task.TracePath(Trace(left(t,id),x,env,start,target),at))
+            out.work.add(Task.TracePath(Trace(left(t,id),x,env,start,target,step.expected),at))
         }
         return
     }
-    // A non-path is invalid at its first result, before any later reads.
-    val v = first(take(t,id,&p,x,env,1))
-    if (v >= 0) {
-        val error = invalidPath(&p,v,near,t)
+    // Allow plain values only when evaluation preserves the path.
+    // An untraced field read inside a compound filter must never
+    // authorize an update to an ancestor by returning the same value.
+    val plain = k == "var" || scalarLiteral(k) || k == "object" ||
+        (k == "array" && left(t,id) >= 0 && (kindAt(t,left(t,id)) == "var" || kindAt(t,left(t,id)) == "id")) ||
+        (k == "negative" && scalarLiteral(kindAt(t,left(t,id)))) ||
+        (k == "op" && (name == "=" || precedence(name) >= 8)) ||
+        (k == "call" && name == "del" && arity(t,id) == 1) ||
+        (k == "call" && arity(t,id) == 0 && (name == "input" || name == "inputs" ||
+            name == "values" || name == "not" || name == "length" || name == "type" ||
+            name == "keys" || name == "keys_unsorted" || name == "to_entries" || name == "objects" || name == "tostring"))
+    if (!plain) {
+        val v = first(take(t,id,&p,x,env,1))
+        if (v >= 0) {
+            val error = invalidPath(&p,v,near,t,next,out)
+            // This is a limitation of the tracer. A ?// retry must not
+            // reinterpret a missing location as a valid parent update.
+            // The error can escape a nested emission (for example del).
+            // Keep its immutable value id with the shared pool.
+            p.untraced = p.error
+        }
+        return
     }
+    // Resume after every valid result. An invalid one stops the producer
+    // before it can consume the next input.
+    val frame = out.traces.size
+    receive(&out,Receiver(-10,env,frame,next,false))
+    out.traces.add(step)
+    schedule(&out,id,x,env,at)
 }
 
 fun acceptPath(t: MutableList<Node>, inout p: Pool, r: Receiver, v: Int, next: Int, inout out: Emission): Unit {
     val step = out.traces[r.source]
     val id = step.id
     val k = kindAt(t,id)
-    if (k == "bind") {
+    if (k == "if") {
+        val body = if (truth(v)) right(t,id) else t[id].c
+        out.work.add(Task.TracePath(Trace(body,step.x,step.env,step.prefix,step.near,step.expected),r.next))
+    } else if (k == "bind") {
         bindBody(t,right(t,id),&p,v,next,0,&out)
     } else if (k == "index") {
         if (r.secondOperand) {
             val optional = nameAt(t,id) == "?"
-            // A pre-bound null key is invalid even for a missing base.
-            if (optional || r.env == 0) {
-                // The current dot already includes the path prefix.
-                var base = step.x
-                var i = p.size(step.prefix)
-                while (i < p.size(v)) {
-                    val key = p.at(v,i)
-                    base = index(&p,base,key)
-                    if (base < 0) return
-                    i = i+1
-                }
-                if (index(&p,base,r.env) < 0) {
-                    if (optional) p.error = -1
-                    return
-                }
+            // Validate the actual target before publishing the location.
+            // An alternative binding may need to retry on a type error.
+            val base = pathSuffix(&p,step,v)
+            if (base < 0) return
+            if (index(&p,base,r.env) < 0) {
+                if (optional) p.error = -1
+                return
             }
             out.work.add(Task.Value(plusPath(&p,v,r.env),r.next))
         } else {
             val at = out.pending.size
             receive(&out,Receiver(-4,v,r.source,r.next,true))
-            out.work.add(Task.TracePath(Trace(left(t,id),step.x,step.env,step.prefix,id),at))
+            out.work.add(Task.TracePath(Trace(left(t,id),step.x,step.env,step.prefix,id,step.expected),at))
         }
+    } else if (k == "call" && arity(t,id) == 2) {
+        val count = streamCount(&p,v,nameAt(t,id))
+        if (count < 0) {
+            out.work.add(Task.TracePath(Trace(argAt(t,id,1),step.x,step.env,step.prefix,step.near,step.expected),r.next))
+        } else if (count > 0) {
+            val at = out.pending.size
+            receive(&out,Receiver(id,step.env,count,r.next,false))
+            out.work.add(Task.TracePath(Trace(argAt(t,id,1),step.x,step.env,step.prefix,step.near,step.expected),at))
+        }
+    } else if (k == "call" && nameAt(t,id) == "nth") {
+        if (patternIndex(&p,step.x,v,step.expected) >= 0)
+            out.work.add(Task.Value(plusPath(&p,step.prefix,v),r.next))
     } else if (k == "call" && nameAt(t,id) == "select") {
-        if (truth(v)) out.work.add(Task.Value(step.prefix,r.next))
+        if (truth(v)) pathResult(t,&p,step,step.x,r.next,&out)
+    } else if (k == "call" && step.x != step.expected) {
+        val item = getPath(&p,step.x,v)
+        pathResult(t,&p,step,item,r.next,&out)
     } else {
         var full = p.list(step.prefix)
         append(&full,p.list(v))
         val base = p.array(full)
-        if (k == "call") out.work.add(Task.Value(base,r.next))
+        if (k == "call") {
+            if (getPath(&p,step.x,v) >= 0) out.work.add(Task.Value(base,r.next))
+        }
         else {
-            val value = getPath(&p,step.x,v)
+            val value = getPath(&p,step.expected,v)
             if (value < 0) return
             if (k == "each") {
                 var paths = empty()
                 children(&p,value,base,false,&paths)
                 emitValues(paths,r.next,&out)
-            } else out.work.add(Task.TracePath(Trace(right(t,id),value,step.env,base,step.near),r.next))
+            } else out.work.add(Task.TracePath(Trace(right(t,id),value,step.env,base,step.near,value),r.next))
         }
     }
 }
@@ -333,7 +518,7 @@ fun assign(t: MutableList<Node>, inout p: Pool, next: Int, r: Receiver, v: Int, 
         val at = out.pending.size
         receive(&out,Receiver(r.node,v,r.source,r.next,true))
         val prefix = p.array(empty())
-        out.work.add(Task.TracePath(Trace(left(t,r.node),r.source,r.env,prefix,-1),at))
+        out.work.add(Task.TracePath(Trace(left(t,r.node),r.source,r.env,prefix,-1,r.source),at))
         return
     }
     val op = nameAt(t,r.node)
