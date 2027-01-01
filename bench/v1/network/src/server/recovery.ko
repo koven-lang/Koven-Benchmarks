@@ -178,6 +178,7 @@ fun restore(inout q: Queue, args: Array<String>): Unit {
     var i = 0
     while (i < q.tickets.size) {
         val t = q.tickets[i]
+        if (t.state == 2) q.arm(i,t.until)
         if (t.state == 3) q.tickets[i] = transition(t,3,-1,t.until,t.priority,t.delay,"bury")
         i = i+1
     }

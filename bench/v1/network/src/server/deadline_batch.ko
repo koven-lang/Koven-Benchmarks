@@ -1,0 +1,80 @@
+package server
+import koven.system.exitProcess
+
+// Check the protocol state at the deadline itself, using synthetic ticks.
+// Deadlines invalidated by a release, kick, touch or disconnect cannot
+// change a later reservation, even when the id and deadline match.
+fun checkTimers(): Unit {
+    var q = queue(0L,false)
+    val a = q.insert(0,0L,0L,1L,emptyBytes())
+    val b = q.insert(0,2L,120L,10L,emptyBytes())
+    val c = q.insert(0,3L,120L,10L,emptyBytes())
+    if (a != 1 || b != 2 || c != 3) exitProcess(2)
+    val start = q.now()
+    val due = q.tickets[1].until
+    if (!q.kick(2) || !q.reserve(2,9,due)) exitProcess(3)
+    if (!q.reserve(0,7,start)) exitProcess(4)
+    q.expire(start+999L)
+    if (q.tickets[0].state != 1) exitProcess(5)
+    q.expire(start+1000L)
+    if (q.tickets[0].state != 0 || q.tickets[0].expiries != 1) exitProcess(6)
+    q.expire(due-1L)
+    if (q.tickets[1].state != 2) exitProcess(7)
+    q.expire(due)
+    if (q.tickets[1].state != 0 || q.tickets[1].expiries != 0 || q.tickets[2].state != 1) exitProcess(8)
+    if (!q.reserve(1,9,due)) exitProcess(9)
+    q.disconnect(9)
+    q.expire(due+10000L)
+    if (q.tickets[1].expiries != 0 || q.tickets[2].expiries != 0) exitProcess(10)
+    if (!q.reserve(0,12,0L)) exitProcess(11)
+    var i = 0
+    while (i < 4096) {
+        if (q.change(0,"touch",12,0L,0L) != "TOUCHED") exitProcess(12)
+        i = i+1
+    }
+    val last = q.tickets[0].until
+    q.expire(last-1L)
+    if (q.tickets[0].state != 1) exitProcess(13)
+    q.expire(last)
+    if (q.tickets[0].expiries != 2) exitProcess(14)
+    if (!q.reserve(1,9,last) || !q.reserve(2,9,last)) exitProcess(15)
+    if (q.change(1,"release",9,1L,120L) != "RELEASED") exitProcess(16)
+    if (q.change(2,"delete",9,0L,0L) != "DELETED") exitProcess(17)
+    val after = q.tickets[1].until
+    q.expire(after-1L)
+    if (q.tickets[1].state != 2) exitProcess(18)
+    q.expire(after)
+    if (q.tickets[1].state != 0 || q.tickets[1].expiries != 0 || q.present(2)) exitProcess(19)
+}
+
+public fun deadlineBatch(args: Array<String>): Unit {
+    if (args.size == 0) {
+        checkTimers()
+        println("deadlines ok")
+        return
+    }
+    var q = queue(0L,false)
+    val n = if (args[0] == "small") 64 else 8192
+    val none = args[0] == "ready"
+    val spread = args[0] == "spread"
+    var i = 0
+    while (i < n) {
+        if (q.insert(0,1L,0L,1L,emptyBytes()) != i+1) exitProcess(20)
+        if (!none && !q.reserve(i,9,if (spread) i.toLong() else 0L)) exitProcess(21)
+        i = i+1
+    }
+    i = 0
+    var sum = 0
+    while (i < n) {
+        q.expire(if (spread) 1000L+i.toLong() else 500L)
+        sum = sum+q.tickets[i].expiries
+        i = i+1
+    }
+    q.expire(100000L)
+    var count = 0
+    for (t in q.tickets) {
+        if (t.state != 0) exitProcess(22)
+        count = count+t.expiries
+    }
+    println("${n} ${sum} ${count}")
+}

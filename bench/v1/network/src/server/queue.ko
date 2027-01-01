@@ -1,5 +1,8 @@
 package server
 import koven.net.*
+import koven.collections.Cmp
+import koven.collections.PriorityQueue
+import koven.collections.priorityQueue
 import koven.text.*
 import koven.time.*
 import koven.system.exitProcess
@@ -29,7 +32,13 @@ fun transition(t: Ticket, state: Int, owner: Int, at: Long, priority: Long, dela
         t.kicks+(if (event == "kick") 1 else 0))
 }
 
-class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
+value class Alarm(val at: Long, val id: Int)
+object Earlier : Cmp<Alarm> {
+    override borrow fun compare(a: Alarm, b: Alarm): Int =
+        if (a.at < b.at) -1 else if (a.at > b.at) 1 else a.id-b.id
+}
+
+class Queue(var alarms: PriorityQueue<Alarm, Earlier>, val limit: Long, val drain: Boolean, val start: TimeMark,
             var jobs: MutableList<Job>, var tickets: MutableList<Ticket>,
             var names: MutableList<String>, var tubes: MutableList<Tube>, var sequence: Long,
             val commands: Array<String>, var calls: Array<Int>, var connections: Int, var waiters: Int, var accepted: Int, var log: Journal) {
@@ -94,6 +103,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         this.count(tube,0,0,0,1,0)
         this.jobs.add(job)
         this.tickets.add(ticket)
+        if (state == 2) this.arm(this.jobs.size-1,ticket.until)
         return this.jobs.size
     }
 
@@ -108,15 +118,32 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         return this.log.append(encoded,if (t.state == 4) -1 else 0)
     }
 
+    inout fun arm(i: Int, due: Long): Unit {
+        // Job ids are never reused. Renewals can leave a stale alarm,
+        // so compact after at least one table's worth of extra updates.
+        if (this.alarms.size() > 256 && this.alarms.size()/2 >= this.tickets.size) {
+            var pending = priorityQueue<Alarm, Earlier>(Earlier)
+            var j = 0
+            for (t in this.tickets) {
+                if (t.state == 1 || t.state == 2) pending.push(Alarm(t.until,j))
+                j = j+1
+            }
+            this.alarms = pending
+        } else this.alarms.push(Alarm(due,i))
+    }
+
     inout fun expire(now: Long): Unit {
-        var i = 0
-        while (i < this.tickets.size) {
+        while (true) {
+            var due = 0L
+            val found = this.alarms.withTop { a -> due = a.at }
+            if (!found || due > now) return
+            val item = this.alarms.pop() ?: return
+            val i = item.id
             val t = this.tickets[i]
-            if ((t.state == 1 || t.state == 2) && t.until <= now) {
+            if (t.until == due && (t.state == 1 || t.state == 2)) {
                 val reason = if (t.state == 1) "timeout" else "ready"
                 this.tickets[i] = transition(t,0,-1,0L,t.priority,t.delay,reason)
             }
-            i = i+1
         }
     }
 
@@ -174,6 +201,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         if (t.state == 1) return false
         val until = now+this.jobs[i].ttr*1000L
         this.tickets[i] = transition(t,1,owner,until,t.priority,t.delay,"reserve")
+        this.arm(i,until)
         return true
     }
 
@@ -207,6 +235,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         if (cmd == "touch") {
             val until = now+this.jobs[i].ttr*1000L
             this.tickets[i] = transition(t,1,owner,until,t.priority,t.delay,"touch")
+            this.arm(i,until)
             return "TOUCHED"
         }
         if (cmd == "release") {
@@ -214,6 +243,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
             val next = transition(t,state,-1,now+delay*1000L,priority,delay,"release")
             if (delay > 0L && !this.updateLog(i,next)) return "OUT_OF_MEMORY"
             this.tickets[i] = next
+            if (state == 2) this.arm(i,next.until)
             return "RELEASED"
         }
         this.sequence = this.sequence+1L
@@ -227,7 +257,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
 fun queue(limit: Long, drain: Boolean): Queue {
     val commands = commandNames()
     val calls = Array<Int>(commands.size) { i -> 0 }
-    var q = Queue(limit,drain,markNow(),mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf(),0L,commands,calls,0,0,0,disabledLog())
+    var q = Queue(priorityQueue<Alarm, Earlier>(Earlier),limit,drain,markNow(),mutableListOf(),mutableListOf(),mutableListOf(),mutableListOf(),0L,commands,calls,0,0,0,disabledLog())
     val name = q.ensure("default")
     return q
 }
