@@ -135,10 +135,15 @@ def terminal(argv, root, actions, *, deadline=12, busy=False, prepared=False):
                             os.kill(app.pid,signal.SIGWINCH)
                         elif keys:
                             last_input = time.perf_counter_ns()
-                            if prepared:
-                                keys = b"K "+keys.hex().encode()+b"\n"
-                            if os.write(master,keys) != len(keys):
-                                raise ValueError("incomplete PTY input")
+                            for i, packet in enumerate(keys if isinstance(keys, list) else [keys]):
+                                if i:
+                                    # Let the upstream 50 ms ESC timeout expire between packets.
+                                    time.sleep(.15)
+                                    last_input = time.perf_counter_ns()
+                                if prepared:
+                                    packet = b"K "+packet.hex().encode()+b"\n"
+                                if os.write(master,packet) != len(packet):
+                                    raise ValueError("incomplete PTY input")
                         step += 1
                     pid,code,usage = os.wait4(app.pid,os.WNOHANG)
                     if pid:
