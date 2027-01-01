@@ -101,8 +101,7 @@ fun lookup(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String>,
         depth = depth+1
     }
     val tree = walk(a,db,p,&used)
-    borrow val rows = tree.rows
-    for (e in rows) {
+    for (e in tree.rows) {
         if (cmd == "buckets" && !e.bucket) continue
         emit(a,e.k,e.kn,mode,&raw)
     }

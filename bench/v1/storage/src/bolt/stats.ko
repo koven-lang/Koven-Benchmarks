@@ -73,10 +73,9 @@ fun traverse(a: Array<UByte>, db: Catalog, p: Page, inout used: Array<Int>, inou
     val depth = if (level == 0) 0 else level+t.height-1
     if (level > 0) stats.include(t)
     if (depth > stats.levels) stats.levels = depth
-    borrow val rows = t.rows
     if (json) {
         var keys = 0
-        for (e in rows) {
+        for (e in t.rows) {
             if (!e.bucket) keys = keys+1
         }
         println(indent+"{")
@@ -84,7 +83,7 @@ fun traverse(a: Array<UByte>, db: Catalog, p: Page, inout used: Array<Int>, inou
         put(indent+"    \"keyN\": ${keys}")
     }
     var first = true
-    for (e in rows) {
+    for (e in t.rows) {
         if (!e.bucket) continue
         if (level == 0) {
             if (prefix != "" && !bucketPrefix(a,e,prefix)) continue

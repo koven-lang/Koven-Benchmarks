@@ -114,7 +114,8 @@ fun required(m: MutableMap<String,String>, key: String): String {
 
 fun optNumber(m: MutableMap<String,String>, key: String, fallback: Int): Int {
     if (!m.contains(key)) return fallback
-    return number(required(m,key))
+    borrow val raw = m.requireValue(key)
+    return number(raw)
 }
 
 fun parseEdit(args: Array<String>, start: Int, cmd: String, inout pos: MutableList<String>): MutableMap<String,String> {
