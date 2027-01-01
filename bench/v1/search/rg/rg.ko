@@ -227,6 +227,17 @@ fun output(s: String): Unit {
 
 class Outcome(val found: Boolean, val lines: Int, val total: Int, val bytes: Int, val printed: Long)
 
+// A single printer uses the configured terminator before a file's first
+// line. Parallel output joins whole buffers (even binary notices) with LF.
+fun fileSeparator(o: Config, context: Boolean, binaryOnly: Boolean): Unit {
+    val heading = o.has("heading")
+    if (!heading && (!context || o.has("no-context-separator"))) return
+    val serial = o.num("threads",0) == 1 || o.has("sorted-output")
+    if (serial && binaryOnly) return
+    val gap = if (heading) "" else separator(o.get("context-separator","--"))
+    output(gap + (if (serial) terminator(o) else "\n"))
+}
+
 fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Config, pats: MutableList<Regex>, bin: Binary, binaryRow: Int): Outcome {
     if (o.has("multiline") || o.has("json")) {
         if (bin.skip && bin.stop == 0) return Outcome(false,0,0,0,0L)
@@ -248,6 +259,7 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
     val after = o.num("after-context",o.num("context",0))
     val context = before > 0 || after > 0
     val pass = o.has("passthru")
+    val stop = o.has("stop-on-nonmatch")
     val max = o.num("max-count",2147483647)
     val delim = if (o.has("null-data")) "\0" else "\n"
     val crlf = o.has("crlf") && !o.has("null-data")
@@ -277,26 +289,31 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         val line = if (paired) cut(raw,0,raw.byteLength()-1) else raw.clone()
         if (!pass && matches >= max && i > last) break
         val hits = spans(line,pats,o)
-        val selected = matches < max && ((hits.size != 0) != invert)
+        // Matches inside the final after-context still count, but cannot
+        // start a new window. Passthru and stop-on-nonmatch cap selection.
+        val selected = (matches < max || (!pass && !stop)) && ((hits.size != 0) != invert)
         if (selected) {
             // The standard printer stops at the first binary context
             // record, before the following match can be reported.
             if (suppress && i > 0 && (before > 0 || emitted >= 0) && !counts && !list && !quiet && !stats) {
                 if (emitted >= 0 && i-before > emitted+1 && !o.has("no-context-separator"))
-                    output(separator(o.get("context-separator","--")) + "\n")
+                    output(separator(o.get("context-separator","--")) + terminator(o))
                 break
             }
             matches = matches+1
             total = total+hits.size
-            last = if (after > end-i) end else i+after
+            if (matches <= max) last = if (after > end-i) end else i+after
             if ((quiet || list) && !stats) break
         }
-        if (!selected && matches > 0 && o.has("stop-on-nonmatch")) break
+        if (!selected && matches > 0 && stop) break
         if (!suppress && !counts && !list && !quiet && (selected || i <= last || pass)) {
-            if (emitted == -1 && show && o.has("heading")) output((if (previous) "\n" else "") + paint(name,"path",o) + "\n")
+            if (emitted == -1) {
+                if (previous) fileSeparator(o,context && !pass,false)
+                if (show && o.has("heading")) output(paint(name,"path",o) + (if (o.has("null")) "\0" else terminator(o)))
+            }
             var from = if (selected && before < i) i-before else if (selected) 0 else i
             if (from <= emitted) from = emitted+1
-            if (context && emitted >= 0 && from > emitted+1 && !o.has("no-context-separator")) output(separator(o.get("context-separator","--")) + "\n")
+            if (context && emitted >= 0 && from > emitted+1 && !o.has("no-context-separator")) output(separator(o.get("context-separator","--")) + terminator(o))
             while (from < i) {
                 val prev = lines[from].clone()
                 val pair = crlf && prev.endsWith("\r")
@@ -311,12 +328,15 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         i = i+1
     }
     val found = matches > 0
-    if (found && bin.offset >= 0 && !list && !counts && !quiet) binaryMessage(name,bin)
-    if (list && !quiet && found != without) output(filename + (if (o.has("null")) "\0" else delim.clone()))
+    if (found && bin.offset >= 0 && !list && !counts && !quiet) {
+        if (previous && emitted == -1) fileSeparator(o,context && !pass,true)
+        binaryMessage(name,bin)
+    }
+    if (list && !quiet && found != without) output(filename + (if (o.has("null")) "\0" else terminator(o)))
     if (!list && !quiet && counts && (found || o.has("include-zero"))) {
         val n = if (countHits && !invert) total else matches
         if (show) output(name + (if (o.has("null")) "\0" else ":"))
-        output("${n}" + delim)
+        output("${n}" + terminator(o))
     }
     return Outcome(found != without,matches,total,if (offset > text.byteLength()) text.byteLength() else offset,0L)
 }

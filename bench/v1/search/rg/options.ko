@@ -270,6 +270,8 @@ fun options(args: Array<String>): Config {
             if (takesValue(key)) {
                 val value = argv[i].clone()
                 if (key == "context" || key == "after-context" || key == "before-context") flags["passthru"] = "0"
+                // The last sort option determines whether printing is serialized.
+                if (key == "sort" || key == "sortr") flags["sorted-output"] = if (value == "none") "0" else "1"
                 if (key == "context-separator") flags["no-context-separator"] = "0"
                 if (key == "colors") colorOption(value,&flags)
                 if (key == "replace") flags["replace-enabled"] = "1"
@@ -312,6 +314,7 @@ fun options(args: Array<String>): Config {
                 if (key == "ignore-case" || key == "case-sensitive" || key == "smart-case") flags["case"] = key.clone()
                 if (!key.startsWith("no-")) flags["no-" + key] = "0"
                 if (key == "sort-files") flags["sort"] = "path"
+                if (key == "sort-files" || key == "no-sort-files") flags["sorted-output"] = if (key == "sort-files") "1" else "0"
                 if (key == "line-number") flags["no-line-number"] = "0"
                 // Only the last summary mode controls read-ahead and printing.
                 if (key == "files-with-matches" || key == "files-without-match" || key == "count" || key == "count-matches") {
@@ -347,5 +350,6 @@ fun options(args: Array<String>): Config {
         flags["implicit"] = "1"
         paths.add(".")
     }
+    if (field(flags,"vimgrep","") == "1") flags["heading"] = "0"
     return Config(flags,patterns,paths,globs,ignores,types)
 }

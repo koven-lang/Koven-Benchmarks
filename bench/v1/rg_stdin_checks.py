@@ -40,6 +40,17 @@ def file_cases():
                  '-m1 -B1 ^b$ -', '-m1 -B1 ^a$ -', '-m1 -B1 a.b -',
                  '-m1 -B1 -q ^b$ -', '-m1 -B1 -c ^b$ -', '-m1 -B1 -l ^b$ -'):
         yield args, binary, 0
+    # A match inside the final context window counts but cannot extend
+    # the window. Check both the reported matches and the read position.
+    for flags in ('-m2 -A2 -c', '-m2 -C2 --count-matches', '-m2 -A2 -n',
+                  '-m2 -A2 -c --passthru', '-m2 -A2 -c --stop-on-nonmatch'):
+        yield flags + ' x -', b'x\nx\ny\nxx\nx\n' + b'q'*8200, 0
+    yield '-m2 -A2 -c ^x$ -', b'x\nq\0x\nq\nx\nx\n', 0
+    # Synthetic separators and summary lines use CRLF. Preserve actual
+    # LF input, explicit NUL output and the binary notice's final LF.
+    for flags in ('-c', '-l', '-l0', '-cH0', '-H --heading', '-H0 --heading', '-B1', '-B1 --context-separator=:'):
+        yield '--crlf ' + flags + ' x -', b'x\nq\nq\nx', 0
+    yield '--crlf -B1 x -', b'x\n\nq\0foo\0' + b'z'*8200 + b'\nx\n', 0
     # The decoder delivers the first three bytes before the buffered
     # remainder. A NUL in the latter must not hide an earlier complete
     # match, or stop reading when a second match is still required.
@@ -301,8 +312,8 @@ def check(candidate, reference, root):
             pipes += 1
         else:
             print('pipe', args, repr(prefix)[:120], last, want, got)
-    print('rg stdin controls', controls, '/ 2 files', files, '/ 234 pipes', pipes, '/ 98')
-    return int(controls != 2 or files != 234 or pipes != 98)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 249 pipes', pipes, '/ 98')
+    return int(controls != 2 or files != 249 or pipes != 98)
 
 
 if __name__ == '__main__':

@@ -20,6 +20,26 @@ def cases():
             yield ["--sort", "path", *flags, *mode, "tree"]
 
 
+def file_boundaries():
+    # A serial printer uses the record terminator between files. A
+    # parallel writer joins buffers with LF. Repeat a path for -j2
+    # so worker completion order cannot affect the expected bytes.
+    for mode, paths in (("-j1", ["a", "miss", "b"]), ("-j2", ["a", "a"])):
+        for flags in ("--crlf --heading", "--crlf -C1", "--crlf -C1 --heading -0",
+                      "--crlf -A1 --context-separator=:", "--crlf -B1 --no-context-separator",
+                      "--crlf -C1 -c", "--null-data -C1", "--crlf --heading -I",
+                      "--crlf --sort path -C1", "--crlf --sort path --sortr none --heading",
+                      "--crlf --sort-files --no-sort-files --heading"):
+            yield [mode, *flags.split(), "x", *paths]
+        yield [mode, "--crlf", "-C1", "x", "bin", "bin"]
+        # --vimgrep disables headings in either order, including the gap.
+        for flags in ("--heading -I --vimgrep", "--vimgrep --heading", "--vimgrep --heading -C1"):
+            yield [mode, *flags.split(), "x", "a", "a"]
+        yield [mode, "--heading", "--vimgrep", "x", "bin", "bin"]
+    # Choosing a separator must not reorder explicit inputs for summaries.
+    yield ["-j1", "--sortr", "path", "--sort", "path", "-c", "x", "b", "a"]
+
+
 def check(exe, reference):
     env = dict(os.environ)
     env.pop("RIPGREP_CONFIG_PATH", None)
@@ -56,6 +76,18 @@ def check(exe, reference):
                 passed += actual == expected
                 total += 1
 
+        for name, data in (("a", b"x\n"), ("b", b"x\n"), ("miss", b"q\n"), ("bin", b"x\0")):
+            (root / name).write_bytes(data)
+        for args in file_boundaries():
+            expected = run(reference, args)
+            if expected[0] or expected[2] or not expected[1]:
+                raise ValueError(("unexpected reference output", args, expected))
+            actual = run(exe, args)
+            if actual != expected:
+                print(args, expected, actual)
+            passed += actual == expected
+            total += 1
+
         # A suffix on a followed link does not tell us whether it is a directory.
         (root / "links").mkdir()
         (root / "target").mkdir()
@@ -78,7 +110,7 @@ def check(exe, reference):
                 passed += actual == expected
                 total += 1
     print("rg path filters", passed, "/", total)
-    return int(total != 72 or passed != total)
+    return int(total != 105 or passed != total)
 
 
 if __name__ == "__main__":
