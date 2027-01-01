@@ -227,7 +227,7 @@ fun output(s: String): Unit {
 
 class Outcome(val found: Boolean, val lines: Int, val total: Int, val bytes: Int, val printed: Long)
 
-fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Config, pats: MutableList<Regex>, bin: Binary): Outcome {
+fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Config, pats: MutableList<Regex>, bin: Binary, binaryRow: Int): Outcome {
     if (o.has("multiline") || o.has("json")) {
         if (bin.skip && bin.stop == 0) return Outcome(false,0,0,0,0L)
         if (bin.skip) {
@@ -270,8 +270,8 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         offsets[i] = offset
         val raw = lines[i].clone()
         val n = byteSize(raw)
-        val suppress = bin.offset >= 0 && offset+n+1 > bin.stop
-        if (suppress && (bin.skip || (matches > 0 && !counts && !stats))) break
+        val suppress = bin.offset >= 0 && (if (binaryRow >= 0) i >= binaryRow else offset+n+1 > bin.stop)
+        if (suppress && (bin.skip || (matches > 0 && !counts && !stats && (!context || binaryRow < 0 || i <= last)))) break
         val paired = crlf && i+1 < lines.size && raw.endsWith("\r")
         val eol = if (paired) "\r\n" else if (i+1 < lines.size) delim.clone() else ""
         val line = if (paired) cut(raw,0,raw.byteLength()-1) else raw.clone()
@@ -279,6 +279,13 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
         val hits = spans(line,pats,o)
         val selected = matches < max && ((hits.size != 0) != invert)
         if (selected) {
+            // The standard printer stops at the first binary context
+            // record, before the following match can be reported.
+            if (suppress && i > 0 && (before > 0 || emitted >= 0) && !counts && !list && !quiet && !stats) {
+                if (emitted >= 0 && i-before > emitted+1 && !o.has("no-context-separator"))
+                    output(separator(o.get("context-separator","--")) + "\n")
+                break
+            }
             matches = matches+1
             total = total+hits.size
             last = if (after > end-i) end else i+after
@@ -305,11 +312,11 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
     }
     val found = matches > 0
     if (found && bin.offset >= 0 && !list && !counts && !quiet) binaryMessage(name,bin)
-    if (list && !quiet && found != without) output(filename + (if (o.has("null")) "\0" else "\n"))
+    if (list && !quiet && found != without) output(filename + (if (o.has("null")) "\0" else delim.clone()))
     if (!list && !quiet && counts && (found || o.has("include-zero"))) {
         val n = if (countHits && !invert) total else matches
         if (show) output(name + (if (o.has("null")) "\0" else ":"))
-        output("${n}\n")
+        output("${n}" + delim)
     }
     return Outcome(found != without,matches,total,if (offset > text.byteLength()) text.byteLength() else offset,0L)
 }
@@ -317,6 +324,7 @@ fun scan(text: String, filename: String, show: Boolean, previous: Boolean, o: Co
 public fun run(args: Array<String>): Result<Unit, IoError> {
     val o = options(args)
     val pats = compileAll(o)
+    if (!o.has("files") && o.num("max-count",-1) == 0) exitProcess(1)
     val targets = collect(o)
     if (o.has("host-plan")) {
         filePlan(targets.files,o)
@@ -359,8 +367,8 @@ fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show:
             found = true
             continue
         }
-        val file = if (path == "-") "/dev/stdin" else o.get("file:" + path,path)
-        val data = File.readBytes(file,67108864)
+        var binaryRow = -1
+        val data = if (path == "-") readSearchStdin(o,pats,raw,&binaryRow) else File.readBytes(o.get("file:" + path,path),67108864)
         when (data) {
             is Err -> {
                 if (!o.has("no-messages")) stderr.write("rg: " + path + ": " + data.error.description + "\n")?
@@ -369,9 +377,9 @@ fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show:
             is Ok -> {
                 val decoded = inputFile(data.success,path,o)
                 val dataText = if (raw) asByteText(asBytes(decoded)) else decoded
-                val bin = binaryInfo(dataText,o,!source.explicit,pats)
+                val bin = binaryInfo(dataText,o,!source.explicit,path != "-" && o.has("mmap"),pats)
                 val text = if (bin.offset >= 0 && !bin.skip) convertNul(dataText) else dataText.clone()
-                val result = scan(text,name,show,found,o,pats,bin)
+                val result = scan(text,name,show,found,o,pats,bin,binaryRow)
                 searched = searched+1
                 lines = lines+result.lines
                 total = total+result.total

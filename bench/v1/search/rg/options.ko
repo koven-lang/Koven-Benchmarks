@@ -48,6 +48,7 @@ class Config(val flags: MutableMap<String,String>, val patterns: MutableList<Str
              val ignores: MutableList<String>, val types: MutableList<String>) {
     borrow fun get(key: String, fallback: String): String = field(this.flags, key, fallback)
     borrow fun has(key: String): Boolean = this.flags.contains(key) && this.flags.requireValue(key) == "1"
+    borrow fun detectBinary(): Boolean = !this.has("text") && !this.has("null-data")
     borrow fun num(key: String, fallback: Int): Int {
         if (!this.flags.contains(key)) return fallback
         borrow val s = this.flags.requireValue(key)
@@ -172,8 +173,7 @@ fun normalize(args: Array<String>): MutableList<String> {
 }
 
 fun linesFrom(path: String, nul: Boolean, inout entries: MutableList<String>): Unit {
-    val input = if (path == "-") "/dev/stdin" else path.clone()
-    val read = File.readText(input,67108864)
+    val read = readList(path)
     when (read) {
         is Ok -> {
             if (!nul) {
@@ -194,6 +194,9 @@ fun linesFrom(path: String, nul: Boolean, inout entries: MutableList<String>): U
     }
 }
 
+fun stdinConflict(): Nothing =
+    fatal("error: attempted to read patterns or input file paths from stdin while also searching stdin")
+
 fun options(args: Array<String>): Config {
     val argv = normalize(args)
     var flags: MutableMap<String,String> = mutableMapOf()
@@ -205,7 +208,8 @@ fun options(args: Array<String>): Config {
     var explicit = false
     var active = true
     var i = 0
-    var pipes = 0
+    var stdinUse = ""
+    var positional = -1
     while (i < argv.size) {
         val s = argv[i].clone()
         i = i+1
@@ -237,8 +241,13 @@ fun options(args: Array<String>): Config {
                 else if (key == "type") types.add(value.clone())
                 else if (key == "type-not") types.add("!" + value)
                 else if (key == "file" || key == "in" || key == "in0") {
-                    if (value == "-") pipes = pipes+1
-                    if (pipes > 1) fatal("standard input can only be read once")
+                    if (value == "-") {
+                        if (stdinUse == "file" && key == "file")
+                            fatal("error reading -f/--file from stdin: stdin has already been consumed")
+                        if (stdinUse != "" && (stdinUse == "file" || key == "file")) stdinConflict()
+                        if (stdinUse != "") fatal("error: attempted to read --" + key + " from stdin: stdin has already been consumed")
+                        stdinUse = key.clone()
+                    }
                     if (key == "file") {
                         explicit = true
                         linesFrom(value,false,&patterns)
@@ -256,31 +265,37 @@ fun options(args: Array<String>): Config {
                 if (!key.startsWith("no-")) flags["no-" + key] = "0"
                 if (key == "sort-files") flags["sort"] = "path"
                 if (key == "line-number") flags["no-line-number"] = "0"
+                // Only the last summary mode controls read-ahead and printing.
+                if (key == "files-with-matches" || key == "files-without-match" || key == "count" || key == "count-matches") {
+                    flags["files-with-matches"] = "0"
+                    flags["files-without-match"] = "0"
+                    flags["count"] = "0"
+                    flags["count-matches"] = "0"
+                }
                 if (key == "with-filename") flags["no-filename"] = "0"
                 if (key == "no-filename") flags["with-filename"] = "0"
                 if (key.startsWith("no-")) flags[cut(key,3,key.byteLength())] = "0"
                 flags[key] = "1"
             }
-        } else paths.add(s.clone())
+        } else {
+            if (positional < 0) positional = paths.size
+            paths.add(s.clone())
+        }
     }
     if (!explicit && !flags.contains("files") && !flags.contains("type-list")) {
-        if (paths.size == 0) fatal("a pattern is required")
-        patterns.add(paths[0].clone())
-        var rest: MutableList<String> = mutableListOf()
-        var j = 1
-        while (j < paths.size) {
-            rest.add(paths[j].clone())
-            j = j+1
-        }
-        paths = rest
+        if (positional < 0) fatal("ripgrep requires at least one pattern to execute a search")
+        patterns.add(paths.removeAt(positional))
     }
     for (path in paths) {
-        if (path == "-") pipes = pipes+1
+        if (path != "-") continue
+        if (stdinUse == "file") stdinConflict()
+        if (stdinUse != "") fatal("error: attempted to read from stdin: stdin has already been consumed")
+        stdinUse = "search"
     }
-    if (pipes > 1) fatal("standard input can only be read once")
     if (paths.size == 0 && flags.contains("from-list")) fatal("empty input list")
     if (flags.contains("threads")) count(field(flags,"threads",""))
-    if (paths.size == 0 && pipes == 0 && field(flags,"host-stdin","") == "1" && !flags.contains("files")) paths.add("-")
+    if (paths.size == 0 && stdinUse == "" && !flags.contains("files") &&
+        (field(flags,"host-stdin","") == "1" || readableStdin())) paths.add("-")
     if (paths.size == 0) {
         flags["implicit"] = "1"
         paths.add(".")

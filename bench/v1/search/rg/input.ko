@@ -158,13 +158,13 @@ fun inputMarkers(data: Array<UByte>): String {
 // input chunk before exposing any complete lines from that chunk.
 class Binary(val offset: Int, val stop: Int, val skip: Boolean)
 
-fun binaryInfo(s: String, o: Config, recursive: Boolean, pats: MutableList<Regex>): Binary {
-    if (o.has("text") || o.has("null-data") || !s.contains("\0")) return Binary(-1,-1,false)
+fun binaryInfo(s: String, o: Config, recursive: Boolean, mmap: Boolean, pats: MutableList<Regex>): Binary {
+    if (!o.detectBinary() || !s.contains("\0")) return Binary(-1,-1,false)
     val a = asBytes(s)
     var i = 0
     while (i < a.size && a[i].toInt() != 0) { i = i+1 }
     val skip = recursive && !o.has("binary")
-    if (o.has("mmap") && i >= 65536) {
+    if (mmap && i >= 65536) {
         var start = 0
         var j = 0
         while (j < a.size) {

@@ -1,0 +1,191 @@
+"""Compare inherited stdin, read-ahead and early exits with the ripgrep CLI."""
+from itertools import permutations
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+
+
+def file_cases():
+    data = b'hit pre\nother\nhit one\nhit two\n'
+    for args in ('hit', 'hit -', '-nb hit', '-nb hit -', '-m0 hit -', '-q hit -',
+                 '-m1 hit -', '-m2 hit', '-v hit', '-l hit -', 'hit - -',
+                 '-e hit - -', '-f - -', '-f - -f - sample', '--files - -'):
+        yield args, data, 8
+    for args in ('-f - sample', '--in - -e hit', '--in - hit', '--in - hit -',
+                 '--in - --in - hit', '--in - --in0 - hit', '-f - --in -'):
+        yield args, b'other\nsample\n', 6
+    for args in ('-q hit -', '-m1 hit -', '-m2 hit -', '-l hit -', '-m0 hit -'):
+        yield args, b'pre\nhit\n' + b'other\n'*1800 + b'hit\n', 4
+    # The line containing the first match straddles the initial 8 KiB
+    # read or lands in the following buffer. Context retains a prior line.
+    for k in (8188, 8192):
+        for args in ('-m1 hit -', '-q hit -', '-m1 -B1 hit -', '-m1 -E utf-8 hit -'):
+            yield args, b'a'*k + b'\nhit\n' + b'other\n'*12000, 0
+    # With binary detection, a NUL becomes a record boundary before
+    # matching. A dot must not bridge it and hide a later valid match.
+    binary = b'a\0b\n' + b'a'*8200 + b'\naxb\n'
+    for flags in ('-q', '-m1', '-l', '-m1 -c', '--files-without-match', '--text -m1',
+                  '--null-data -q', '-m1 -E utf-8', '--no-unicode -m1'):
+        yield flags + ' a.b -', binary, 0
+    for args in ('-m1 ^a$ -', '-q ^b$ -', '-m1 -v a -', '-m1 -c ^a$ -',
+                 '-m2 ^b$ -', '-m1 -A1 ^b$ -', '--text -q ^b$ -', '--null-data -m1 ^a$ -'):
+        yield args, binary, 0
+    # The summary printer uses the record delimiter for counts and
+    # file names. Suppressed binary context may stop before a match.
+    for args in ('-l --null-data ^a$ -', '--files-without-match --null-data ^b$ -',
+                 '-m1 -c --null-data ^a$ -', '-m1 -cH0 --null-data ^a$ -',
+                 '-m1 -B1 ^b$ -', '-m1 -B1 ^a$ -', '-m1 -B1 a.b -',
+                 '-m1 -B1 -q ^b$ -', '-m1 -B1 -c ^b$ -', '-m1 -B1 -l ^b$ -'):
+        yield args, binary, 0
+    # Matches already delivered by a previous read do not turn a later
+    # binary block into a match. Keep searching for the second x.
+    for k in (8200, 65540):
+        for flags in ('-m2', '-m2 -E utf-8', '-m1 -A2'):
+            yield flags + ' ^x$ -', b'x\n' + b'z'*k + b'\0yb\n' + b'w'*70000 + b'\nx\n', 0
+    # Keep the unprinted prefix of the next context group, including
+    # the extra line for the gap separator, across the first read.
+    for before in (1, 2):
+        for gap in (0, 1, 5):
+            yield f'-m2 -B{before} ^x$ -', b'x\n' + b'q\n'*gap + b'z'*8200 + b'\0x\n' + b'a'*80000, 0
+    yield '-m2 -B1 --no-context-separator ^x$ -', b'x\nq\n' + b'z'*8200 + b'\0x\n' + b'a'*80000, 0
+    # Binary detection covers the entire last read, even when a NUL
+    # follows the final selected line. Earlier reads must stay visible.
+    for flags in ('-m2', '-m2 -B1', '-m2 -B2', '-m2 -C1', '-m1 -A3'):
+        for tail in (b'foo\0', b'foo\n', b'foo\nb\0'):
+            yield flags + ' ^x$ -', b'x\ny\n' + b'z'*8200 + b'\nx\n' + tail + b'w'*70000 + b'\nx\n', 0
+    # stdin is buffered even with --mmap. After the first 64 KiB a
+    # mapped file would check a different record for this match.
+    yield '-q --mmap ^b$ -', b'z'*66000 + b'\na\0b\n' + b'a'*160000 + b'\naxb\n', 0
+    # --files-without-match still consumes the rest, unless -m has
+    # reached its own limit and the requested trailing context is complete.
+    for flags in ('', '-q', '-m1', '-m2', '-m1 -A2', '-l'):
+        yield '--files-without-match ' + flags + ' hit -', b'hit\ny\n' + b'a'*8400 + b'\n', 0
+    yield '-l --files-without-match hit -', b'hit\ny\n' + b'a'*8400 + b'\n', 0
+    # Count and list options replace each other. Only the last mode
+    # determines the read limit, output and exit status.
+    modes = ('-l', '-c', '--count-matches', '--files-without-match')
+    for left, right in permutations(modes, 2):
+        yield f'{left} {right} x -', b'xx\ny\n' + b'a'*8400 + b'\n', 0
+    yield 'hit', data, len(data)
+    yield 'hit -', data, len(data)+3
+
+
+def pipe_cases():
+    # Each tuple contains the prefix and the last write before checking for
+    # termination. The writer stays open until after that check.
+    for args in ('-m0 hit -', 'hit - -'):
+        yield args, b'', b'', True
+    for args in ('-q hit -', '-m1 hit -', '-m1 hit', '-l hit -', '-c -m1 hit -',
+                 '-m1 -nb hit -', '-m1 -B1 hit -'):
+        yield args, b'other\nhi', b't next\n', True
+    yield '-q hit -', b'hi', b't\n', True
+    yield '-m1 --crlf hit -', b'hit\r', b'\n', True
+    yield '-m1 --null-data hit -', b'hit', b'\0', True
+    yield '-q -v hit -', b'hit\n', b'other\n', True
+    yield '-m1 hit -', b'\xef\xbb', b'\xbfhit\n', True
+    yield '-m2 hit -', b'hit\n', b'new hit\n', True
+    yield '-m1 -A1 hit -', b'hit\n', b'other\n', True
+    yield '-m2 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
+    yield '-m2 -A1 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
+    yield '-m2 -A2 ^x$ -', b'x\nq\n', b'qq\0', True
+    yield '-m1 -A2 ^x$ -', b'x\nq\n', b'qq\0', True
+    yield '-q a.b -', b'a\0b\n', b'axb\n', True
+    yield '-m1 a.b -', b'a\0b\n', b'axb\n', True
+    yield '-m1 --text a.b -', b'a\0b', b'\n', True
+    yield '-q ^a$ -', b'a', b'\0b', True
+    yield '--files-without-match hit -', b'hit\n', b'other\n', False
+    yield '-m1 -A2 --files-without-match hit -', b'hit\n', b'other\n', False
+    yield '-m1 -A2 --files-without-match hit -', b'hit\n', b'other\nx\n', True
+    yield '-l -c x -', b'xx\n', b'y\n', False
+    yield '-l --count-matches x -', b'xx\n', b'y\n', False
+    yield '-c -l x -', b'y\n', b'xx\n', True
+    yield '-q hit -', b'other\n', b'hit', False
+    yield 'hit -', b'other\nhi', b't next\n', False
+    yield '-m1 hit -', b'other\n', b'no\n', False
+
+
+def via_pipe(command, prefix, last, root):
+    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as proc:
+        try:
+            early = False
+            segments = prefix if isinstance(prefix, tuple) else (prefix,) if prefix else ()
+            for segment in segments:
+                os.write(proc.stdin.fileno(), segment)
+                try:
+                    proc.wait(timeout=0.1)
+                    return 'exited after prefix', proc.returncode
+                except subprocess.TimeoutExpired:
+                    pass
+            if last:
+                os.write(proc.stdin.fileno(), last)
+            try:
+                proc.wait(timeout=0.6)
+                early = True
+            except subprocess.TimeoutExpired:
+                pass
+            out, err = proc.communicate(timeout=3)
+            return early, proc.returncode, out, err
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def inherited(app, kind, root):
+    # A socket with no explicit path supplies data. /dev/null must
+    # instead search the working directory. Only one file is present.
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.sendall(b'hit socket\n')
+        writer.shutdown(socket.SHUT_WR)
+        source = reader if kind == 'socket' else subprocess.DEVNULL
+        p = subprocess.run([app, '--no-ignore', 'hit'], cwd=root, stdin=source,
+                           capture_output=True, timeout=3)
+        return p.returncode, p.stdout, p.stderr
+
+
+def check(candidate, reference, root):
+    (root/'sample').write_bytes(b'sample\nother\nhit here\n')
+    controls = files = pipes = 0
+    for kind, expected in (('socket', b'hit socket\n'), ('null', b'sample:hit here\n')):
+        want, got = [inherited(app, kind, root) for app in (reference, candidate)]
+        if want != (0, expected, b''):
+            raise ValueError(('unexpected reference', kind, want))
+        if want == got:
+            controls += 1
+        else:
+            print(kind, want, got)
+    for args, data, pos in file_cases():
+        results = []
+        for app in (reference, candidate):
+            (root/'input').write_bytes(data)
+            with (root/'input').open('rb', buffering=0) as source:
+                source.seek(pos)
+                p = subprocess.run([app, *args.split()], cwd=root, stdin=source, capture_output=True, timeout=3)
+                results.append((p.returncode, p.stdout, p.stderr, source.tell()))
+        want, got = results
+        if want[0] not in (0, 1, 2) or (want[0] == 2) != (b'stdin' in want[2]):
+            raise ValueError(('unexpected reference', args, want))
+        if want == got:
+            files += 1
+        else:
+            print('file', args, len(data), pos, repr(want)[:120], repr(got)[:120], want[3], got[3])
+    for args, prefix, last, early in pipe_cases():
+        want, got = [via_pipe([app, *args.split()], prefix, last, root) for app in (reference, candidate)]
+        if want[0] != early or want[1] not in (0, 1, 2):
+            raise ValueError(('unexpected reference', args, want))
+        if want == got:
+            pipes += 1
+        else:
+            print('pipe', args, prefix, last, want, got)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 112 pipes', pipes, '/ 33')
+    return int(controls != 2 or files != 112 or pipes != 33)
+
+
+if __name__ == '__main__':
+    os.environ.pop('RIPGREP_CONFIG_PATH', None)
+    with tempfile.TemporaryDirectory() as tmp:
+        sys.exit(check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(tmp)))

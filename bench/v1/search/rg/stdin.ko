@@ -1,0 +1,133 @@
+package rg
+import koven.io.*
+import koven.text.*
+import pattern.*
+import wire.*
+
+// With no paths, a regular file, pipe or socket on fd 0 takes precedence
+// over walking ".". A terminal or /dev/null must still select the walk.
+fun readableStdin(): Boolean {
+    val info = stdin.info()
+    if (info is Err) return false
+    val kind = info.success.kind
+    return kind == StreamKind.File || kind == StreamKind.Pipe || kind == StreamKind.Socket
+}
+
+// Preserve the inherited offset. Reopening /dev/stdin can start at zero.
+fun appendStdin(inout data: MutableList<UByte>, limit: Int): Result<Boolean,IoError> {
+    val remaining = 67108864-data.size
+    val chunk = stdin.readBytes(if (remaining < limit) remaining+1 else limit)?
+    if (chunk == null) return Ok(false)
+    if (chunk.size > remaining)
+        return Err(IoError(IoErrorKind.LimitExceeded,"stdin.readBytes",null,"file is larger than maxBytes"))
+    for (b in chunk) { data.add(b) }
+    return Ok(true)
+}
+
+fun readList(path: String): Result<String,IoError> {
+    if (path != "-") return File.readText(path,67108864)
+    var data: MutableList<UByte> = mutableListOf()
+    while (appendStdin(&data,65536)?) {}
+    val text = decodeUtf8(Array<UByte>(data.size) { i -> data[i] })
+    if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding,"stdin.readBytes",null,"file is not valid UTF-8"))
+    return Ok(text.success)
+}
+
+// Inspect complete records only, retaining the original bytes for scan()
+// to render matches, context and offsets. Whole-input transforms keep
+// their original EOF path. Never rescan a partial line on a short read.
+fun readSearchStdin(o: Config, pats: MutableList<Regex>, raw: Boolean, inout binaryRow: Int): Result<Array<UByte>,IoError> {
+    val without = o.has("files-without-match")
+    val first = (o.has("quiet") || o.has("files-with-matches")) && !without && !o.has("stats")
+    var left = if (first) 1 else o.num("max-count",-1)
+    val before = o.num("before-context",o.num("context",0))
+    val after = if (first) 0 else o.num("after-context",o.num("context",0))
+    val encoding = o.get("encoding","auto")
+    val utf8 = encoding == "utf-8" || encoding == "utf8"
+    var early = left > 0 && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
+        !o.has("passthru") && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
+    val nul = o.has("null-data")
+    val delim = if (nul) 0 else 10
+    // Match the same records as convertNul() and scan(). --text keeps
+    // literal NULs, while --null-data keeps embedded line feeds.
+    val convert = o.detectBinary()
+    val stopOnBinary = !without && !o.has("count") && !o.has("count-matches") && !o.has("stats")
+    var complete = 0
+    var trailing = 0
+    val invert = o.has("invert-match")
+    val crlf = !nul && o.has("crlf")
+    var data: MutableList<UByte> = mutableListOf()
+    var start = 0
+    var pos = 0
+    // The decoder probes 8 KiB. Later untranscoded reads use the free
+    // part of a 64 KiB line buffer, retaining partial records and context.
+    var limit = 8192
+    var capacity = 65536
+    var base = 0
+    var rows = 0
+    while (appendStdin(&data,limit)?) {
+        if (!early || data.size < 3) continue
+        if (pos == 0 && encoding != "none") {
+            if (!utf8 && ((data[0] == 255u && data[1] == 254u) || (data[0] == 254u && data[1] == 255u))) {
+                early = false
+                continue
+            }
+            if (data[0] == 239u && data[1] == 187u && data[2] == 191u) start = 3
+        }
+        // Binary detection suppresses the current read, not complete
+        // lines delivered before it. Only this read's match or pending
+        // trailing context can stop the printer on a binary record.
+        val prior = complete
+        var matched = trailing > 0
+        while (pos < data.size) {
+            val end = pos
+            pos = pos+1
+            if (convert && data[end] == 0u) {
+                if (binaryRow < 0) binaryRow = prior
+            } else if (data[end].toInt() != delim) continue
+            complete = complete+1
+            var selected = false
+            if (left > 0) {
+                val stop = if (crlf && end > start && data[end-1] == 13u) end-1 else end
+                val bytes = Array<UByte>(stop-start) { i -> data[start+i] }
+                val decoded = if (utf8) utf8Text(bytes,0) else inputMarkers(bytes)
+                val line = if (raw) asByteText(asBytes(decoded)) else decoded
+                if ((spans(line,pats,o).size != 0) != invert) {
+                    matched = true
+                    selected = true
+                    left = left-1
+                }
+            }
+            start = pos
+
+            // The next group needs its before-context and one extra
+            // row to detect a gap. Never retain an already printed match.
+            if (before == 0 || selected || trailing > 0) {
+                base = start
+                rows = 0
+            } else if (rows <= before) rows = rows+1
+            else {
+                while (data[base].toInt() != delim && !(convert && data[base] == 0u)) { base = base+1 }
+                base = base+1
+            }
+            if (selected) trailing = after
+            else if (trailing > 0) trailing = trailing-1
+            if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) break
+        }
+        if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) {
+            // The terminal read can contain a NUL after the last hit.
+            // Earlier reads are still eligible for normal output.
+            if (convert && binaryRow < 0) {
+                while (pos < data.size && data[pos] != 0u) { pos = pos+1 }
+                if (pos < data.size) binaryRow = prior
+            }
+            break
+        }
+        if (!utf8) {
+            val retained = pos-base
+            if (retained == capacity) capacity = capacity*3
+            limit = capacity-retained
+        }
+    }
+    return Ok(Array<UByte>(data.size) { i -> data[i] })
+}
