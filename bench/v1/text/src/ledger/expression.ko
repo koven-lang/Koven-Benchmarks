@@ -5,9 +5,11 @@ import pattern.*
 // 0 null, 1 amount, 2 string, 3 date, 4 Boolean, 5 pattern, 6 commodity name, 7 two-commodity change, 8 absolute change.
 // A balance (9) keeps its rendered text and the index of its components
 // in this expression's environment. Never treat the index as an amount.
-// Standalone eval adds reduced scalar (10), sequence (11), instant (12), function (13), scope (14), explicit integer (15) and deferred alias (16).
+// Standalone eval adds reduced scalar (10), sequence (11), instant (12), function (13), scope (14), explicit integer (15), deferred alias (16) and file template (18).
 // Lot prices and scaled report amounts (17) retain a signed quotient and currency. The n field
 // determines printed precision, independent of the exact comparison.
+// A first nonzero quote displays an empty balance (19). It compares
+// equal to zero in any unit, but arithmetic can recover its quote currency.
 class Value(val kind: Int, val text: String, val n: Long, val style: Style)
 fun num(n: Long): Value = Value(1,"",n,unitStyle())
 fun text(s: String): Value = Value(2,s.clone(),0L,unitStyle())
@@ -16,9 +18,10 @@ fun flagValue(b: Boolean): Value = Value(4,"",if (b) 1L else 0L,unitStyle())
 fun nothing(): Value = Value(0,"",0L,unitStyle())
 fun dup(x: Value): Value = Value(x.kind,x.text.clone(),x.n,x.style)
 fun valOf(a: Amount): Value = Value(1,a.symbol.clone(),a.n,a.style)
-fun truth(x: Value): Boolean = if (x.kind == 17) priceTop(x) != "0" else if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
+fun truth(x: Value): Boolean = if (x.kind == 19) false else if (x.kind == 17) priceTop(x) != "0" else if (x.kind == 1 || x.kind == 4 || x.kind == 10 || x.kind == 14 || x.kind == 15) x.n != 0L else x.text != ""
 
 fun stringOf(x: Value): String {
+    if (x.kind == 19) return "0"
     if (x.kind == 17) return priceLabel(rateNumber(x),before(x.text,"\0"),x.style)
     if (x.kind == 13) return lambdaText(x.text)
     if (x.kind == 15) return x.n.toString()
@@ -199,7 +202,7 @@ fun apply(op: String, a: Value, b: Value, fold: Boolean): Value {
         return flagValue(accepts(re,stringOf(a)) == (op == "=~"))
     }
     if (precedence(op) == 6) {
-        if ((op == "==" || op == "!=") && (a.kind == 17 || b.kind == 17) &&
+        if ((op == "==" || op == "!=") && (a.kind == 17 || b.kind == 17 || (a.kind == 1 && b.kind == 1)) &&
             before(a.text,"\0") != before(b.text,"\0")) return flagValue(op == "!=")
         val cmp = compareValues(a,b)
         if (op == "==") return flagValue(cmp == 0)
@@ -496,10 +499,16 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (standalone && (op == "+" || op == "-" || op == "==" || op == "!=") &&
             (x.kind == 1 || x.kind == 9) && (y.kind == 1 || y.kind == 9) &&
             (x.kind == 9 || y.kind == 9 || x.text != "" || y.text != "")) return evalMoney(op,x,y,&env)
-        // Only an actual zero quote retains a commodity. The display
-        // zero of a nonzero first quote also matches monetary zero.
-        if ((op == "==" || op == "!=") && x.kind == 1 && y.kind == 1 && x.n == 0L && y.n == 0L &&
-            x.text != y.text && env.contains("\0price") && resolve(env,"\0price").n == 0L) return flagValue(op == "!=")
+        if (x.kind == 19 || y.kind == 19) {
+            val other = if (x.kind == 19) dup(y) else dup(x)
+            if ((op == "==" || op == "!=") && (other.kind == 1 || other.kind == 19))
+                return flagValue((other.n == 0L) == (op == "=="))
+            if (op == "+" && other.kind == 1 && other.n == 0L && other.text == "")
+                return if (x.kind == 19) x else y
+            val scale = op == "*" || op == "/"
+            if (x.kind == 19) x = if (scale) Value(1,x.text.clone(),0L,x.style) else num(0L)
+            if (y.kind == 19) y = if (scale) Value(1,y.text.clone(),0L,y.style) else num(0L)
+        }
         if (!standalone && (op == "*" || op == "/") && (x.kind == 9 || y.kind == 9) &&
             (includesPrice(x,env) || includesPrice(y,env))) checkPriceScale(s,op,x,y,env)
         // Report amounts keep the exact quotient through subsequent operations.
@@ -543,6 +552,7 @@ fun evalExpression(input: String, inout env: MutableMap<String,Value>, depth: In
         if (standalone && v.kind == 4) return flagValue(!truth(v))
         if (standalone && v.kind == 0) return v
         if (standalone && (v.kind == 3 || v.kind == 12)) negateDate(s,v,env)
+        if (v.kind == 19) return v
         if (v.kind == 17) return negatePrice(v)
         if (v.kind == 15) return evalInteger(-v.n)
         if (v.kind == 14) unsupported("scope negation")
@@ -839,16 +849,20 @@ fun initial(o: Options): MutableMap<String,Value> {
     return env
 }
 
-fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> {
+fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> =
+    bindingsAt(t,p,o,postDate(t,p,o))
+
+fun bindingsAt(t: Transaction, p: Posting, o: Options, day: String): MutableMap<String,Value> {
     var env = initial(o)
-    env["date"] = calendar(postDate(t,p,o))
-    env["datetime"] = text(postDate(t,p,o)+" "+started(t))
-    env["value_date"] = calendar(postDate(t,p,o))
+    env["date"] = calendar(day)
+    env["datetime"] = text(day+" "+started(t))
+    env["value_date"] = calendar(day)
     env["depth"] = num(split(p.account,":").size.toLong()*1000000000L)
     env["payee"] = text(t.payee)
     env["account"] = text(p.account)
     env["display_account"] = text(p.account)
-    env["aux_date"] = calendar(t.effective)
+    val aux = postingAux(t,p)
+    env["aux_date"] = if (aux == "") nothing() else calendar(aux)
     env["account_base"] = text(labelFor(p.account,parent(p.account)))
     env["note"] = text(memo(t,p))
     env["code"] = text(t.code)
@@ -867,10 +881,10 @@ fun bindings(t: Transaction, p: Posting, o: Options): MutableMap<String,Value> {
         env["amount"] = quoteDelta(old,price,1000000000L,7)
         env["\0prior"] = old
         env["\0price"] = price
-        env["display_amount"] = if (p.weight.n == 0L) valOf(p.weight) else num(0L)
+        env["display_amount"] = if (p.weight.n == 0L) valOf(p.weight) else Value(19,p.weight.symbol.clone(),0L,p.weight.style)
     }
     env["b"] = valOf(p.weight)
-    env["d"] = calendar(postDate(t,p,o))
+    env["d"] = calendar(day)
     env["commodity"] = Value(6,p.units.symbol.clone(),0L,unitStyle())
     env["beg_line"] = num(p.line.toLong()*1000000000L)
     env["end_line"] = num(p.line.toLong()*1000000000L)

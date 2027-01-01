@@ -76,8 +76,7 @@ fun wideLotText(price: Value, digits: String): String {
 
 fun justifyTotal(sum: String, first: Value, next: Value, align: Boolean, env: MutableMap<String,Value>): String {
     var result = ""
-    val rows = sum.lines()
-    for (line in rows) {
+    for (line in sum.lines()) {
         val width = if (result == "") dup(first) else dup(next)
         val part = justifyValue(text(line),width,align,false,env)
         if (result != "") result = result+"\n"

@@ -62,7 +62,7 @@ fun printedPosition(t: Transaction, p: Posting, styles: MutableMap<String,Style>
         val bare = before(before(before(trade," {")," [")," (")
         val value = if (bare.startsWith("@")) rest(bare,1) else bare.clone()
         val cost = amount(value,p.weight.symbol,o.has("--decimal-comma"))
-        val paid = Posting("",copyAmount(cost),copyAmount(cost),"",trade.clone(),"",false,false,"",p.line,false,false)
+        val paid = Posting("",copyAmount(cost),copyAmount(cost),"",trade.clone(),"",false,false,"",p.line,false,false,null)
         val lot = annotated(cost.symbol,basicLot(t,paid,o),o,true)
         val source = replaceLot(p,drop(p.raw,trade.byteLength()-bare.byteLength()),p.weight)
         return printedPosition(t,source,styles,o,original,origins,typed)+after(lot,"\n")

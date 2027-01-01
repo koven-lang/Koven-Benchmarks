@@ -63,7 +63,7 @@ fun rateKey(symbol: String, currency: String, day: String, fixed: Boolean): Stri
 
 fun replaceLot(p: Posting, raw: String, weight: Amount): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(weight),p.note.clone(),raw.clone(),p.marker.clone(),
-            p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+            p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 
 // Resolve written prices before settlement: the cost of a named sale
 // comes from the original lot, not the rounded price used to name it.

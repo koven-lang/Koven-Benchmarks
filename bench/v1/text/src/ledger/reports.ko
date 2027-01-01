@@ -21,7 +21,7 @@ fun noteDay(note: String, effective: Boolean): String {
         if (!span.contains("]")) continue
         val tag = before(span,"]")
         if (tag.byteLength() > 21) continue
-        val day = if (effective && tag.contains("=")) after(tag,"=") else before(tag,"=")
+        val day = if (effective) after(tag,"=") else before(tag,"=")
         if (day == "" || !(day.contains("/") || day.contains("-"))) continue
         var valid = true
         for (c in day.toCharArray()) {
@@ -32,17 +32,53 @@ fun noteDay(note: String, effective: Boolean): String {
     return ""
 }
 
+// A template can override either component without replacing the other.
+// Keep inherited dates separate from the note exposed by reports and tags.
+fun postingDay(p: Posting, auxiliary: Boolean): String {
+    val ownDay = noteDay(p.note,auxiliary)
+    borrow val source = p.inheritedDates
+    if (ownDay != "" || source == null) return ownDay
+    return if (auxiliary) source.auxiliary.clone() else source.primary.clone()
+}
+
+fun transactionAux(t: Transaction): String {
+    val day = noteDay(t.note,true)
+    if (day != "") return date(day,before(t.date,"/"))
+    if (t.effective != t.date || before(t.header," ").contains("=")) return t.effective.clone()
+    return ""
+}
+
+fun postingAux(t: Transaction, p: Posting): String {
+    val day = postingDay(p,true)
+    return if (day == "") transactionAux(t) else date(day,before(t.date,"/"))
+}
+
+fun useAuxDate(o: Options): Boolean = o.has("--effective") && !o.has("--primary-date")
+
 fun dateOf(t: Transaction, o: Options): String {
-    val use = o.has("--effective") && !o.has("--primary-date")
-    val fromNote = noteDay(t.note,use)
-    if (fromNote != "") return date(fromNote,before(t.date,"/"))
-    return if (use) t.effective.clone() else t.date.clone()
+    if (useAuxDate(o)) {
+        val aux = transactionAux(t)
+        if (aux != "") return aux
+    }
+    return primaryDate(t)
+}
+
+fun primaryDate(t: Transaction): String {
+    val day = noteDay(t.note,false)
+    return if (day == "") t.date.clone() else date(day,before(t.date,"/"))
 }
 
 fun postDate(t: Transaction, p: Posting, o: Options): String {
-    val use = o.has("--effective") && !o.has("--primary-date")
-    val day = noteDay(p.note,use)
-    if (day == "") return dateOf(t,o)
+    if (useAuxDate(o)) {
+        val aux = postingAux(t,p)
+        if (aux != "") return aux
+    }
+    return primaryPostDate(t,p)
+}
+
+fun primaryPostDate(t: Transaction, p: Posting): String {
+    val day = postingDay(p,false)
+    if (day == "") return primaryDate(t)
     return date(day,before(t.date,"/"))
 }
 

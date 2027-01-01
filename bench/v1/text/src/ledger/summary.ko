@@ -80,7 +80,7 @@ fun orderOpeningGroups(inout keys: MutableList<String>): Unit {
 fun openingPost(name: String, kind: String, symbol: String, n: Long, offset: Boolean, styles: MutableMap<String,Style>): Posting {
     val style = styles[before(symbol,"\0")] ?: unitStyle()
     val value = Amount(symbol.clone(),n,style)
-    return Posting(name.clone(),copyAmount(value),value,"","","",kind != "",false,kind.clone(),0,offset,false)
+    return Posting(name.clone(),copyAmount(value),value,"","","",kind != "",false,kind.clone(),0,offset,false,null)
 }
 
 // A register shows the explicit offset even for a single currency. Group

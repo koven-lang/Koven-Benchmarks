@@ -53,7 +53,7 @@ fun durationPost(name: String, seconds: Long, line: Int, marker: String): Postin
     if (abs(seconds) > 9223372036L) unsupported("time span")
     val n = seconds*1000000000L
     val a = Amount("s",n,unitStyle())
-    return Posting(name.clone(),copyAmount(a),a,"","${seconds}s",marker.clone(),false,false,name.clone(),line,false,false)
+    return Posting(name.clone(),copyAmount(a),a,"","${seconds}s",marker.clone(),false,false,name.clone(),line,false,false,null)
 }
 
 // The time ledger counts whole seconds. A day-break creates individual

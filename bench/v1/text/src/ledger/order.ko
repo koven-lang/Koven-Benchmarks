@@ -4,17 +4,21 @@ import koven.time.systemNow
 import koven.algorithms.*
 
 class LastRow(var transaction: Int, var day: String, var payee: String)
-class OrderKey(val text: String, val n: Long, val sign: Int)
-class Order(val id: Int, val index: Int, val keys: MutableList<OrderKey>)
+class OrderKey(val text: String, val n: Long, val sign: Int, val predicate: Boolean)
+class Order(val id: Int, val index: Int, val run: Int, val sequence: Int, val keys: MutableList<OrderKey>)
 
 fun ordering(x: Order, y: Order): Int {
+    if (x.run != y.run) return x.run-y.run
+    val position = x.sequence-y.sequence
     var i = 0
     while (i < x.keys.size) {
-        val c = compareKeys(x.keys,y.keys,i)
+        // Compare the incoming posting against the earlier posting even
+        // when the heap visits the pair in reverse diagnostic order.
+        val c = if (position < 0) -compareKeys(y.keys,x.keys,i) else compareKeys(x.keys,y.keys,i)
         if (c != 0) return c
         i = i+1
     }
-    return if (x.id == y.id) x.index-y.index else x.id-y.id
+    return position
 }
 
 fun compareKeys(a: MutableList<OrderKey>, b: MutableList<OrderKey>, i: Int): Int {
@@ -22,6 +26,13 @@ fun compareKeys(a: MutableList<OrderKey>, b: MutableList<OrderKey>, i: Int): Int
 }
 
 fun compareOne(a: OrderKey, b: OrderKey): Int {
+    // Sort values simplify false to integer zero but retain true as a
+    // Boolean. A later key matters only when earlier keys compare equal.
+    if (a.predicate && b.predicate && a.n != b.n) {
+        reportEvalError("While comparing if ${a.n} is less than ${b.n}:\n")
+        if (a.n == 0L) die("Cannot compare an integer to a boolean")
+        die("Cannot compare a boolean to an integer")
+    }
     val sign = a.sign
     if (a.text < b.text) return -sign
     if (a.text > b.text) return sign
@@ -52,39 +63,62 @@ fun collectOrder(t: Transaction, posts: MutableList<Posting>, o: Options,
         if (!selected(t,p,o) || (p.units.n == 0L && !o.has("--empty") && !o.has("--amount"))) continue
         if (o.has("--exchange") && fixedHolding(p.raw) && p.weight.n == 0L &&
             !o.has("--empty") && !o.has("--amount")) continue
-        order.add(Order(t.id,index,mutableListOf()))
+        order.add(Order(t.id,index,0,order.size,mutableListOf()))
     }
 }
 
-// A single selected posting never reaches the comparator.
-fun sortPostings(entries: MutableList<Entry>, book: Book, o: Options, inout order: MutableList<Order>): Unit {
+// A report-wide sort runs first. --sort-xacts sorts each contiguous
+// transaction left in that stream, never joining separated fragments.
+fun sortRun(order: MutableList<Order>, i: Int, within: Boolean): Int {
+    if (!within) return 0
+    if (i == 0 || order[i-1].id != order[i].id) return i
+    return order[i-1].run
+}
+
+fun singleOrder(order: MutableList<Order>, i: Int, run: Int): Boolean =
+    run == i && (i+1 == order.size || order[i+1].id != order[i].id)
+
+// The reference appends transaction keys to the cached report keys.
+// Only ties in the first pass can be reordered in the second pass.
+fun transactionSort(o: Options): String =
+    if (o.has("--sort")) o.opt("--sort")+","+o.opt("--sort-xacts") else o.opt("--sort-xacts")
+
+fun sortPostings(entries: MutableList<Entry>, book: Book, o: Options, within: Boolean, expr: String, inout order: MutableList<Order>): Unit {
     if (order.size < 2) return
-    val sorts = expressions(o.opt("--sort"))
+    val sorts = expressions(expr)
+    var sorted = true
     var i = 0
     while (i < order.size) {
         val id = order[i].id
         val index = order[i].index
-        order[i] = postingOrder(entries[id],index,sorts,book,o)
+        val run = sortRun(order,i,within)
+        val keys: MutableList<OrderKey> = if (within && singleOrder(order,i,run)) mutableListOf()
+                   else postingOrderKeys(entries[id].transaction,entries[id].posts[index],sorts,book,o)
+        order[i] = Order(id,index,run,i,keys)
+        if (i > run && ordering(order[i],order[i-1]) < 0) sorted = false
         i = i+1
     }
-    order.sortWith { x, y -> ordering(x,y) }
+    if (!sorted) order.sortWith { x, y -> ordering(x,y) }
 }
 
-fun postingOrder(e: Entry, index: Int, sorts: MutableList<String>, book: Book, o: Options): Order =
-    postingOrderKeys(e.transaction,e.posts[index],index,sorts,book,o)
-
-fun postingOrderKeys(t: Transaction, p: Posting, index: Int, sorts: MutableList<String>, book: Book, o: Options): Order {
+fun postingOrderKeys(t: Transaction, p: Posting, sorts: MutableList<String>, book: Book, o: Options): MutableList<OrderKey> {
     var keys: MutableList<OrderKey> = mutableListOf()
     for (part in sorts) {
         val raw = part.trim()
         if (raw == "") continue
-        val sign = if (raw.startsWith("-")) -1 else 1
+        // A leading minus reverses a complete key, but in -amount < 50
+        // it belongs to the comparison's left operand.
+        val sign = if (raw.startsWith("-") && scanExpression(raw.toCharArray(),"",false).at < 0) -1 else 1
         val term = if (sign == -1) rest(raw,1) else raw.clone()
-        if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign))
-        else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign))
-        else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign))
+        if (term == "account" || term == "A") keys.add(OrderKey(p.account.clone(),0L,sign,false))
+        else if (term == "date" || term == "d") keys.add(OrderKey(postDate(t,p,o),0L,sign,false))
+        else if (term == "payee" || term == "P") keys.add(OrderKey(postPayee(t,p,o),0L,sign,false))
         else {
             var env = bindings(t,p,o)
+            // Sorting precedes running totals. Both posting getters fall
+            // back to the raw amount, before any display transformation.
+            env["total"] = resolve(env,"amount")
+            env["O"] = resolve(env,"amount")
             if (o.has("--exchange")) env["display_amount"] = valOf(p.weight)
             checkSortName(term,env,false)
             val v = evalExpression(term,&env,0)
@@ -101,12 +135,12 @@ fun postingOrderKeys(t: Transaction, p: Posting, index: Int, sorts: MutableList<
                 if (converted.symbol == base.symbol && !target.contains(",") &&
                     !target.contains(":") && !target.contains("=") &&
                     canonicalName(book.names,"commodity",exchangeTarget(target)) != canonicalName(book.names,"commodity",base.symbol)) {
-                    keys.add(OrderKey("",0L,sign))
-                } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign))
-            } else keys.add(OrderKey(v.text.clone(),v.n,sign))
+                    keys.add(OrderKey("",0L,sign,false))
+                } else keys.add(OrderKey(converted.symbol.clone(),converted.n,sign,false))
+            } else keys.add(OrderKey(v.text.clone(),v.n,sign,v.kind == 4))
         }
     }
-    return Order(t.id,index,keys)
+    return keys
 }
 
 // Keep the running total over the selected sequence even where --display,
@@ -448,7 +482,7 @@ fun adjustSettlements(t: Transaction, p: Posting, styles: MutableMap<String,Styl
         val amount = if (cancel || (valued && !reduced && o.has("--unround"))) difference else rounded(difference,style.precision)
         if (amount == 0L || (!valued && difference == amount/2L)) continue
         val value = Amount(symbol.clone(),difference,style)
-        val adj = Posting("<Adjustment>",copyAmount(value),value,"","","",false,false,"",p.line,true,false)
+        val adj = Posting("<Adjustment>",copyAmount(value),value,"","","",false,false,"",p.line,true,false,null)
         if (!matchFilters(o.filters,t,adj,o,1) || !matchFilters(o.filters,t,adj,o,2)) continue
         if (o.has("--display")) {
             var env = bindings(t,adj,o)
@@ -670,7 +704,7 @@ fun renderCompound(t: Transaction, account: String, kind: String, change: Mutabl
                    styles: MutableMap<String,Style>, o: Options, inout window: RegisterWindow,
                    sums: MutableMap<String,Long>, symbols: MutableList<String>, inout last: LastRow, filtered: Boolean): Unit {
     val zero = Amount("",0L,unitStyle())
-    val row = Posting(account.clone(),copyAmount(zero),zero,"","","",kind != "",false,kind.clone(),0,true,false)
+    val row = Posting(account.clone(),copyAmount(zero),zero,"","","",kind != "",false,kind.clone(),0,true,false,null)
     val sum = totals(sums,symbols,styles,"",0,o)
     if (!filtered && (o.filters.size > 0 || o.has("--display"))) {
         var env = bindings(t,row,o)
@@ -763,7 +797,7 @@ fun firstQuote(t: Transaction, p: Posting, pending: MutableMap<String,Long>, sty
         if (p.implied) return
     }
     val units = if (priced) copyAmount(delta) else copyAmount(p.units)
-    val q = Posting("<Revalued>",units,delta,"","","",false,false,"",0,true,false)
+    val q = Posting("<Revalued>",units,delta,"","","",false,false,"",0,true,false,null)
     renderPosting(t,q,styles,o,&window,&sums,&symbols,&last)
 }
 
@@ -823,7 +857,7 @@ fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: Str
                  inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Boolean {
     // Grouping rewrites the transaction header. Revaluation rows keep their
     // quote dates and their identity even when the report groups ordinary rows.
-    val rollup = (o.has("--equity") && o.has("--depth")) || o.has("interval") || o.has("--by-payee") || o.has("--dow") ||
+    val rollup = (o.has("--depth") && !o.has("--group-by")) || o.has("interval") || o.has("--by-payee") || o.has("--dow") ||
         o.has("--subtotal") || o.has("--collapse") || o.has("--collapse-if-zero")
     val head = if (o.has("--head")) integer(o.opt("--head")) else 0
     val tail = if (o.has("--tail")) integer(o.opt("--tail")) else 0
@@ -833,7 +867,8 @@ fun registerRows(entries: MutableList<Entry>, book: Book, o: Options, title: Str
     var order: MutableList<Order> = mutableListOf()
     if (!aggregate) {
         for (e in entries) { collectOrder(e.transaction,e.posts,o,&order) }
-        if (o.has("--sort")) sortPostings(entries,book,o,&order)
+        if (o.has("--sort")) sortPostings(entries,book,o,false,o.opt("--sort"),&order)
+        if (o.has("--sort-xacts")) sortPostings(entries,book,o,true,transactionSort(o),&order)
     }
     // Count the tail window against the same opening balance without
     // adding its postings to the balance used for actual display.
@@ -924,7 +959,7 @@ fun registerChanges(first: String, last: String, open: MutableMap<String,Long>, 
             if (net == 0L) date = ""
             else {
                 val a = quantity(net,target,book.styles)
-                val adjusted = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false)
+                val adjusted = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false,null)
                 merged.add(Entry(renamed(old.transaction,merged.size),mutableListOf(adjusted)))
             }
         } else {
@@ -987,7 +1022,7 @@ fun registerPass(entries: MutableList<Entry>, order: MutableList<Order>, book: B
                     } else {
                         val t = renamed(events[0].transaction,-2-i)
                         val amount = quantity(n,target,book.styles)
-                        val row = Posting("<Revalued>",copyAmount(amount),amount,"","","",false,false,"",0,false,false)
+                        val row = Posting("<Revalued>",copyAmount(amount),amount,"","","",false,false,"",0,false,false,null)
                         renderPosting(t,row,book.styles,o,&window,&sums,&symbols,&last)
                     }
                 }

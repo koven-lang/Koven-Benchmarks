@@ -12,7 +12,7 @@ fun lotOffset(p: Posting, source: Posting, quantity: Long, weight: Long, generat
     val cost = Amount(source.weight.symbol.clone(),-weight,source.weight.style)
     val raw = if (hasDetails(source.raw)) source.raw.clone() else ""
     return Posting(p.account.clone(),units,cost,p.note.clone(),raw,p.marker.clone(),p.virtual,true,
-        p.original.clone(),p.line,generated,p.separateNote)
+        p.original.clone(),p.line,generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 // Without a trade the balancing components are the original commodities,
@@ -209,7 +209,7 @@ fun paymentTerms(posts: MutableList<Posting>, o: Options): MutableList<Posting> 
         if (p.virtual || !hasTrade(p.raw)) terms.add(copyPost(p))
         else {
             val units = settlementCost(p,o)
-            val term = Posting(p.account.clone(),copyAmount(units),units,"","","",false,false,"",p.line,false,false)
+            val term = Posting(p.account.clone(),copyAmount(units),units,"","","",false,false,"",p.line,false,false,null)
             if (paymentLot(p)) terms.add(paymentTerm(term,p,o)) else terms.add(term)
         }
     }

@@ -37,14 +37,21 @@ fun autoCommand(expr: String, line: String, no: Int, o: Options, rules: MutableL
     return true
 }
 
+// Only predicates and checks use primary dates. Generated amounts
+// and subsequent reports still evaluate against the selected date.
+fun autoIncluded(t: Transaction, p: Posting, o: Options, filter: String): Boolean {
+    var env = bindingsAt(t,p,o,primaryPostDate(t,p))
+    return truth(evalExpression(filter,&env,0))
+}
+
 fun testAuto(t: Transaction, p: Posting, o: Options, expr: String, depth: Int): Boolean {
     if (depth > 32) unsupported("automation depth")
-    if (expr.startsWith("expr ")) return included(t,p,o,rest(expr,5))
+    if (expr.startsWith("expr ")) return autoIncluded(t,p,o,rest(expr,5))
     if (expr.contains(" or ")) return testAuto(t,p,o,before(expr," or "),depth+1) || testAuto(t,p,o,after(expr," or "),depth+1)
     if (expr.contains(" and ")) return testAuto(t,p,o,before(expr," and "),depth+1) && testAuto(t,p,o,after(expr," and "),depth+1)
     if (expr.contains(" & ")) return testAuto(t,p,o,before(expr," & "),depth+1) && testAuto(t,p,o,after(expr," & "),depth+1)
     if (expr.startsWith("not ")) return !testAuto(t,p,o,rest(expr,4),depth+1)
-    if (expr.startsWith("d>") || expr.startsWith("d<")) return included(t,p,o,"date"+rest(expr,1))
+    if (expr.startsWith("d>") || expr.startsWith("d<")) return autoIncluded(t,p,o,"date"+rest(expr,1))
     val fold = o.has("--ignore-diacritics")
     if (expr.startsWith("@")) return accepts(reportMask(unquote(rest(expr,1).trim()),false,fold),t.payee)
     if (expr.startsWith("%")) return accepts(reportMask(unquote(rest(expr,1).trim()),false,fold),memo(t,p))
@@ -64,13 +71,20 @@ fun generatedAmount(t: Transaction, p: Posting, expr: String, o: Options, inout 
 
 fun extendedPost(p: Posting, note: String): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 
 fun generatedCost(p: Posting, value: Amount, o: Options): Amount {
     if (value.symbol != p.units.symbol || p.weight.symbol == value.symbol || p.units.n == 0L) return copyAmount(value)
     val paid = costBasis(p,o)
     val n = if (value.n == p.units.n) paid.n else multiply(paid.n,divide(value.n,p.units.n))
     return Amount(paid.symbol.clone(),n,paid.style)
+}
+
+fun sourceDates(p: Posting): PostingDates? {
+    val primary = postingDay(p,false)
+    val auxiliary = postingDay(p,true)
+    if (primary == "" && auxiliary == "") return null
+    return PostingDates(primary,auxiliary)
 }
 
 fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<String>, line: Int,
@@ -88,7 +102,7 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
             continue
         }
         if (raw.startsWith("assert ") || raw.startsWith("check ")) {
-            if (!included(t,p,o,after(raw," "))) {
+            if (!autoIncluded(t,p,o,after(raw," "))) {
                 if (raw.startsWith("assert ")) die("Transaction assertion failed: "+after(raw," "))
                 warning(o,p.line,"Transaction check failed: ("+after(raw," ")+")",line)
             }
@@ -122,13 +136,13 @@ fun additions(t: Transaction, p: Posting, o: Options, actions: MutableList<Strin
         if (hasCost) {
             var names: MutableMap<String,String> = mutableMapOf()
             val full = posting(key,key,at,expr,marker,note,false,"",o.has("--decimal-comma"),names,&styles,o)
-            added.add(Posting(account,value,copyAmount(full.weight),note,expr,marker,virtual,false,key.clone(),at,true,false))
+            added.add(Posting(account,value,copyAmount(full.weight),note,expr,marker,virtual,false,key.clone(),at,true,false,sourceDates(p)))
             continue
         }
         val weight = generatedCost(p,value,o)
         val annotated = coefficient && hasDetails(p.raw) && !hasTrade(p.raw)
         val stored = if (annotated) p.raw.clone() else text.clone()
-        added.add(Posting(account,value,weight,note,stored,marker,virtual,false,key.clone(),at,true,false))
+        added.add(Posting(account,value,weight,note,stored,marker,virtual,false,key.clone(),at,true,false,sourceDates(p)))
     }
     return header
 }

@@ -3,20 +3,18 @@ import koven.text.*
 import koven.algorithms.*
 import dates.days
 
-// Assertions can see only prior postings, then exclude those dated later.
+// Assertions can see only prior postings, subject to the active date cutoff.
 // Keep the ordering of the source journal, not the final report sort.
-class Prior(val account: String, val day: String, val actual: String, val symbol: String, val amount: Long,
+class Prior(val account: String, val day: String, val symbol: String, val amount: Long,
             val virtual: Boolean, val lot: String, val formula: String, val tagged: String)
 
 fun record(t: Transaction, p: Posting, o: Options, inout history: MutableList<Prior>): Unit {
     if (p.units.n == 0L) return
-    val primary = noteDay(p.note,false)
-    val actual = if (primary != "") date(primary,before(t.date,"/")) else t.date.clone()
     val annotated = o.has("balance-lots") && (hasTrade(p.raw) || hasDetails(p.raw) || inferredLot(p,o))
     val lot = if (annotated) lotAnnotation(basicLot(t,p,o)) else ""
     val formula = if (annotated) writtenValue(p.raw) else ""
     val tagged = if (annotated && formula == "" && p.note.contains(":")) noteValuation(t,p,o) else ""
-    history.add(Prior(p.account.clone(),postDate(t,p,o),actual,p.units.symbol.clone(),p.units.n,p.virtual,lot,formula,tagged))
+    history.add(Prior(p.account.clone(),postDate(t,p,o),p.units.symbol.clone(),p.units.n,p.virtual,lot,formula,tagged))
 }
 
 // An unannotated target can cancel the plain component of an account.
@@ -66,7 +64,7 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     val target = canonicalAmount(amount(value,defaultUnit,comma),names)
     val named = !expression && hasDetails(text)
     val wanted = Posting(p.account.clone(),copyAmount(target),copyAmount(target),"",text.clone(),"",p.virtual,false,
-                         p.original.clone(),p.line,false,false)
+                         p.original.clone(),p.line,false,false,null)
     val lot = if (named) lotAnnotation(basicLot(t,wanted,o)) else ""
     val formula = writtenValue(text)
     // A directive gives the plain spelling and its valued spelling the same identity.
@@ -86,15 +84,16 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     if (p.implied && !named) add(&parts,code(target.symbol,""),target.n)
     val date = postDate(t,p,o)
     var prior: MutableMap<String,Long> = mutableMapOf()
-    val effective = o.has("--effective") && (before(t.header," ").contains("=") || p.note.contains("=") || t.note.contains("[="))
+    // Without an auxiliary date, effective-mode assertions count every
+    // earlier line, even if its posting date falls after this one.
+    val fileOrder = o.has("--check-in-file-order") || (useAuxDate(o) && postingAux(t,p) == "")
     var real = false
     for (item in history) {
         if (item.account == p.account && !item.virtual) real = true
     }
     for (item in history) {
         if (p.account != item.account || (!p.virtual && item.virtual && real)) continue
-        val day = if (effective) item.day.clone() else item.actual.clone()
-        if (day > date && !o.has("--check-in-file-order")) continue
+        if (!fileOrder && item.day > date) continue
         if (named) {
             if (item.symbol != target.symbol || item.lot != lot) continue
             val held = if (item.formula == "") inherited.clone() else item.formula.clone()
@@ -148,7 +147,7 @@ fun checkBalance(p: Posting, t: Transaction, o: Options, row: Int, source: Strin
     val units = Amount(symbol.clone(),delta,style)
     val written = if (suffix == "") "= "+text else stringOf(valOf(units))+suffix
     val assigned = Posting(p.account.clone(),copyAmount(units),units,p.note.clone(),written,p.marker.clone(),
-        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
     if (suffix.contains(" {")) return withWeight(assigned,costBasis(assigned,o))
     return assigned
 }
@@ -183,12 +182,12 @@ fun assignmentIndex(posts: MutableList<Posting>, virtual: Boolean,
 fun correctedAssignment(p: Posting, n: Long): Posting {
     val amount = Amount(p.units.symbol.clone(),n,p.units.style)
     return Posting(p.account.clone(),copyAmount(amount),amount,p.note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.virtual,false,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 fun copyPost(p: Posting): Posting =
     Posting(p.account.clone(),copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
-            p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+            p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 
 // A lot accepts year/month[/day] or month/day. Validate the spelling
 // before date() can reinterpret a final year as a leading one.
@@ -265,7 +264,7 @@ fun virtualOffset(p: Posting, key: String, n: Long, styles: MutableMap<String,St
     val cost = if (costs.contains(key)) Amount(unit.clone(),-amountFor(costs,key),styles[unit] ?: unitStyle())
         else copyAmount(units)
     return Posting(p.account.clone(),units,cost,p.note.clone(),"",p.marker.clone(),
-        true,true,p.original.clone(),p.line,generated,p.separateNote)
+        true,true,p.original.clone(),p.line,generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 fun pairedVirtual(posts: MutableList<Posting>, styles: MutableMap<String,Style>, inout history: MutableList<Prior>,

@@ -163,7 +163,7 @@ fun reducePosting(p: Posting, conversions: MutableMap<String,Conversion>, o: Opt
     val a = reduceAmount(p.units,conversions,unitLotReport(o))
     val weight = if (cost) copyAmount(p.weight) else copyAmount(a)
     return Posting(p.account.clone(),a,weight,p.note.clone(),p.raw.clone(),p.marker.clone(),
-        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 fun reduceAmount(input: Amount, conversions: MutableMap<String,Conversion>, exact: Boolean): Amount {
@@ -456,7 +456,7 @@ fun priceLineText(q: Quote, styles: MutableMap<String,Style>, o: Options): Strin
     if (o.has("projection")) {
         val t = Transaction(0,q.day.clone(),q.day.clone(),"","","","","")
         val amount = Amount(q.target.clone(),rate,style)
-        val post = Posting(q.source.clone(),copyAmount(amount),copyAmount(amount),"","","",false,false,"",0,false,false)
+        val post = Posting(q.source.clone(),copyAmount(amount),copyAmount(amount),"","","",false,false,"",0,false,false,null)
         return formatted(o.opt("--format"),t,post,o,value,value)
     }
     if (o.has("--format")) {

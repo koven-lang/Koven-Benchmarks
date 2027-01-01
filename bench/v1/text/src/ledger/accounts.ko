@@ -312,16 +312,36 @@ fun orderedNames(names: MutableList<String>, data: Accounts, o: Options): Mutabl
     }
     // The reference walks the complete tree, then hides unselected
     // accounts. A zero key compares numerically even between currencies.
-    // Keep the short stable insertion pass used by libc++ for pointers.
     if (rawBalanceOrder(o) && result.size <= 128) {
+        // Filtered accounts can contribute a scalar zero between two
+        // annotated commodities. Their ordering is not transitive. Match
+        // the host's comparison sequence rather than removing hidden rows.
+        val split = o.has("gnu-sort") && result.size <= 14 && result.size > 1
+        val mid = if (split) (result.size+1)/2 else result.size
         var i = 1
         while (i < result.size) {
+            val start = if (i < mid) 0 else mid
             var j = i
-            while (j > 0 && accountOrder(result[j],result[j-1],order,data,o,mixed) < 0) {
+            while (j > start && accountOrder(result[j],result[j-1],order,data,o,mixed) < 0) {
                 result.swap(j,j-1)
                 j = j-1
             }
             i = i+1
+        }
+        if (split) {
+            var merged: MutableList<String> = mutableListOf()
+            var left = 0
+            var right = mid
+            while (left < mid || right < result.size) {
+                if (left == mid || (right < result.size && accountOrder(result[right],result[left],order,data,o,mixed) < 0)) {
+                    merged.add(result[right].clone())
+                    right = right+1
+                } else {
+                    merged.add(result[left].clone())
+                    left = left+1
+                }
+            }
+            return merged
         }
     } else result.sortWith { a,b -> accountOrder(a,b,order,data,o,mixed) }
     return result

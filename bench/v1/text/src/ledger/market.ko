@@ -353,7 +353,7 @@ fun pricePosting(t: Transaction, p: Posting, day: String, book: Book, o: Options
     val n = if (use && !rawCsv && !registerGain(o) && !registerQuote(o) && !multiExchange(o) && !o.has("--plopen") && !historicalRegister(o) && !o.settlements.contains(a.symbol) && !unitConversion(p.units,a,book.styles) && o.command != "bal" && a.symbol != p.units.symbol &&
         (roundedRegister(o) || (!o.has("--unround") && !o.has("--no-rounding")))) rounded(a.n,displayStyle.precision) else a.n
     return Posting(p.account.clone(),copyAmount(p.units),Amount(a.symbol.clone(),n,displayStyle),p.note.clone(),
-        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Options): Long {
@@ -386,7 +386,7 @@ fun difference(t: Transaction, p: Posting, current: Posting, book: Book, o: Opti
 }
 
 fun withWeight(p: Posting, own paid: Amount): Posting {
-    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+    return Posting(p.account.clone(),copyAmount(p.units),paid,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 // With -H, -V and -X apply market twice: first at the posting
@@ -650,7 +650,7 @@ fun appendChange(base: Amount, current: Amount, change: Long, firstQuote: Boolea
     if (delta == 0L && !firstQuote) return
     val amount = quantity(delta,current.symbol,book.styles)
     val units = if (firstQuote) copyAmount(base) else copyAmount(amount)
-    val p = Posting("<Revalued>",units,amount,"","","",false,paired,"",0,false,false)
+    val p = Posting("<Revalued>",units,amount,"","","",false,paired,"",0,false,false,null)
     val t = Transaction(result.size,label.clone(),label.clone(),"","","Commodities revalued","","revaluation")
     result.add(Entry(t,mutableListOf(p)))
 }
@@ -982,7 +982,7 @@ fun appendEquity(gains: MutableMap<String,Long>, projected: Boolean, projectedGa
         val account = if (custom == "") fallback.clone() else custom.clone()
         // The synthetic posting carries the cleared component as its
         // units and the whole adjustment as its display weight.
-        val post = Posting(account,quantity(-cleared,s,book.styles),amount,"","","",false,false,"",0,false,false)
+        val post = Posting(account,quantity(-cleared,s,book.styles),amount,"","","",false,false,"",0,false,false,null)
         val t = Transaction(result.size,limit.clone(),limit.clone(),"","","Unrealized","",if (credit) "unrealized-credit" else "unrealized")
         result.add(Entry(t,mutableListOf(post)))
     }

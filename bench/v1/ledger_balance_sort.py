@@ -204,25 +204,29 @@ def diagnostics():
     yield "siblings/flat", chain, ["bal", "--flat", "-S", "missing_column"], 1
 
 
-def originals(reader, repo, ref, app, env):
+def originals(reader, repo, ref, app, env, transactions=False):
     """Check against both Ledger and the assertions in the pinned tests."""
     paths = []
     for section in ("baseline", "manual", "regress"):
         for path in sorted((repo / "test" / section).glob("*.test")):
             content = path.read_bytes()
-            if b"--sort" in content or b" -S" in content:
+            if b"--sort" in content or b" -S" in content or (transactions and b"--period-sort" in content):
                 paths.append(path.relative_to(repo))
-    verify(repo, paths, SORT_INPUTS)
+    transaction_inputs = "05e26082d2fd4465f000cb1f4e161ae754930684c1ade3ef72c593191d60cb73"
+    verify(repo, paths, transaction_inputs if transactions else SORT_INPUTS)
     rows = {}
     for relative in paths:
         path = repo / relative
         content = path.read_bytes()
         with reader.RegressFile(path) as tests:
             while case := tests.read_test():
-                if not case.command.startswith(("bal ", "balance ")):
+                if not transactions and not case.command.startswith(("bal ", "balance ")):
                     continue
                 args = shlex.split(case.command)
-                if "--sort" not in args and "-S" not in args:
+                if transactions:
+                    if not any(x.split("=")[0] in ("--sort-all", "--sort-xacts", "--period-sort") for x in args):
+                        continue
+                elif "--sort" not in args and "-S" not in args:
                     continue
                 key = f"{relative.parent.name}/{path.name}#{tests.line_num}"
                 if key in rows or any(x in args for x in ("|", "-f", "--script", "--init-file", "--import")):
@@ -236,12 +240,12 @@ def originals(reader, repo, ref, app, env):
                     print("different", key, args)
                 rows[key] = dict(data=digest(content), args=args, reference=evidence(a),
                                  candidate=evidence(b), match=a == b)
-    if len(rows) != 65:
-        raise ValueError("upstream balance sort inventory changed")
+    if len(rows) != (17 if transactions else 65):
+        raise ValueError("upstream sort inventory changed")
     return rows
 
 
-def check(app, ref, repo, output, upstream=False):
+def check(app, ref, repo, output, upstream=False, register=False):
     verify(repo, [Path("test/RegressTests.py"), Path("test/LedgerHarness.py")], READER)
     sys.path.insert(0, str(repo / "test"))
     from LedgerHarness import sanitized_env
@@ -249,15 +253,22 @@ def check(app, ref, repo, output, upstream=False):
     binaries = [digest(exe.read_bytes()) for exe in (ref, app)]
     if binaries[0] == binaries[1]:
         raise ValueError("expected distinct executables")
-    if upstream:
+    if upstream or register:
         import RegressTests
         from LedgerHarness import LedgerHarness
         RegressTests.harness = LedgerHarness(ref, repo)
-        rows = originals(RegressTests, repo, ref, app, env)
+        rows = originals(RegressTests, repo, ref, app, env, register)
     else:
-        rows, seen = {}, set()
-        normal = ((key, data, command, None) for key, data, command in cases())
-        for key, source, command, status in chain(normal, diagnostics()):
+        rows = {}
+    if not upstream:
+        seen = set()
+        if register:
+            from ledger_register_cases import register_cases
+            inputs = register_cases()
+        else:
+            normal = ((key, data, command, None) for key, data, command in cases())
+            inputs = chain(normal, diagnostics())
+        for key, source, command, status in inputs:
             args = ["--args-only", "--columns=80", "--now=2030/06/15", "-f", "-", *command]
             data = source.encode()
             identity = digest(data), tuple(args)
@@ -265,20 +276,23 @@ def check(app, ref, repo, output, upstream=False):
                 raise ValueError(("duplicate", key))
             seen.add(identity)
             a, b = [run(exe, args, data, env) for exe in (ref, app)]
+            if register and status == 0 and a[1]:
+                raise ValueError(("expected empty report", key, a))
             if a[0] != (status or 0) or bool(a[2]) != bool(status) or (status is None and not a[1]):
                 raise ValueError((key, a))
             rows[key] = dict(data=identity[0], args=args, reference=evidence(a), candidate=evidence(b), match=a == b)
-        if len(rows) != 609:
-            raise ValueError("missing balance sort coverage")
+        if len(rows) != (217 if register else 609):
+            raise ValueError("missing sort coverage")
     if binaries != [digest(exe.read_bytes()) for exe in (ref, app)]:
         raise ValueError("executable changed during replay")
     output.write_text(json.dumps(dict(binaries=binaries, cases=rows), indent=2) + "\n")
     matched = sum(row["match"] for row in rows.values())
-    print("account order", matched, "/", len(rows))
+    print("transaction order" if register else "account order", matched, "/", len(rows))
     return int(matched != len(rows))
 
 
 if __name__ == "__main__":
     upstream = sys.argv[1:2] == ["--upstream"]
-    paths = sys.argv[2:] if upstream else sys.argv[1:]
-    sys.exit(check(*(Path(arg).resolve() for arg in paths), upstream=upstream))
+    register = sys.argv[1:2] == ["--register"]
+    paths = sys.argv[2:] if upstream or register else sys.argv[1:]
+    sys.exit(check(*(Path(arg).resolve() for arg in paths), upstream=upstream, register=register))

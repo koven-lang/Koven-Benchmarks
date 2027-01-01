@@ -53,7 +53,7 @@ fun exchangeChange(t: Transaction, quote: Boolean, settle: Boolean, open: Mutabl
         if (delta == 0L) return
         if (quote) {
             val a = quantity(delta,target,book.styles)
-            val row = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false)
+            val row = Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false,null)
             renderPosting(t,row,book.styles,o,&window,&sums,&symbols,&last)
         } else if (settle) {
             // The next converted posting reconciles its rounded total and
@@ -114,7 +114,7 @@ fun gainChange(open: MutableMap<String,Long>, first: String, day: String, label:
     for ((symbol,n) in change) {
         if (n == 0L) continue
         val a = quantity(n,symbol,book.styles)
-        posts.add(Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false))
+        posts.add(Posting("<Revalued>",copyAmount(a),a,"","","",false,false,"",0,false,false,null))
     }
     if (posts.size == 0) return
     val t = Transaction(result.size,label.clone(),label.clone(),"","","Commodities revalued","","revaluation")

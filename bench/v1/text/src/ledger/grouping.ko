@@ -81,8 +81,12 @@ fun projected(t: Transaction, p: Posting, o: Options, book: Book, matched: Boole
     val header = if (book.rewrites.size > 0 && !o.has("--date"))
         Transaction(sourceId,t.date.clone(),t.effective.clone(),t.marker.clone(),t.code.clone(),payee,t.note.clone(),"projected")
     else Transaction(sourceId,day.clone(),day,p.marker.clone(),t.code.clone(),payee,t.note.clone(),"projected")
+    // A projected header loses the original "=" marker, including
+    // an explicit auxiliary date equal to the primary date.
+    val aux = postingAux(t,p)
+    val dates = if (aux == "") copyDates(p.inheritedDates) else PostingDates(postingDay(p,false),aux)
     val post = Posting(account,copyAmount(p.units),copyAmount(p.weight),p.note.clone(),p.raw.clone(),
-        p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.marker.clone(),p.virtual,p.implied,p.original.clone(),p.line,p.generated,p.separateNote,dates)
     return ReportPost(group,matched,header,post)
 }
 
@@ -136,7 +140,7 @@ fun addDepthPost(p: Posting, depth: Int, inout items: MutableList<Posting>,
     } else {
         val units = Amount(p.units.symbol.clone(),checkedAdd(items[index].units.n,p.units.n),p.units.style)
         val weight = Amount(p.weight.symbol.clone(),checkedAdd(items[index].weight.n,p.weight.n),p.weight.style)
-        items[index] = Posting(account,units,weight,"","","",false,false,"",0,false,false)
+        items[index] = Posting(account,units,weight,"","","",false,false,"",0,false,false,null)
     }
 }
 

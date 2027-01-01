@@ -54,7 +54,7 @@ fun postAs(p: Posting, account: String, reverse: Boolean): Posting {
     val amount = Amount(p.units.symbol.clone(),n,p.units.style)
     val cost = Amount(p.weight.symbol.clone(),m,p.weight.style)
     return Posting(account.clone(),amount,cost,p.note.clone(),p.raw.clone(),p.marker.clone(),p.virtual,
-        p.implied,p.original.clone(),p.line,p.generated,p.separateNote)
+        p.implied,p.original.clone(),p.line,p.generated,p.separateNote,copyDates(p.inheritedDates))
 }
 
 fun budgetActual(t: Transaction, posts: MutableList<Posting>, o: Options, plans: MutableMap<String,Boolean>,
