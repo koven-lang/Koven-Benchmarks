@@ -130,8 +130,17 @@ fun binding(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
     unsupported(n.kind)
 }
 
-// Filter parameters are lexical closures. $parameters instead enumerate
-// argument values once against the caller's input.
+fun valueParameter(t: MutableList<Node>, def: Int): Boolean =
+    nameAt(t,argAt(t,def,0)).startsWith("$")
+
+// def f($x) evaluates its argument on entry for $x. The bare x/0
+// remains a closure that runs against its invocation site's input.
+fun captureParameter(t: MutableList<Node>, inout p: Pool, slot: Int, def: Int, i: Int,
+                     code: Int, env: Int): Int {
+    val filter = parameterFilter(nameAt(t,argAt(t,def,i)))
+    return p.bind(slot,filter,-2,code,env)
+}
+
 fun scopes(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, slot: Int): MutableList<Int> {
     var result = one(slot)
     val def = p.function(slot)
@@ -143,7 +152,8 @@ fun scopes(t: MutableList<Node>, n: Node, inout p: Pool, x: Int, env: Int, slot:
         if (param.startsWith("$")) {
             val vals = eval(t,code,&p,x,env)
             for (local in result) {
-                for (v in vals) { next.add(p.bind(local,param.clone(),v,-1,-1)) }
+                val filter = captureParameter(t,&p,local,def,i,code,env)
+                for (v in vals) { next.add(p.bind(filter,param.clone(),v,-1,-1)) }
             }
         } else {
             for (local in result) { next.add(p.bind(local,signature(param,0),-2,code,env)) }
@@ -163,7 +173,7 @@ fun call(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: Int
     val bounded = (n.name == "limit" && argc(n) == 2) || (n.name == "first" && argc(n) == 1)
     if (bounded || (slot < 0 && argc(n) == 1 && argumentStream(n.name)) ||
         (slot >= 0 && p.value(slot) != -2 && argc(n) == 1 &&
-        nameAt(t,argAt(t,p.function(slot),0)).startsWith("$"))) {
+        valueParameter(t,p.function(slot)))) {
         return generatedValues(t,id,&p,x,env)
     }
     if (slot < 0) return builtin(t,n,&p,x,env)

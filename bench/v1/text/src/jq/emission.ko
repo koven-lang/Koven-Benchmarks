@@ -271,11 +271,12 @@ fun produce(t: MutableList<Node>, id: Int, n: Node, inout p: Pool, x: Int, env: 
             if (p.value(slot) == -2) {
                 val captured = p.closure(slot)
                 generate(t,code,&p,x,captured,next,&out)
-            } else if (argc(n) == 1 && nameAt(t,argAt(t,code,0)).startsWith("$")) {
+            } else if (argc(n) == 1 && valueParameter(t,code)) {
                 // Bind each argument value before requesting another. The body
                 // keeps the caller's input and the definition's lexical scope.
                 val at = out.pending.size
-                out.pending.add(Receiver(code,slot,x,next,false))
+                val local = captureParameter(t,&p,slot,code,0,arg(n,0),env)
+                out.pending.add(Receiver(code,local,x,next,false))
                 generate(t,arg(n,0),&p,x,env,at,&out)
                 val removed = out.pending.removeLast()
             } else {

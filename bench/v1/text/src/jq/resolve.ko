@@ -2,6 +2,20 @@ package jq
 import koven.text.*
 import pattern.segment
 
+// A $parameter keeps the original lexical filter as well as its value.
+fun parameterFilter(param: String): String {
+    val chars = param.toCharArray()
+    return signature(segment(chars,1,chars.size),0)
+}
+
+fun declareParameter(t: MutableList<Node>, id: Int, inout names: MutableList<String>): Unit {
+    if (kindAt(t,id) == "call") names.add(signature(nameAt(t,id),0))
+    else {
+        declarations(t,id,&names)
+        if (kindAt(t,id) == "var") names.add(parameterFilter(nameAt(t,id)))
+    }
+}
+
 // Collect the union of names bound by alternative destructuring patterns.
 // A name that only occurs in an unselected branch still has the value null.
 fun declarations(t: MutableList<Node>, id: Int, inout names: MutableList<String>): Unit {
@@ -72,9 +86,7 @@ fun resolve(t: MutableList<Node>, id: Int, p: Pool, env: Int, inout names: Mutab
         names.add(signature(nameAt(t,id),arity(t,id)))
         var j = 0
         while (j < arity(t,id)) {
-            val param = argAt(t,id,j)
-            if (kindAt(t,param) == "call") names.add(signature(nameAt(t,param),0))
-            else declarations(t,param,&names)
+            declareParameter(t,argAt(t,id,j),&names)
             j = j+1
         }
         resolve(t,a,p,env,&names,&issues)

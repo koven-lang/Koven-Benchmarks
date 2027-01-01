@@ -210,7 +210,7 @@ jq)
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
     ref="$up/bin/jq"
     sha256sum "$ref" "$WORK/jq" > "$EVIDENCE/jq.sha256"
-    for check in jq_atom_checks jq_line_checks jq_loop_checks jq_error_checks jq_literals jq_diagnostics; do
+    for check in jq_atom_checks jq_line_checks jq_loop_checks jq_parameter_checks jq_error_checks jq_literals jq_diagnostics; do
         python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
     done
     python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"

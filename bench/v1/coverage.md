@@ -1888,3 +1888,9 @@ macOS ARM64，[Koven #1040](https://github.com/Halckon/Koven/commit/b6ee3f146b6c
 ### 上一轮 Linux 回放
 
 [运行 53134067169](https://github.com/koven-lang/Koven-Benchmarks/actions/runs/53134067169) 对应 88ca71e，核对 627 份源码。计时器 94 项、线程池 28 项、HTTP 静态文件 24 项、媒体类型 43 项、tsort 图 16 项通过。Ledger 205 条与 macOS 一致。该运行早于本节文件流变更。
+
+### jq 参数的值与过滤器
+
+[词法参数](jq_parameter_checks.py)覆盖 24 个表达式和两种参数组合。用同一份 1 到 5 的输入，逐项比较退出码、stdout 字节和 stderr，从 2/48 到 48/48。以 `def f($s): [s,$s]; f(input), [inputs]` 为例，$s 捕获第一次读到的 1，裸名 s 在调用者的词法环境里再次执行 input 得到 2。结果为 [2,1] 和 [3,4,5]。另验同名内建过滤器、嵌套遮蔽、参数转发及既有 1283 项定向对照。
+
+多参数仍有差异。`def f($a;$b): [$a,$b]; f(1,2;input),[inputs]` 应为每个 $a 重新读取 input，前后版本均复用第一次输入。插值中途失败和输入取消另行处理。实验版本在连续 64 个带输入的管道插值时发生栈溢出，23 层共享函数定义的重复预判超过 5 秒，已排除该实验。仅保留参数绑定后，同一份 23 层输入约 2.8 ms。此处归为复写实现不足。
