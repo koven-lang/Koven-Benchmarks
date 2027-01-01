@@ -64,9 +64,10 @@ python3 "$driver" goawk 464 corpora goawk
 vectors)
 python3 "$driver" vectors 821 awk_vectors
 ;;
-hash)
+hash|b2sum-cli)
 checkout blake2 BLAKE2/BLAKE2 ed1974ea83433eba7b2d95c5dcd9ac33cb847913
 (cd blake2/b2sum && clang -O2 -I../ref b2sum.c ../ref/blake2{b,s,bp,sp}-ref.c -o ../../bin/b2sum)
+if [[ $1 == b2sum-cli ]]; then exit 0; fi
 checkout BLAKE3 BLAKE3-team/BLAKE3 5598db50296ffeb363f7fe37e81c99fa5eb35121
 (cd BLAKE3/b3sum && cargo build --locked --release && cp target/release/b3sum ../../bin/)
 python3 "$driver" hash 1236 hash_cases

@@ -65,7 +65,7 @@
 
 ### 07 密码学
 
-- [ ] [b2sum](hash_cases.py)　已有冻结公开向量。用当前版本补命令行、文件及标准输入的逐例互操作记录。
+- [ ] [b2sum](b2_cli_checks.py)　[公开向量和命令行](coverage.md#文件读取与命令行互操作) 1,275/1,275，流式输入 149/149，写失败 5/5。继续核对程序名、软链接内部的路径错误和合并输出顺序。
 - [ ] [b3sum](b3_cli_tests.py)　原 CLI 9/9、扩展 192/192。补原始字节输出、文件名编码与大输入边界。两项均只验功能正确性和互操作。
 
 ### 08 二进制与压缩
@@ -100,7 +100,7 @@
 
 ### 14 业务与时间
 
-- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。[交易备注与默认标签](ledger_parent_note_checks.py) 205/205，含 30 项上游回读。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水序号和金额](coverage.md#ledger-流水序号和金额) 630/630，其中上游原例 142 条。[日期与元数据](coverage.md#ledger-自动分录与元数据) 159/159 和 174/174，去重后上游 329 条，另验 478 条派生与 23 条匿名保护。继续检查自定义函数作用域、字符串累计、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。 [绘图和报价](coverage.md#ledger-绘图和隐含市价)分别为 604/605 和 223/223。[改期后的市价](ledger_market_checks.py) 331/331，[虚拟分录](ledger_virtual_checks.py) 885/885。继续处理月度折叠后的跨账户查询、排序回溯的调整行和超范围金额。
+- [ ] [Ledger](ledger_value_lot_checks.py)　本轮 macOS 定向对照 1,234/1,234，批次清单 248/248，重合 76 条。[历史 macOS 全量](https://github.com/Halckon/Koven/blob/82d77fc2b5f0a68ffd754a3b552c511962a16aa3/docs/archive/specs/1424-v1-survey-repairs.md#L272)为 6,612/9,936，当前全量未知。[交易备注与默认标签](ledger_parent_note_checks.py) 205/205，含 30 项上游回读。见[最新复核](coverage.md#ledger-时间单价与币种精度)。新增[价格表达式](coverage.md#ledger-复合单价与舍入) 1,054/1,054。[总价和时间批次](coverage.md#ledger-书写单位与时间批次) 277/277。已核对四组原生 Linux 回执。[高精度标准库迁移](coverage.md#ledger-标准库高精度运算)已在 macOS 复核上述四组。[手写版和标准库版](coverage.md#同一编译器下复测报价与分区)已同机计时。同版 Linux 已复验。后续 macOS [流水金额](coverage.md#ledger-流水金额乘除与上界) 600/600，极限批次 364/364，上界 32/32 及 4 条拒绝对照。[现金对手分录](ledger_cash_checks.py)的[余额与舍入](coverage.md#ledger-表达式余额与舍入进位)本机 520/520，另 8 个范围拒绝。[跨币种排序](coverage.md#ledger-跨币种排序与隐藏批次)本机 609/609。上游余额排序 65/65，[流水序号和金额](coverage.md#ledger-流水序号和金额) 630/630，其中上游原例 142 条。[日期与元数据](coverage.md#ledger-自动分录与元数据) 159/159 和 174/174，去重后上游 329 条，另验 478 条派生与 23 条匿名保护。继续检查自定义函数作用域、字符串累计、大账户组与其他宿主的排序、绘图极值、数量小数位和 Python 绑定。 [绘图和报价](coverage.md#ledger-绘图和隐含市价)分别为 604/605 和 223/223。[回溯重估与窗口](coverage.md#ledger-回溯重估与交易窗口) 428/428，[虚拟分录](ledger_virtual_checks.py) 885/885。继续处理月度折叠后的跨账户查询、同日混合现金的小额调整和超范围金额。
 - [ ] [cronexpr](cron_go_checks.py)　表达式 130/130、格式与参数 135/135。[逆序带步长区间](coverage.md#cronexpr-逆序带步长区间)复核 4 个上游中止，4 个带有效备选值的区间一致。时区数据库与守护进程未验。
 
 ## 每轮交付前

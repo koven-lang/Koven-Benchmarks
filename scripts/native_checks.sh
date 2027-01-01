@@ -206,6 +206,11 @@ goawk|cron|countwords|bbolt)
         python3 -B "$p/cron_go_checks.py" "$up/supercronic" "$WORK/cron-koven" "$EVIDENCE/cron_go.json"
     fi
     ;;
+b2sum)
+    bash "$p/upstream.sh" b2sum-cli
+    "$CLI" build "$p/b2sum.ko" -o "$WORK/b2sum"
+    python3 -B "$p/b2_cli_checks.py" "$WORK/b2sum" "$up" "$EVIDENCE/b2sum.json"
+    ;;
 jq)
     bash "$p/upstream.sh" jq-cli
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
