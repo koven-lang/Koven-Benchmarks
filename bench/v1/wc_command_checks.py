@@ -56,6 +56,12 @@ def commands():
     # Repeated stdin operands affect width even when all but the first are at EOF.
     for flags in (["-c"], ["-cc"], ["-l"], ["-lw"], ["--total=always"], ["--total=never"]):
         yield "regular-stdin", [*flags, "-", "-"], b"x"*500000
+    # The full path can fail inside a symlink. No visible prefix tells
+    # us whether the lookup failed at a regular file or a missing name.
+    for name in ("bad-parent", "absent", "bad-parent/child", "loop", "long-link"):
+        for args in ([name], ["-c", name], ["-lw", "wide", name], ["--files0-from=" + name]):
+            yield "links", args, data
+
     # Same data as a pipe above. GNU prints different column widths.
     for size in (499999, 10000000):
         for last in ("-", "a"):
@@ -85,6 +91,9 @@ def check(ref, app, out):
         for name, contents in files.items():
             (cwd/name).write_bytes(contents)
         (cwd/"dir/nested").mkdir(parents=True)
+        for name, target in (("bad-parent", "a/file"), ("absent", "missing/file"),
+                             ("loop", "loop"), ("long-link", "x" * 256)):
+            (cwd/name).symlink_to(target)
         for group, args, data in commands():
             regular = group == "regular-stdin"
             hint = ["--regular-stdin"] if regular else []
@@ -101,7 +110,7 @@ def check(ref, app, out):
     print(Counter(r["group"] for r in rows), "total", len(rows), "unexpected", len(bad))
     print("without hints", sum(r["direct"] == r["reference"] for r in rows), "/", len(rows))
     keys = {(tuple(r["args"]), r["stdin"], tuple(r["hint"])) for r in rows}
-    if bad or len(rows) != 244 or len(keys) != len(rows):
+    if bad or len(rows) != 264 or len(keys) != len(rows):
         raise ValueError("wc command differences or duplicate inputs")
 
 

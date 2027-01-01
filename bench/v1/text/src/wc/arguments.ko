@@ -94,27 +94,13 @@ fun quotedName(path: String, force: Boolean): String {
     }
 }
 
-// File.readBytes conflates a missing path and a file in parent position.
-// Only label a parent as a regular file after confirming its directory entry.
+// Use the original failure even when the failing component is inside a symlink.
 fun readReason(path: String, err: IoError): String {
+    if (err.reason == IoErrorReason.NotADirectory) return "Not a directory"
+    if (err.reason == IoErrorReason.LinkLoop) return "Too many levels of symbolic links"
+    if (err.reason == IoErrorReason.NameTooLong) return "File name too long"
     if (err.kind == IoErrorKind.PermissionDenied) return "Permission denied"
-    if (err.kind == IoErrorKind.NotFound) {
-        val bytes = path.toBytes()
-        var i = bytes.size
-        while (i > 0) {
-            i = i-1
-            if (i == 0 || bytes[i].toInt() != 47) continue
-            val prefix = path.sliceBytes(0,i)
-            if (prefix is Err) break
-            val info = File.metadata(prefix.success)
-            if (info is Ok) {
-                if (info.success.kind != DirectoryEntryKind.Directory) return "Not a directory"
-                break
-            }
-            if (info.error.kind != IoErrorKind.NotFound) break
-        }
-        return "No such file or directory"
-    }
+    if (err.kind == IoErrorKind.NotFound) return "No such file or directory"
     val entries = Directory.list(path,0)
     if (entries is Ok) return "Is a directory"
     if (entries.error.kind == IoErrorKind.LimitExceeded) return "Is a directory"

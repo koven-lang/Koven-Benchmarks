@@ -255,6 +255,14 @@ def inherited_inputs(app):
         actual = run(app, ["--files0-from=-"], b"ignore\0a\0wide\0", {"LC_ALL": "C"}, cwd, 7)
         if actual != (0, b"  1   1   2 a\n 80  80 160 wide\n 81  81 162 total\n", b"", 14):
             raise ValueError(("regular names", actual))
+        # Identical visible paths can fail for different reasons inside a link.
+        for target, why in (("a/child", "Not a directory"), ("missing/child", "No such file or directory")):
+            link = cwd / "alias"
+            link.symlink_to(target)
+            actual = run(app, ["alias"], b"", {"LC_ALL": "C"}, cwd, None)
+            if actual != (1, b"", f"wc: alias: {why}\n".encode(), None):
+                raise ValueError(("symlink error", target, actual))
+            link.unlink()
         # A character crossing the read boundary still counts as one.
         data = b"x"*65535 + "中".encode()
         actual = run(app, ["-m"], data, {"LANG": locale}, cwd, 0)
