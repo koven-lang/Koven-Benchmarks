@@ -16,22 +16,23 @@ fun usage(message: String): Nothing {
     exitProcess(1)
 }
 
-class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long, var chars: Long, var longest: Long) {
-    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean, posix: Boolean): Unit {
-        this.bytes = data.size.toLong()
-        if (!unicode) this.chars = this.bytes
+class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long, var chars: Long, var longest: Long,
+             var inWord: Boolean, var column: Long) {
+    inout fun scan(data: Array<UByte>, flags: String, unicode: Boolean, posix: Boolean, eof: Boolean): Int {
         val needWidth = flags.contains("L")
         val needWords = flags.contains("w")
-        if (!needWidth && !needWords && !flags.contains("l") && !(unicode && flags.contains("m"))) return
         if (!unicode && !needWidth) {
             this.scanBytes(data, needWords, posix)
-            return
+            return data.size
         }
-        var inWord = false
-        var col = 0L
+        var inWord = this.inWord
+        var col = this.column
         var i = 0
         while (i < data.size) {
             val c = if (unicode) scalar(data, i) else data[i].toInt()
+            // At a short read, a failed decode may only be missing its suffix.
+            // At EOF consume each invalid byte exactly as the whole-file scan did.
+            if (!eof && c < 0 && data.size-i < 4) break
             i = i + (if (unicode) width(c) else 1)
             if (unicode && c >= 0) this.chars = this.chars + 1L
             if (c == 10) this.lines = this.lines + 1L
@@ -44,15 +45,19 @@ class Counts(val path: String, var lines: Long, var words: Long, var bytes: Long
                 if (col > this.longest) this.longest = col
             }
         }
+        this.inWord = inWord
+        this.column = col
+        return i
     }
 
     inout fun scanBytes(data: Array<UByte>, needWords: Boolean, posix: Boolean): Unit {
-        var inWord = false
+        var inWord = this.inWord
         for (byte in data) {
             val c = byte.toInt()
             if (c == 10) this.lines = this.lines + 1L
             if (needWords) inWord = this.countWord(c, false, posix, inWord)
         }
+        this.inWord = inWord
     }
 
     inout fun countWord(c: Int, unicode: Boolean, posix: Boolean, inWord: Boolean): Boolean {
@@ -202,12 +207,14 @@ fun namesFrom(path: String, inout paths: MutableList<String>): Boolean {
     return true
 }
 
+fun newCounts(path: String): Counts = Counts(path.clone(),0L,0L,0L,0L,0L,false,0L)
+
 fun readCounts(path: String, flags: String, unicode: Boolean, posix: Boolean): Result<Counts,IoError> {
-    var row = Counts(path.clone(),0L,0L,0L,0L,0L)
+    var row = newCounts(path)
     // In the byte locale -m also counts bytes. Drain the inherited
     // descriptor once, without retaining each byte or reopening stdin.
+    val source: FileSource? = if (path == "-") null else File.source(path)?
     if (flags == "c" || (!unicode && (flags == "m" || flags == "mc" || flags == "cm"))) {
-        val source: FileSource? = if (path == "-") null else File.source(path)?
         // Preserve the large-file shortcut, but check the open handle.
         // Inherited descriptors and aliases may start at a nonzero offset.
         if (source != null && !path.startsWith("/dev/")) {
@@ -217,7 +224,7 @@ fun readCounts(path: String, flags: String, unicode: Boolean, posix: Boolean): R
                 if (size > 67108864L) {
                     val entry = File.linkMetadata(path)
                     if (entry is Ok && entry.success.kind == DirectoryEntryKind.File)
-                        return Ok(Counts(path.clone(),0L,0L,size,size,0L))
+                        return Ok(Counts(path.clone(),0L,0L,size,size,0L,false,0L))
                 }
             }
         }
@@ -228,8 +235,19 @@ fun readCounts(path: String, flags: String, unicode: Boolean, posix: Boolean): R
         }
         row.chars = row.bytes
     } else {
-        val data = if (path == "-") stdinBytes()? else File.readBytes(path, 67108864)?
-        row.scan(data,flags,unicode,posix)
+        var tail = Array<UByte>(0) { i -> 0u }
+        while (true) {
+            val chunk = if (source == null) stdin.readBytes(65536)? else source.read(65536)?
+            if (chunk == null) break
+            row.bytes = row.bytes+chunk.size.toLong()
+            val data = if (tail.size == 0) chunk else Array<UByte>(tail.size+chunk.size) { i ->
+                if (i < tail.size) tail[i] else chunk[i-tail.size]
+            }
+            val used = row.scan(data,flags,unicode,posix,false)
+            tail = Array<UByte>(data.size-used) { i -> data[used+i] }
+        }
+        if (tail.size > 0) row.scan(tail,flags,unicode,posix,true)
+        if (!unicode) row.chars = row.bytes
     }
     return Ok(row)
 }
@@ -333,7 +351,7 @@ public fun run(args: Array<String>): Unit {
         failed = !namesFrom(names, &paths)
     }
     var list: MutableList<Counts> = mutableListOf()
-    var all = Counts("total", 0L, 0L, 0L, 0L, 0L)
+    var all = newCounts("total")
     // A regular stdin contributes its size for every operand, but a
     // second "-" is at EOF.
     var stdinSize = -1L
@@ -356,7 +374,7 @@ public fun run(args: Array<String>): Unit {
         if (path == "-" && !regular) nonregular = true
         if (path == "-" && stdinSize >= 0L) {
             if (regular) widthAdjustment = widthAdjustment+stdinSize
-            list.add(Counts(path.clone(),0L,0L,0L,0L,0L))
+            list.add(newCounts(path))
             continue
         }
         val data = readCounts(path,flags,unicode,posix)
@@ -379,7 +397,7 @@ public fun run(args: Array<String>): Unit {
                 // zero row, unlike an open failure.
                 if (reason == "Is a directory") {
                     nonregular = true
-                    list.add(Counts(path.clone(),0L,0L,0L,0L,0L))
+                    list.add(newCounts(path))
                 }
                 diagnostic(quotedName(path,false)+": "+reason)
                 failed = true

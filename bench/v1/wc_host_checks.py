@@ -134,6 +134,69 @@ def inherited_widths(app):
     print("inherited UTF-8 widths", 2*(len(zero)+len(one)))
 
 
+def block_counts(app):
+    # Every possible split inside a 2-, 3- or 4-byte scalar, plus invalid
+    # and truncated tails. The preceding word and its column span the read.
+    with TemporaryDirectory() as tmp:
+        cwd = Path(tmp)
+        path = cwd / "input"
+        total = 0
+        for token, cells in (("é", 1), ("中", 2), ("🙂", 2), ("\u0301", 0)):
+            raw = token.encode()
+            for split in range(1, len(raw)):
+                prefix = 65536 - split
+                data = b"x"*prefix + raw + b" X\n"
+                path.write_bytes(data)
+                counts = [1, 2, prefix+4, len(data), prefix+cells+2]
+                expected = (" ".join(f"{n:5}" for n in counts) + " input\n").encode()
+                result = subprocess.run([app, "-lmwcL", "input"], cwd=cwd,
+                                        env={"LC_ALL": "en_US.UTF-8"}, capture_output=True, timeout=10)
+                if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                    raise ValueError((token, split, expected, result))
+                total += 1
+        for suffix, chars, width in ((b"\xe2\x82", 0, 0), (b"\xff", 0, 0),
+                                    (b"\xf0\x80", 0, 0), (b"\xe2Z", 1, 1)):
+            data = b"x"*65535 + suffix
+            expected = f"      1   {65535+chars}   {len(data)}   {65535+width}\n".encode()
+            result = subprocess.run([app, "-mwcL"], input=data, env={"LC_ALL": "en_US.UTF-8"},
+                                    capture_output=True, timeout=10)
+            if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                raise ValueError((suffix, expected, result))
+            total += 1
+        # A tab in a later block advances from the previous display column.
+        for locale in ("C", "en_US.UTF-8"):
+            data = b"x"*65537 + b"\tX\rY\n"
+            result = subprocess.run([app, "-lwL"], input=data, env={"LC_ALL": locale},
+                                    capture_output=True, timeout=10)
+            expected = b"      1       3   65545\n"
+            if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                raise ValueError((locale, expected, result))
+            total += 1
+        # Use the regular-file result for separators at a block boundary.
+        # GNU wc on Darwin can give different counts across identical pipes.
+        for separator in ("\u2060", "\u3000"):
+            for prefix in (65534, 65535):
+                data = b"x"*prefix + separator.encode() + b"X\n"
+                path.write_bytes(data)
+                for pipe in (False, True):
+                    cmd = [app, "-w"] if pipe else [app, "-w", "input"]
+                    result = subprocess.run(cmd, cwd=cwd, input=data if pipe else b"",
+                                            env={"LC_ALL": "en_US.UTF-8"}, capture_output=True, timeout=10)
+                    expected = b"2\n" if pipe else b"2 input\n"
+                    if (result.returncode, result.stdout, result.stderr) != (0, expected, b""):
+                        raise ValueError((separator, prefix, pipe, result))
+                    total += 1
+        # An unbroken word longer than the former whole-file limit.
+        with path.open("w+b") as stream:
+            stream.truncate(67108873)
+            result = subprocess.run([app, "-lwc"], stdin=stream, env={"LC_ALL": "C"},
+                                    capture_output=True, timeout=60)
+            expected = b"       0        1 67108873\n"
+            if (result.returncode, result.stdout, result.stderr, stream.tell()) != (0, expected, b"", 67108873):
+                raise ValueError(("large word", expected, result, stream.tell()))
+    print("block boundaries", total, "large word", 1)
+
+
 def large_counts(app):
     # A length-only request needs no complete byte array. Exercise both
     # a symlink and repeated reads of a pre-positioned descriptor.
@@ -225,5 +288,6 @@ if __name__ == "__main__":
         inherited_inputs(Path(sys.argv[2]).absolute())
         inherited_widths(Path(sys.argv[2]).absolute())
         large_counts(Path(sys.argv[2]).absolute())
+        block_counts(Path(sys.argv[2]).absolute())
     else:
         check(*(Path(p).absolute() for p in sys.argv[1:]))
