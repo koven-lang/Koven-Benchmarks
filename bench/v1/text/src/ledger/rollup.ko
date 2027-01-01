@@ -58,6 +58,84 @@ fun datedDepth(o: Options): Boolean =
     o.has("--depth") && integer(o.opt("--depth")) > 0 && useAuxDate(o) &&
     !o.has("interval") && !o.has("--by-payee") && !o.has("--dow") && !o.has("--subtotal")
 
+// A depth subtotal displays its earliest selected posting, but its
+// balance first participates in market changes at the last value date.
+fun depthMarket(o: Options): Boolean =
+    o.has("--depth") && !o.has("--group-by") && marketRegister(o)
+
+// When each subtotal has one source posting, preserve both its
+// raw quantity and its price. The ordered register can then undo a
+// previous quote if the next value date goes backwards.
+fun orderedDepth(book: Book, o: Options): Boolean {
+    if (!depthMarket(o) || !book.names.contains("dated-market") || !registerQuote(o) ||
+        o.has("--collapse") || o.has("--no-revalued") || o.has("--dc") ||
+        projects(o,book.rewrites) || repeating(o)) return false
+    var prior = ""
+    if (o.has("--inject") || (o.has("--sort") && o.opt("--sort") != "date" && o.opt("--sort") != "account")) return false
+    var ordered = o.has("--sort")
+    for (e in book.entries) {
+        val i = singlePost(e.transaction,e.posts,o)
+        if (i == -2) return false
+        if (i < 0) continue
+        val day = postDate(e.transaction,e.posts[i],o)
+        if (day < prior) ordered = true
+        prior = day
+    }
+    return ordered
+}
+
+fun depthValueDate(e: Entry, o: Options): String {
+    var latest = ""
+    for (p in e.posts) {
+        if (!selected(e.transaction,p,o)) continue
+        val day = postDate(e.transaction,p,o)
+        if (day > latest) latest = day
+    }
+    return latest
+}
+
+// Effective depth consumes a period subtotal as a new posting at
+// the start of the period, replacing its usual period-end value date.
+fun periodMarket(o: Options): Boolean =
+    o.command == "reg" && o.has("interval") && o.has("--market") && !o.has("--exchange") && simpleMarket(o) && !showLots(o)
+
+fun effectivePeriod(o: Options): Boolean =
+    periodMarket(o) && useAuxDate(o) && o.has("--depth") && integer(o.opt("--depth")) > 0
+
+// Interval reports consume postings by date. Effective depth reports
+// split a transaction by date before revaluing its account subtotals.
+fun valuedEntries(entries: MutableList<Entry>, book: Book, o: Options): MutableList<Entry> {
+    if (book.names.contains("dated-market") && (periodMarket(o) || (datedDepth(o) && depthMarket(o))) &&
+        !projects(o,book.rewrites) && !repeating(o)) return valuePeriods(datedEntries(entries,o),book,o)
+    return valuePeriods(entries,book,o)
+}
+
+fun datedEntries(entries: MutableList<Entry>, o: Options): MutableList<Entry> {
+    var result: MutableList<Entry> = mutableListOf()
+    for (e in entries) {
+        var dates: MutableList<Occurrence> = mutableListOf()
+        var index = 0
+        for (p in e.posts) {
+            if (selected(e.transaction,p,o)) dates.add(Occurrence(postDate(e.transaction,p,o),index,true,false))
+            index = index+1
+        }
+        dates.sortWith { a,b -> byDay(a,b) }
+        var i = 0
+        while (i < dates.size) {
+            val day = dates[i].day.clone()
+            var items: MutableList<Posting> = mutableListOf()
+            while (i < dates.size && dates[i].day == day) {
+                items.add(copyPost(e.posts[dates[i].index]))
+                i = i+1
+            }
+            val header = Transaction(result.size,day.clone(),day,e.transaction.marker.clone(),
+                e.transaction.code.clone(),e.transaction.payee.clone(),"","projected")
+            result.add(Entry(header,items))
+        }
+    }
+    return result
+}
+
 fun collectBand(t: Transaction, posts: MutableList<Posting>, o: Options, keyBand: String, anchor: String,
                 inout groups: MutableMap<String,Long>, inout days: MutableMap<String,String>,
                 inout ends: MutableMap<String,String>, inout titles: MutableMap<String,String>,
@@ -73,9 +151,13 @@ fun collectBand(t: Transaction, posts: MutableList<Posting>, o: Options, keyBand
     val total = index == -2 || ((o.has("--collapse") || o.has("--equity")) && o.has("--depth") && depth == 0)
     for (p in posts) {
         if (!selected(t,p,o)) continue
-        val date = if (dated || o.has("--collapse")) postDate(t,p,o) else base.clone()
+        val date = if (dated || o.has("--collapse") || depthMarket(o)) postDate(t,p,o) else base.clone()
         val band = if (dated) code(keyBand,date)
                    else if (date != base && o.has("interval")) bandKey(t,date,o,anchor) else keyBand.clone()
+        // Converting an unpriced holding removes its old units. Keep
+        // both sides of that event instead of a cash-only subtotal.
+        if (depthMarket(o) && t.header == "revaluation" && (p.units.symbol != p.weight.symbol || o.has("--no-revalued")))
+            originals[band.clone()] = SourcePost(t.id,0)
         val a = unit(p,o)
         // The generated equity offset is a root account even though its
         // literal name contains a colon.
@@ -186,6 +268,25 @@ fun addMissing(o: Options, anchor: String, days: MutableMap<String,String>, quot
         day = span.finish.clone()
         n = n+1
     }
+}
+
+// Ledger sorts account subtotals before inserting synthetic changes.
+// If the selected accounts are already ordered, keep each price event
+// next to its holding, even when "<Revalued>" compares before the name.
+fun accountsOrdered(entries: MutableList<Entry>, o: Options): Boolean {
+    if (!depthMarket(o) || o.opt("--sort") != "account" || o.has("--sort-xacts")) return false
+    val depth = integer(o.opt("--depth"))
+    var prior = ""
+    for (e in entries) {
+        if (e.transaction.header == "revaluation") continue
+        for (p in e.posts) {
+            if (!selected(e.transaction,p,o)) continue
+            val key = accountPath(p.account,depth)
+            if (key < prior) return false
+            prior = key
+        }
+    }
+    return true
 }
 
 // Period subtotals arrive in account order. A depth report without an
@@ -489,6 +590,26 @@ fun reconcileQuote(sums: MutableMap<String,Long>, symbols: MutableList<String>,
 
 fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: RegisterWindow,
             inout sums: MutableMap<String,Long>, inout symbols: MutableList<String>): Unit {
+    if (orderedDepth(book,o)) {
+        val depth = integer(o.opt("--depth"))
+        var rows: MutableList<Entry> = mutableListOf()
+        var order: MutableList<Order> = mutableListOf()
+        for (e in entries) {
+            val i = singlePost(e.transaction,e.posts,o)
+            if (i < 0) continue
+            // Omit empty quantities before counting rows, never zero market values.
+            if (e.posts[i].units.n == 0L && !o.has("--empty")) continue
+            val account = accountPath(e.posts[i].account,depth)
+            val id = rows.size
+            val day = postDate(e.transaction,e.posts[i],o)
+            val header = Transaction(id,day.clone(),day,"","",e.transaction.payee.clone(),"","group")
+            rows.add(Entry(header,mutableListOf(postAs(e.posts[i],account,false))))
+            order.add(Order(id,0,0,id,mutableListOf(),0))
+        }
+        if (o.has("--sort")) sortPostings(rows,book,o,false,o.opt("--sort"),&order)
+        registerPass(rows,order,book,o,&window,&sums,&symbols)
+        return
+    }
     borrow val styles = book.styles
     val plot = o.has("--plot-amount") || o.has("--plot-total")
     var hidden = RegisterWindow(0,0,-1,-1,0,false,"",false,mutableListOf(),false,"",0,0,null)
@@ -524,7 +645,14 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             band = if (band == prior) prior+" "+date else code(before(band,"\0"),"\0"+date)
             // A zero first quote removes the unpriced balance, but
             // must not replace other price changes sharing this date.
-            if (e.posts[0].units.symbol != e.posts[0].weight.symbol) adjustments.add(e.transaction.id)
+            if (e.posts[0].units.symbol != e.posts[0].weight.symbol) {
+                if (periodMarket(o) && !invertedPeriod(o)) {
+                    // Process each conversion before the net cash change
+                    // on the same day. Only the final event prints a row.
+                    band = code(band," "+right(e.transaction.id.toString(),10))
+                    originals[band.clone()] = SourcePost(e.transaction.id,0)
+                } else adjustments.add(e.transaction.id)
+            }
             quoted[band.clone()] = true
         } else prior = band.clone()
         collectBand(e.transaction,e.posts,o,band,anchor,&groups,&days,&ends,&titles,&originals,&encountered,book,&lots,&costs)
@@ -568,7 +696,15 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
     val reorder = (o.has("--sort") || o.has("--sort-xacts")) && !opening && quoted.size == 0 &&
         !o.has("--collapse") && !o.has("--collapse-if-zero") && (byAccount || o.has("interval") || payeeAmounts)
     val initialKeys = if (sourceOrder) encountered else sortedGroups(groups,byAmount && !reorder)
-    val keys = if (reorder) orderedBands(initialKeys,groups,days,ends,titles,book,o) else initialKeys
+    val keys = if (reorder && !accountsOrdered(entries,o)) orderedBands(initialKeys,groups,days,ends,titles,book,o) else initialKeys
+    // A single subtotal has zero deviation and no prior percentage.
+    // There is no computed balance for a later quote to revalue.
+    var count = 0
+    if (periodMarket(o) && (o.has("--percent") || o.has("--deviation"))) {
+        for (key in keys) {
+            if (!quoted.contains(before(key,"\n"))) count = count+1
+        }
+    }
     var last = LastRow(-1,"","","","")
     var previous = ""
     var delta: MutableMap<String,Long> = mutableMapOf()
@@ -584,6 +720,7 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
         val k = keys[i].clone()
         i = i+1
         val band = before(k,"\n")
+        if (count == 1 && quoted.contains(band)) continue
         var account = before(after(k,"\n"),"\0")
         val item = after(k,"\n")
         var kind = before(after(item,"\0"),"\0")
@@ -657,13 +794,15 @@ fun grouped(entries: MutableList<Entry>, book: Book, o: Options, inout window: R
             if (entries[source.id].transaction.header != "revaluation") continue
         }
         // Effective-date collapse emits one transaction per account.
-        if (band != previous || id == 0 || (dated || (opening && useAuxDate(o)))) id = id+1
+        if (band != previous || id == 0 || dated || effectivePeriod(o) || (opening && useAuxDate(o))) id = id+1
         previous = band.clone()
         val inverted = quoted.contains(band) && invertedPeriod(o)
         if (quoted.contains(band) && !inverted) window.started = true
         if (originals.contains(band)) {
             borrow val source = originals.requireValue(band)
-            renderOriginal(entries[source.id],source.index,id,styles,o,&window,&sums,&symbols,&last)
+            if (o.has("--no-revalued") && entries[source.id].transaction.header == "revaluation")
+                renderOriginal(entries[source.id],source.index,id,styles,o,&hidden,&sums,&symbols,&last)
+            else renderOriginal(entries[source.id],source.index,id,styles,o,&window,&sums,&symbols,&last)
             continue
         }
         val day = if (o.has("interval") && !quoted.contains(band)) before(band,"\0") else get(days,band)

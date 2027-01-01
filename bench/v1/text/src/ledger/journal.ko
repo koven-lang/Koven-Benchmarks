@@ -736,7 +736,11 @@ fun journal(text: String, inout o: Options): Book {
             originalSpans[uuid.clone()] = span
             names[code("seen",uuid)] = "1"
         }
-        val splitMarket = marketRegister(o)
+        // Even an automatically balanced posting can open a position
+        // at a different date without publishing an implicit exchange.
+        val dated = (marketRegister(o) || periodMarket(o)) && datedPair(t,posts,o)
+        if (dated) names["dated-market"] = "1"
+        val splitMarket = marketRegister(o) || dated
         if (wantPrices(o) && !splitMarket) inferredPrices(t,posts,o,&prices)
         val market = o.has("--market") && o.command == "bal" && !o.has("--basis") && !o.has("--price")
         val infer = matching(o) || o.has("lot-amount") || market || (wideLotReport(o) && !o.has("--price")) || (!wantPrices(o) &&
@@ -843,7 +847,7 @@ fun journal(text: String, inout o: Options): Book {
         val day = cutoff(o)
         priceLine(day+" "+before(arg,"=")+" "+after(arg,"="),o,&prices,&styles)
     }
-    val rates = normalizePrices(prices,names,registerGain(o) || marketRegister(o),&styles)
+    val rates = normalizePrices(prices,names,registerGain(o) || marketRegister(o) || (periodMarket(o) && names.contains("dated-market")),&styles)
     // Explicit quantities can establish a smaller display scale after
     // a trade has already implied a balancing amount in this currency.
     if (o.command == "reg" && o.has("--historical") && o.has("--exchange")) {

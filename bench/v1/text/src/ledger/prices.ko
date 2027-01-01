@@ -271,6 +271,16 @@ fun splitRate(pair: PairBasis, places: Int): Ratio {
     return Ratio(applyRatio(pair.cost.n,basis,pair.units),basis)
 }
 
+// A period still publishes each exchange at its posting date, before
+// the period subtotal chooses its own valuation date.
+fun datedPair(t: Transaction, posts: MutableList<Posting>, o: Options): Boolean {
+    val date = dateOf(t,o)
+    for (p in posts) {
+        if (postDate(t,p,o) != date) return true
+    }
+    return false
+}
+
 // Each priced leg publishes the net exchange at its own date and
 // quantity precision. Only selected rows need their amounts converted.
 fun registerPrices(t: Transaction, posts: MutableList<Posting>, pair: PairBasis, o: Options,
@@ -279,11 +289,9 @@ fun registerPrices(t: Transaction, posts: MutableList<Posting>, pair: PairBasis,
     val target = pair.cost.symbol.clone()
     val written = priceStyle(styles,target).precision
     val digits = if (written == 0 && !names.contains(code("format",target))) scales[target] ?: 0 else written
-    val date = dateOf(t,o)
     for (p in posts) {
-        val day = postDate(t,p,o)
-        if (day != date) names["dated-market"] = "1"
         if (p.virtual || p.units.symbol != pair.source || p.units.n == 0L) continue
+        val day = postDate(t,p,o)
         val rate = splitRate(pair,p.units.style.precision+digits+6)
         if (rate.num == 0L) continue
         val seq = prices.size
@@ -374,7 +382,7 @@ fun inferredPrices(t: Transaction, posts: MutableList<Posting>, o: Options, inou
         }
         val seq = prices.size
         // A transfer must not see a trade quote before its posting date.
-        val day = if (projectedBalance(o)) postDate(t,p,o) else t.date.clone()
+        val day = if (projectedBalance(o) || marketRegister(o) || periodMarket(o)) postDate(t,p,o) else t.date.clone()
         val rate = wideTrade(p.raw,o,p.line)
         if (rate != null) {
             // Ledger publishes the rate at the settlement commodity's

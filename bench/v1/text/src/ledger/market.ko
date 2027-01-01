@@ -480,7 +480,7 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
             } else result.add(withWeight(p,a))
             continue
         }
-        val at = if (atPosting || (book.names.contains("dated-market") && !roundedRegister(o) && !o.has("--plopen")))
+        val at = if (atPosting || (book.names.contains("dated-market") && !depthMarket(o) && !periodMarket(o) && !roundedRegister(o) && !o.has("--plopen")))
             postDate(t,p,o) else day.clone()
         val current = if (dcScalar(o) && selected(t,p,o)) {
             val base = dcAmount(t,p,p.units,o)
@@ -597,14 +597,14 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
             inout result: MutableList<Entry>): Unit {
     // In a period report a hidden quote still updates the next subtotal.
     val historical = historicalRegister(o)
-    if (last == first || open.size == 0 || (o.has("--no-revalued") && !o.has("interval") && !historical)) return
+    if (last == first || open.size == 0 || (o.has("--no-revalued") && !o.has("interval") && !depthMarket(o) && !historical)) return
     if (registerGain(o)) {
         gainChange(open,first,last,label,book,o,&result)
         return
     }
     // Net simultaneous price changes by display currency before
     // rounding. A first quote still needs its original units.
-    val combine = open.size > 1 && registerQuote(o) && !historical
+    val combine = open.size > 1 && (registerQuote(o) || (periodMarket(o) && !invertedPeriod(o))) && !historical
     var changes: MutableMap<String,Long> = mutableMapOf()
     var switches: MutableMap<String,Amount> = mutableMapOf()
     for ((source,n) in open) {
@@ -616,7 +616,7 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
         val firstQuote = current.symbol != old.symbol
         val zeroSwitch = o.has("interval") && current.n == 0L && !o.has("--plot-amount") && !o.has("--plot-total")
         val inverted = current.n != 0L && invertedPeriod(o)
-        if (firstQuote && ((!historical && !registerQuote(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != base.symbol)) continue
+        if (firstQuote && ((!historical && !registerQuote(o) && !periodMarket(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != base.symbol)) continue
         val change = if (firstQuote) current.n else checkedAdd(current.n,-old.n)
         if (combine && firstQuote) {
             switches[source.clone()] = current
@@ -634,7 +634,7 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
         val base = quantity(amountFor(open,source),before(source,"\0"),book.styles)
         val net = amountFor(changes,amount.symbol)
         if (net != 0L) paired[amount.symbol.clone()] = true
-        val pending = o.has("inline-price") && remaining > 0
+        val pending = (o.has("inline-price") || depthMarket(o) || periodMarket(o)) && remaining > 0
         appendChange(base,amount,amount.n,true,net != 0L || pending,label,book,o,&result)
     }
     for ((symbol,n) in changes) {
@@ -737,7 +737,7 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     // Collapsed transactions consume chronological revaluations in grouped().
     if (!registerQuote(o) || o.has("--collapse") || o.has("--price") || o.has("--dc") || o.has("--no-revalued") ||
         projects(o,book.rewrites) || repeating(o)) return false
-    if (zeroPricePosting(book,o)) return true
+    if (orderedDepth(book,o) || zeroPricePosting(book,o)) return true
     if (!o.has("--depth") && book.names.contains("dated-market")) return true
     // Synthetic market rows belong between sorted source postings.
     // A grouped register still consumes chronological quote events.
@@ -753,7 +753,7 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     return false
 }
 
-fun valuedEntries(entries: MutableList<Entry>, book: Book, o: Options): MutableList<Entry> {
+fun valuePeriods(entries: MutableList<Entry>, book: Book, o: Options): MutableList<Entry> {
     // Interval quotes apply to the entire preceding subtotal, including
     // postings entered out of order. Preserve input order within a day.
     if (o.command == "reg" && o.has("interval") && (o.has("--exchange") || o.has("--market"))) {
@@ -854,7 +854,8 @@ fun valueAll(entries: MutableList<Entry>, book: Book, o: Options, rates: Mutable
     var i = 0
     for (e in entries) {
         if (projected) lastDate = e.transaction.date.clone()
-        var day = dateOf(e.transaction,o)
+        var day = if (book.names.contains("dated-market") && depthMarket(o)) depthValueDate(e,o) else dateOf(e.transaction,o)
+        if (day == "") continue
         if (computed) {
             for (p in e.posts) {
                 if (!selected(e.transaction,p,o)) continue
@@ -896,10 +897,10 @@ fun valueAll(entries: MutableList<Entry>, book: Book, o: Options, rates: Mutable
             }
             if (!included) continue
             // Interval subtotals are dated at the start but priced at
-            // the inclusive end. A plot books one change at that start.
+            // the inclusive end unless effective depth resets the date.
             val band = bandKey(e.transaction,day,o,anchor)
             periodStart = before(band,"\0")
-            day = shifted(after(band,"\0"),-1)
+            day = if (effectivePeriod(o)) periodStart.clone() else shifted(after(band,"\0"),-1)
         }
         if (chronological && day > prior) {
             val deferred = zero && (deferredPeriod(open,fixed,prior,day,book,o) ||
