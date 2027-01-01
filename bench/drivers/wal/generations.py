@@ -14,9 +14,7 @@ from check import write_json_atomic
 from queue_cases import REVISION, legacy_bin
 from queue_persistence import request, start
 
-
-def snapshot(folder):
-    return {p.name: sha(p) for p in sorted(folder.glob("binlog.*"))}
+from updates import collected_prefix, short_updates, snapshot
 
 
 def check_padding(root, engines):
@@ -134,7 +132,7 @@ def main():
         engines = dict(koven=out/"server", reference=upstream/"beanstalkd", legacy=legacy_bin(work, root))
 
         def identity():
-            inputs = [Path(__file__), Path(__file__).with_name("probe.py"),
+            inputs = [Path(__file__), Path(__file__).with_name("probe.py"), Path(__file__).with_name("updates.py"),
                       *(V1/f for f in ("queue_cases.py", "queue_persistence.py", "network_checks.py", "services.py"))]
             return dict(source=sources(V1/"network"), compiler=sha(compiler), revision=REVISION,
                         drivers={p.name: sha(p) for p in inputs}, reference=sha(engines["reference"]),
@@ -145,6 +143,9 @@ def main():
                         "--entry", "server.run", "-o", engines["koven"]], cwd=out, check=True)
         binary = sha(engines["koven"])
         padding = check_padding(root, engines)
+        updates = short_updates(root, engines)
+        suffixes = collected_prefix(root, engines)
+        print("short record rejections", len(updates), "retained prefixes removed", len(suffixes), flush=True)
         k, r = "koven", "reference"
         orders = {"v5-koven": ["legacy"]+[k,r]*3, "v5-reference": ["legacy"]+[r,k]*3,
                   "v7-koven": [k,r]*3+[k], "v7-reference": [r,k]*3+[r],
@@ -155,7 +156,8 @@ def main():
             print(name, [len(row["segments"]) for row in cases[name]], flush=True)
         if identity() != before or binary != sha(engines["koven"]):
             raise ValueError("changed inputs")
-    write_json_atomic(out/"receipt.json", dict(inputs=before, binary=binary, rejected=padding, cases=cases))
+    write_json_atomic(out/"receipt.json", dict(inputs=before, binary=binary, rejected=padding,
+                                               updates=updates, suffixes=suffixes, cases=cases))
 
 
 if __name__ == "__main__":

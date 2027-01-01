@@ -16,11 +16,12 @@ PAYLOADS = (b"\x00\xff\r\n", b"", b"removed", bytes(range(256))*10, b"later", b"
 STATES = ("buried","buried",None,"ready","delayed","ready","delayed")
 
 
-def start(name, exe, folder):
+def start(name, exe, folder, *, limit=None):
     if name=="koven":
-        return server([exe,"jobs","--serve","65535","--wal",folder,"4096"],folder)
+        return server([exe,"jobs","--serve",str(65535 if limit is None else limit),"--wal",folder,"4096"],folder)
     port = ephemeral()
-    return server([exe,"-l","127.0.0.1","-p",str(port),"-b",folder,"-s","4096"],folder,port)
+    size = [] if limit is None else ["-z", str(limit)]
+    return server([exe,"-l","127.0.0.1","-p",str(port),"-b",folder,"-s","4096",*size],folder,port)
 
 
 def request(sock, stream, cmd, expect=None):

@@ -19,6 +19,13 @@ fun segmentList(folder: String): MutableList<Int> {
         }
     }
     ids.sort()
+    // Upstream only collects an unreferenced prefix. A hole inside
+    // the retained range may have contained acknowledged jobs.
+    var i = 1
+    while (i < ids.size) {
+        if (ids[i] != ids[i-1]+1) walFailure("missing segment")
+        i = i+1
+    }
     return ids
 }
 
@@ -47,7 +54,7 @@ fun recoveredTube(a: Array<UByte>, start: Int, size: Int): String {
 
 // Replay full records and subsequent short updates in segment order. A
 // missing full record can be a migrated or deleted job in a retired segment.
-fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>, p: Int, nameSize: Int, body: Int, file: Int, old: Boolean): Int {
+fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>, p: Int, nameSize: Int, body: Int, file: Int, old: Boolean, retired: Boolean): Int {
     val id = fieldAt(a,p,8)
     if (id == 0uL) {
         // Only a completely blank tail can end replay. A damaged id
@@ -62,17 +69,30 @@ fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>
     }
     if (id > 1048576uL) walFailure("job id beyond snapshot budget")
     val i = id.toInt()-1
-    if (nameSize == 0 && !q.present(i)) return body
     val code = a[p+76].toInt()
     if (code > 4) walFailure("invalid job state")
     val n = countAt(a,p+32)
-    if (n < 2 || (n-2).toLong() > q.limit) walFailure("invalid payload length")
+    // The current payload limit does not apply to an old short record
+    // whose full body has already been collected.
+    if (n < 2 || (nameSize > 0 && (n-2).toLong() > q.limit)) walFailure("invalid payload length")
     if (nameSize > 0 && (a.size-body < n || a[body+n-2] != 13u || a[body+n-1] != 10u)) walFailure("invalid job body")
     val pri = fieldAt(a,p+8,4).toLong()
     val delay = clockValue(a,p+16,old)/1000L
     val ttr = clockValue(a,p+24,old)/1000L
     if (delay > 4294967295L || ttr > 4294967295L) walFailure("invalid duration")
     val born = clockValue(a,p+40,old)-q.log.origin
+    if (nameSize == 0) {
+        if (!q.present(i)) {
+            // A short record may precede a migrated full record in a
+            // retained suffix. With complete history this is impossible.
+            if (!retired || (i < order.size && order[i] != 0L)) walFailure("orphan update")
+            return body
+        }
+        // A short record can change the ticket but not the payload,
+        // creation time or TTR. Old Koven writers retained milliseconds.
+        if (q.jobs[i].body.size+2 != n || q.jobs[i].born != born || q.jobs[i].ttr != ttr)
+            walFailure("inconsistent update")
+    }
     var until = 0L
     var state = 0
     if (code == 0) state = 4
@@ -113,7 +133,7 @@ fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>
     return if (nameSize > 0) body+n else body
 }
 
-fun recoverSegment(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>, file: Int): Unit {
+fun recoverSegment(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>, file: Int, retired: Boolean): Unit {
     if (a.size == 0) walFailure("empty segment")
     val version = countAt(a,0)
     if (version != 7 && version != 5) walFailure("unknown log version")
@@ -133,7 +153,7 @@ fun recoverSegment(inout q: Queue, inout order: MutableList<Long>, a: Array<UByt
         if (n > 200uL) walFailure("invalid name length")
         val p = pos+width+n.toInt()
         if (p > a.size-header) walFailure("missing record")
-        pos = replayRecord(&q,&order,a,p,n.toInt(),p+header,file,old)
+        pos = replayRecord(&q,&order,a,p,n.toInt(),p+header,file,old,retired)
     }
 }
 
@@ -151,7 +171,7 @@ fun restore(inout q: Queue, args: Array<String>): Unit {
     for (id in ids) {
         val path = q.log.path(id)
         val a = loaded(path)
-        recoverSegment(&q,&order,a,id)
+        recoverSegment(&q,&order,a,id,ids[0] > 1)
     }
     // The original prot_replay calls bury_job once per surviving buried
     // job. Replaying each historical bury record here would overcount.

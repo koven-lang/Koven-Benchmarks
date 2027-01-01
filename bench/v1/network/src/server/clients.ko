@@ -95,7 +95,7 @@ fun visit(inout clients: MutableList<Client>, inout q: Queue, inout data: Array<
 // A shared scratch buffer, per-client frame cursors and short socket deadlines
 // replace the upstream kqueue/epoll loop. The single-session path blocks
 // between requests but processes the same protocol and ownership transitions.
-fun jobs(listener: TcpListener, args: Array<String>): Result<Unit,NetError> {
+fun jobs(listener: TcpListener, args: Array<String>, port: UShort): Result<Unit,NetError> {
     val multi = args.size > 1 && args[1] == "--serve"
     val requested = if (args.size > 2) unsigned(args[2]) else 65535L
     if (requested < 0L) exitProcess(2)
@@ -103,6 +103,8 @@ fun jobs(listener: TcpListener, args: Array<String>): Result<Unit,NetError> {
     val drain = args.size > 3 && args[3] == "--drain"
     var q = queue(limit,drain)
     if (args.size > 3 && args[3] == "--wal") restore(&q,args)
+    // Only signal readiness after the queue and WAL are both usable.
+    println(port.toString())
     var clients: MutableList<Client> = mutableListOf()
     var data = Array<UByte>(65536) { i -> 0u }
     var owner = 0
