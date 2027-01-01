@@ -374,7 +374,7 @@ public fun run(args: Array<String>): Unit {
         if (path == "-" && !regular) nonregular = true
         if (path == "-" && stdinSize >= 0L) {
             if (regular) widthAdjustment = widthAdjustment+stdinSize
-            list.add(newCounts(path))
+            if (total != "only") list.add(newCounts(path))
             continue
         }
         val data = readCounts(path,flags,unicode,posix)
@@ -389,7 +389,7 @@ public fun run(args: Array<String>): Unit {
                     else widthAdjustment = widthAdjustment-row.bytes
                 }
                 all.include(row)
-                list.add(row)
+                if (total != "only") list.add(row)
             }
             is Err -> {
                 val reason = inputReason(path,data.error)
@@ -397,7 +397,7 @@ public fun run(args: Array<String>): Unit {
                 // zero row, unlike an open failure.
                 if (reason == "Is a directory") {
                     nonregular = true
-                    list.add(newCounts(path))
+                    if (total != "only") list.add(newCounts(path))
                 }
                 diagnostic(quotedName(path,false)+": "+reason)
                 failed = true
