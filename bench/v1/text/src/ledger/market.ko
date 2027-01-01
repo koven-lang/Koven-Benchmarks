@@ -15,25 +15,6 @@ fun quantity(n: Long, symbol: String, styles: MutableMap<String,Style>): Amount 
     return Amount(symbol.clone(),n,style)
 }
 
-// P and explicit posting prices identify the quote commodity. An inferred
-// pair alone has no stable direction when its two postings are reversed.
-fun primaryUnit(source: String, quotes: MutableList<Quote>): Boolean {
-    for (q in quotes) {
-        if (q.directed && q.target == source) return true
-    }
-    return false
-}
-
-fun marketTarget(source: String, date: String, quotes: MutableList<Quote>): String {
-    if (primaryUnit(source,quotes)) return ""
-    var dst = ""
-    for (q in quotes) {
-        if (!visibleAt(q,date)) break
-        if (q.source == source) dst = q.target.clone()
-    }
-    return dst
-}
-
 // Ledger chooses the path whose oldest quote is freshest. Settle one
 // commodity at a time, preserving a direct quote on a tie. A reverse
 // edge divides the quantity without first rounding the reciprocal.
@@ -220,6 +201,7 @@ fun valuation(a: Amount, day: String, book: Book, o: Options): Amount {
             return copyAmount(a)
         }
     }
+    if (!declared && book.names.contains("default-commodity") && marketRegister(o) && primaryUnit(src,book.rates)) return copyAmount(a)
     if (!declared) return marketValue(a,day,book)
 
     return declaredValue(a,canonicalName(book.names,"commodity",target),day,book,o,book.values)
@@ -294,6 +276,8 @@ fun holdingValue(p: Posting, base: Amount, day: String, book: Book, o: Options):
         return holdingCost(p,o)
     }
     if (book.names.contains(code("value",src))) return valuation(base,day,book,o)
+    val inferred = inferredTarget(p,book)
+    if (inferred != "") return convert(base,inferred,day,book)
     if (!o.has("--exchange") && !o.has("--basis") && !o.has("--price") &&
         (p.raw.contains(" {") || hasTrade(p.raw)) && !primaryUnit(base.symbol,book.rates) &&
         !book.names.contains(code("no-market",base.symbol))) {
@@ -460,14 +444,26 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
     val bookChange = o.has("--unrealized") && !terminalBalance(o) &&
         !(o.command == "cleared" && o.has("--no-revalued")) &&
         (o.command != "bal" || (!atPosting && !o.has("--price") && !o.has("--no-revalued")))
+    val plain = marketRegister(o)
     for (p in posts) {
+        // A discarded leg may exceed the amount range after conversion.
+        // Keep its original position for downstream transaction filters.
+        if (plain && !selected(t,p,o)) {
+            result.add(copyPost(p))
+            continue
+        }
         // -B exchanges the settlement currency. Even a fixed lot's
         // cost can move against the target, while paid units no longer do.
         if (o.command == "reg" && !o.has("--plopen") && selected(t,p,o)) {
             if (o.has("--basis") && o.has("--exchange")) {
                 val cost = settlementCost(p,o)
                 add(&open,cost.symbol,cost.n)
-            } else if (!fixedHolding(p.raw)) add(&open,p.units.symbol,p.units.n)
+            } else if (!fixedHolding(p.raw)) {
+                // Revalue inferred lots in their own settlement currency
+                // even when the journal declares another default.
+                val target = if (plain && book.names.contains("default-commodity")) inferredTarget(p,book) else ""
+                add(&open,if (target == "") p.units.symbol.clone() else code(p.units.symbol,target),p.units.n)
+            }
         }
         if (custom && selected(t,p,o)) {
             // Retain unpriced expression units for the final revaluation.
@@ -484,7 +480,8 @@ fun valuedPosts(t: Transaction, posts: MutableList<Posting>, day: String, book: 
             } else result.add(withWeight(p,a))
             continue
         }
-        val at = if (atPosting) postDate(t,p,o) else day.clone()
+        val at = if (atPosting || (book.names.contains("dated-market") && !roundedRegister(o) && !o.has("--plopen")))
+            postDate(t,p,o) else day.clone()
         val current = if (dcScalar(o) && selected(t,p,o)) {
             val base = dcAmount(t,p,p.units,o)
             withWeight(p,holdingValue(p,base,at,book,o))
@@ -567,7 +564,7 @@ fun roundedRegister(o: Options): Boolean =
 fun registerQuote(o: Options): Boolean {
     if (roundedRegister(o)) return false
     if (o.has("--exchange")) return registerExchange(o)
-    return o.has("--market") && !o.has("--price") && !showLots(o) && plainRegister(o)
+    return marketRegister(o)
 }
 
 fun singleTarget(goal: String): Boolean =
@@ -612,13 +609,14 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
     var switches: MutableMap<String,Amount> = mutableMapOf()
     for ((source,n) in open) {
         if (n == 0L) continue
-        val base = quantity(n,source,book.styles)
-        val old = valuation(base,first,book,o)
-        val current = valuation(base,last,book,o)
+        val target = after(source,"\0")
+        val base = quantity(n,before(source,"\0"),book.styles)
+        val old = if (target == "") valuation(base,first,book,o) else convert(base,target,first,book)
+        val current = if (target == "") valuation(base,last,book,o) else convert(base,target,last,book)
         val firstQuote = current.symbol != old.symbol
         val zeroSwitch = o.has("interval") && current.n == 0L && !o.has("--plot-amount") && !o.has("--plot-total")
         val inverted = current.n != 0L && invertedPeriod(o)
-        if (firstQuote && ((!historical && !registerQuote(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != source)) continue
+        if (firstQuote && ((!historical && !registerQuote(o) && !positionExchange(o) && !zeroSwitch && !inverted) || old.symbol != base.symbol)) continue
         val change = if (firstQuote) current.n else checkedAdd(current.n,-old.n)
         if (combine && firstQuote) {
             switches[source.clone()] = current
@@ -633,7 +631,7 @@ fun revalue(book: Book, open: MutableMap<String,Long>, first: String, last: Stri
     var remaining = switches.size
     for ((source,amount) in switches) {
         remaining = remaining-1
-        val base = quantity(amountFor(open,source),source,book.styles)
+        val base = quantity(amountFor(open,source),before(source,"\0"),book.styles)
         val net = amountFor(changes,amount.symbol)
         if (net != 0L) paired[amount.symbol.clone()] = true
         val pending = o.has("inline-price") && remaining > 0
@@ -740,6 +738,7 @@ fun orderedExchange(book: Book, o: Options): Boolean {
     if (!registerQuote(o) || o.has("--collapse") || o.has("--price") || o.has("--dc") || o.has("--no-revalued") ||
         projects(o,book.rewrites) || repeating(o)) return false
     if (zeroPricePosting(book,o)) return true
+    if (!o.has("--depth") && book.names.contains("dated-market")) return true
     // Synthetic market rows belong between sorted source postings.
     // A grouped register still consumes chronological quote events.
     if (!registerExchange(o)) return !o.has("--depth") && (o.has("--sort") || o.has("--sort-xacts"))

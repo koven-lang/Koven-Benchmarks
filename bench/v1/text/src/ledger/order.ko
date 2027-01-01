@@ -446,9 +446,14 @@ fun renderPosting(t: Transaction, p: Posting, styles: MutableMap<String,Style>, 
         printText(formattedTotals(o.opt("--format"),t,p,o,money,sum,full,changed,rawMoney,rawSum,payment,total,position,last))
     }
     else if (o.has("--plot-total") || o.has("--plot-amount")) {
-        val total = if (o.has("--plot-total") && (!computed || registerExchange(o) || switched))
-            plotQuantity(sums,symbols,styles,o) else running
-        plotPoint(day,if (o.has("--plot-total")) total else a.n)
+        // Plot quantities as numbers, without scaling a rounded payment
+        // back into billionths. A rounding carry can exceed Long there.
+        val number = if (o.has("--plot-total")) {
+            if (!computed || registerExchange(o) || switched) plotQuantity(sums,symbols,styles,o)
+            else decimal(running,0,false,false)
+        } else if (scaled) rateNumber(scaledTotal(symbol,delta,scale))
+        else decimal(a.n,0,false,false)
+        plotPoint(day,number)
     }
     else {
         // Keep --prepend-format and --append-format independent of default styling.
@@ -688,17 +693,6 @@ fun unquotedLot(t: Transaction, p: Posting, day: String, book: Book, o: Options)
     val quoted = valuation(p.units,day,book,o)
     if (quoted.symbol != p.units.symbol) return ""
     return before(annotated(p.units.symbol,details(t,p,o),o,true),"\n")
-}
-
-// An adjustment can leave a single component in a different unit.
-fun plotQuantity(sums: MutableMap<String,Long>, symbols: MutableList<String>,
-                styles: MutableMap<String,Style>, o: Options): Long {
-    val value = totalField("",sums,symbols,styles,o)
-    return if (value.kind == 1) value.n else 0L
-}
-
-fun plotPoint(day: String, number: Long): Unit {
-    println(shortDate(day,"%Y-%m-%d")+" "+decimal(number,0,false,false))
 }
 
 // The adjustment is the new display total less the current display

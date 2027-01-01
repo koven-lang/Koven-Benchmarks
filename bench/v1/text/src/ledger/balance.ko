@@ -215,7 +215,8 @@ fun noteSortUnit(name: String, unit: String, n: Long, absolute: Boolean,
     else sortUnits[name.clone()] = "\0mixed"
 }
 
-fun sortByDate(o: Options): Boolean {
+fun needsAccountDates(o: Options): Boolean {
+    if (accountPlot(o)) return true
     if (o.command != "bal" || !o.has("--sort")) return false
     val parts = split(o.opt("--sort"),",")
     for (part in parts) {
@@ -228,6 +229,7 @@ fun sortByDate(o: Options): Boolean {
 // A family's latest posting includes excluded descendants even in flat
 // reports. The cleared report keeps its own direct posting dates.
 fun noteSortDate(account: String, day: String, inout dates: MutableMap<String,String>): Unit {
+    if (day > get(dates,"")) dates[""] = day.clone()
     var name = account.clone()
     while (name != "") {
         if (day <= get(dates,name)) return
@@ -248,6 +250,7 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
     val market = ordered && o.has("--market")
     val byAbs = o.has("--sort") && o.opt("--sort").contains("abs(")
     val deviation = o.has("--deviation") && terminalBalance(o)
+    val flatAverage = accountPlot(o) && o.has("--average") && o.has("--flat")
     val invert = if (o.has("--gain") && terminalBalance(o)) invertAfter(o.flags,"--gain") else o.has("--invert")
     for (p in posts) {
         if (!selected(t,p,o)) {
@@ -338,6 +341,10 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             checkPayment(&sums,account,symbol,a.n)
             checkPayment(&sums,"",symbol,a.n)
         }
+        if (dc && accountPlot(o) && account == p.account && (o.has("--plot-amount") || directDisplay(o))) {
+            val side = if (credit) "\0\0credit" else "\0\0debit"
+            add(&sums,code(side+ownKey(account),symbol),n)
+        }
         addFamily(&sums,account,symbol,n,credit,o)
         addFamily(&sums,"",symbol,n,credit,o)
         val day = postDate(t,p,o)
@@ -357,6 +364,15 @@ fun accumulate(t: Transaction, posts: MutableList<Posting>, o: Options, depth: I
             else if (day > get(latest,account)) latest[account.clone()] = day.clone()
         }
         val parents = !o.has("--flat") || (deviation && !invertAfter(o.flags,"--deviation"))
+        if (flatAverage && !o.has("--percent") && !directDisplay(o) && !parents) {
+            // A flat account excludes child amounts but their postings
+            // still count toward the family's divisor.
+            var ancestor = parent(account)
+            while (ancestor != "") {
+                add(&sums,countKey(ancestor,false),1L)
+                ancestor = parent(ancestor)
+            }
+        }
         if ((parents || o.has("--percent") || directDisplay(o)) && !o.has("legacy") && o.command != "equity") {
             var name = parent(account)
             while (name != "") {
@@ -478,6 +494,7 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
         names.add(key.clone())
         if (dates.size > 0) sortUnits["\0date"+key] = get(dates,key)
     }
+    if (accountPlot(o)) sortUnits["\0date"] = get(dates,"")
     // Equity writes a journal for re-import and retains the reduced unit.
     if (o.command == "bal" && o.largerUnits.size > 0 && !o.has("--base")) {
         var reduced: MutableList<String> = mutableListOf()
@@ -509,6 +526,27 @@ fun balance(entries: MutableList<Entry>, styles: MutableMap<String,Style>, metad
 fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, latest: MutableMap<String,String>,
                   data: Accounts, styles: MutableMap<String,Style>, metadata: MutableMap<String,String>,
                   o: Options, carried: Boolean, title: String): Boolean {
+    // Unless --empty disables the display predicate, percent must be
+    // valid for the account before any row (including parents) is printed.
+    val plotting = accountPlot(o)
+    val shares = plotting && plotShare(o)
+    val empty = o.has("--empty") || (plotting && o.has("--average"))
+    if (shares && !empty && data.units.size > 1) {
+        for (name in names) {
+            if (multiAmount(parent(name),data)) {
+                val amount = totalField(name,data.sums,data.units,styles,o)
+                val divisor = plotDivisor(name,amount,data,styles,o)
+            }
+        }
+    }
+    if (shares && !empty && o.has("--dc") && !o.has("--basis") && !o.has("--amount")) {
+        for (name in names) {
+            // The display predicate visits a posted child before its
+            // parent, even when the parent also has direct postings.
+            val own = amountFor(data.sums,countKey(name,true))
+            if (own > 0L && own == amountFor(data.sums,countKey(name,false))) plotPair(name,data,styles,o)
+        }
+    }
     var children: MutableMap<String,Int> = mutableMapOf()
     var show: MutableMap<String,Int> = mutableMapOf()
     var i = names.size
@@ -519,8 +557,8 @@ fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, late
         val count = children[name] ?: 0
         val direct = seen[name] ?: 0
         if (direct < 0 && count == 0) continue
-        val shown = if (directDisplay(o)) ownKey(name) else name.clone()
-        var keep = o.has("--empty") || o.has("legacy") || visibleBalance(shown,styles,data.sums,data.units,o)
+        val shown = if (directDisplay(o) && !shares) ownKey(name) else name.clone()
+        var keep = empty || o.has("legacy") || visibleBalance(shown,styles,data.sums,data.units,o)
         if (o.command == "budget" && budgetVisible(name,data.sums,data.units)) keep = true
         // Count only visible branches. An unposted ancestor filtered by
         // --display cannot shorten its child's label or indent that row.
@@ -528,6 +566,8 @@ fun finishBalance(names: MutableList<String>, seen: MutableMap<String,Int>, late
             var env = accountFields(name,"",0,count,data,styles,metadata,o)
             keep = truth(evalExpression(o.opt("--display"),&env,0))
         }
+        if (keep && shares && !empty)
+            keep = visible(parent(name),data.sums,data.units)
         val parentRow = !flat && (count > 1 || (count == 1 && metadata.contains(code("posted",name))))
         if (parentRow || (keep && (flat || count != 1 || direct == 1 || carried))) {
             show[name.clone()] = 1

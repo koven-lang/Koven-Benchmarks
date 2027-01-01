@@ -44,15 +44,15 @@ ORIGINAL = {
 }
 
 
-def originals(repo, reader):
-    for name, lines in ORIGINAL.items():
+def originals(repo, reader, inventory=ORIGINAL):
+    for name, lines in inventory.items():
         path = repo / "test" / (name + ".test")
         found = []
         with reader.RegressFile(path) as entry:
             while case := entry.read_test():
                 if entry.line_num in lines:
                     found.append(entry.line_num)
-                    expected = (case.exitcode, "".join(case.output).encode(), "".join(case.error or []).encode())
+                    expected = (case.exitcode, "".join(case.output or []).encode(), "".join(case.error or []).encode())
                     yield f"{name}.test#{entry.line_num}", path, shlex.split(case.command), expected
         if tuple(found) != lines:
             raise ValueError(("changed upstream inventory", name, found))

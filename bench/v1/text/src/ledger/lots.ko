@@ -146,10 +146,10 @@ fun applyLotStyles(posts: MutableList<Posting>, known: MutableMap<String,Style>,
     if (!exchange) return
     for (p in posts) {
         if (!p.implied) continue
-        val key = p.units.symbol.clone()
-        styles[key.clone()] = lotStyleOr(known,key,p.units.style)
+        val declared = known[p.units.symbol]
+        styles[p.units.symbol.clone()] = declared ?: p.units.style
         // Only an undeclared currency keeps the inferred counterposting's extra digits.
-        if (priceStyle(known,key).precision == 0) styles["\0settle"+key] = unitStyle()
+        if ((declared?.precision ?: 0) == 0) styles["\0settle"+p.units.symbol] = unitStyle()
     }
 }
 

@@ -450,6 +450,8 @@ fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, chi
         } else if (o.has("--time-report")) {
             val dates = timeLabel(get(latest,code("clock",name)),o)
             println(dates+accountText(name,12,data,styles,o)+"  "+spaces(indent)+label)
+        } else if (accountPlot(o)) {
+            plotAccount(name,ancestor,indent,children[name] ?: 0,data,styles,metadata,o)
         } else if (custom) {
             val count = children[name] ?: 0
             if (!decorated(name,ancestor,indent,count,data,styles,metadata,o)) continue
@@ -466,6 +468,8 @@ fun renderAccounts(names: MutableList<String>, show: MutableMap<String,Int>, chi
         } else if (o.has("--time-report")) {
             println("--------------------------------------------------")
             println(spaces(43))
+        } else if (accountPlot(o)) {
+            plotAccount("","",0,0,data,styles,metadata,o)
         } else {
             if (!o.has("--format")) println(if (o.has("--dc")) spaces(optionWidth(o.flags,"--prepend-width",0))+"-------------- -------------- --------------" else "--------------------")
             if (custom) { val done = decorated("","",0,0,data,styles,metadata,o) }

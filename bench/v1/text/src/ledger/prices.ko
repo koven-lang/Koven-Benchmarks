@@ -236,9 +236,69 @@ fun registerPriceScale(scales: MutableMap<String,Int>, names: MutableMap<String,
     }
 }
 
+fun marketRegister(o: Options): Boolean =
+    o.has("--market") && !o.has("--exchange") && !o.has("--price") && !showLots(o) && plainRegister(o)
+
+// A directed price marks its settlement commodity as primary.
+fun primaryUnit(source: String, quotes: MutableList<Quote>): Boolean {
+    for (q in quotes) {
+        if (q.directed && q.target == source) return true
+    }
+    return false
+}
+
+fun marketTarget(source: String, date: String, quotes: MutableList<Quote>): String {
+    if (primaryUnit(source,quotes)) return ""
+    var dst = ""
+    for (q in quotes) {
+        if (!visibleAt(q,date)) break
+        if (q.source == source) dst = q.target.clone()
+    }
+    return dst
+}
+
 // For an implicit exchange, the rate is the ratio of group balances.
 // Keep that fraction until each posting's signed share is known.
 class PairBasis(val source: String, val units: Long, val cost: Amount)
+
+// The implied unit price is rounded at the combined precision plus
+// six digits. Keep the original ratio when even the unit price alone
+// would overflow a fixed-scale Long. The valued quantity can still fit.
+fun splitRate(pair: PairBasis, places: Int): Ratio {
+    val basis = evalScale(if (places > 18) 18 else places)
+    if (pair.cost.n/pair.units >= 9223372036854775807L/basis)
+        return Ratio(pair.cost.n,pair.units)
+    return Ratio(applyRatio(pair.cost.n,basis,pair.units),basis)
+}
+
+// Each priced leg publishes the net exchange at its own date and
+// quantity precision. Only selected rows need their amounts converted.
+fun registerPrices(t: Transaction, posts: MutableList<Posting>, pair: PairBasis, o: Options,
+                   styles: MutableMap<String,Style>, scales: MutableMap<String,Int>,
+                   inout prices: MutableList<Quote>, inout names: MutableMap<String,String>): Unit {
+    val target = pair.cost.symbol.clone()
+    val written = priceStyle(styles,target).precision
+    val digits = if (written == 0 && !names.contains(code("format",target))) scales[target] ?: 0 else written
+    val date = dateOf(t,o)
+    for (p in posts) {
+        val day = postDate(t,p,o)
+        if (day != date) names["dated-market"] = "1"
+        if (p.virtual || p.units.symbol != pair.source || p.units.n == 0L) continue
+        val rate = splitRate(pair,p.units.style.precision+digits+6)
+        if (rate.num == 0L) continue
+        val seq = prices.size
+        prices.add(Quote(day,"00:00:00",pair.source.clone(),target.clone(),rate.num,rate.den,digits,seq,false,true))
+        names[code("inferred-cost",p.line.toString())] = target.clone()
+    }
+}
+
+// As with an explicit lot, the inferred settlement outranks D.
+fun inferredTarget(p: Posting, book: Book): String {
+    val target = get(book.names,code("inferred-cost",p.line.toString()))
+    if (target == "" || primaryUnit(p.units.symbol,book.rates) || book.names.contains(code("no-market",p.units.symbol)) ||
+        book.names.contains(code("value",p.units.symbol))) return ""
+    return target
+}
 
 fun pairBasis(posts: MutableList<Posting>, virtual: Boolean, prices: MutableList<Quote>,
               prior: MutableMap<String,Boolean>): PairBasis? {
@@ -405,7 +465,7 @@ fun normalizePrices(prices: MutableList<Quote>, names: MutableMap<String,String>
     for (q in ordered) {
         if (!styles.contains(q.source)) styles[q.source.clone()] = Style(0,true,false,'\0',false)
     }
-    // Gain registers take the last price written for the same pair and
+    // Market and gain registers take the last price written for the same pair and
     // timestamp. A trade can replace an earlier P directive or vice versa.
     if (!journalOrder) ordered.sortWith { a,b -> byTime(a,b) }
     var seen: MutableMap<String,Int> = mutableMapOf()

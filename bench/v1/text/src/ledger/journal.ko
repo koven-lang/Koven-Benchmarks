@@ -234,7 +234,7 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
     var posts: MutableList<Posting> = mutableListOf()
     var balances: MutableMap<String,Long> = mutableMapOf()
     var missing = -1
-    var pairVirtual = false
+    var missingVirtual = -1
     var hasAmount = false
     var hasBalance = false
     var missingMemo = false
@@ -297,21 +297,22 @@ fun transaction(t: Transaction, lines: MutableList<String>, defaultUnit: String,
             hasAmount = true
             if (!p.virtual || key.startsWith("[")) hasBalance = true
         } else if (key.startsWith("[")) {
-            if (pairVirtual) {
-                issue = "Only one balanced virtual posting with null amount allowed per transaction"
+            if (missingVirtual >= 0) {
+                issue = missingPosting(p.account,posts[missingVirtual].account,true)
                 return mutableListOf()
             }
-            pairVirtual = true
+            missingVirtual = posts.size
         } else if (p.virtual) missingMemo = true
         else {
             if (missing != -1) {
-                issue = "Only one posting with null amount allowed per transaction"
+                issue = missingPosting(p.account,posts[missing].account,false)
                 return mutableListOf()
             }
             missing = posts.size
         }
         posts.add(p)
     }
+    val pairVirtual = missingVirtual >= 0
     if (matching(o) && t.header != "periodic" && hasExchange(posts)) {
         posts = matchSales(t,posts,stock,o)
     }
@@ -549,8 +550,16 @@ fun journal(text: String, inout o: Options): Book {
                 body.add(lines[i].trim())
                 i = i+1
             }
-            val periodic = scheduleRule(line,first,body,defaultUnit,names,&o,&styles)
-            if (!validGroups(periodic.posts,0,periodic.posts,styles,o,lines,Location(first,i),Location(0,0))) {
+            var problem = ""
+            val periodic = scheduleRule(line,first,body,defaultUnit,names,&o,&styles,&problem)
+            val span = Location(first,i)
+            if (problem != "") {
+                val context = "While parsing periodic transaction:\n"+excerpt(lines,span)
+                val failed = rejected(o,span,context,problem)
+                errors = errors+1
+                continue
+            }
+            if (!validGroups(periodic.posts,0,periodic.posts,styles,o,lines,span,Location(0,0))) {
                 errors = errors+1
                 continue
             }
@@ -727,25 +736,29 @@ fun journal(text: String, inout o: Options): Book {
             originalSpans[uuid.clone()] = span
             names[code("seen",uuid)] = "1"
         }
-        if (wantPrices(o)) inferredPrices(t,posts,o,&prices)
+        val splitMarket = marketRegister(o)
+        if (wantPrices(o) && !splitMarket) inferredPrices(t,posts,o,&prices)
         val market = o.has("--market") && o.command == "bal" && !o.has("--basis") && !o.has("--price")
         val infer = matching(o) || o.has("lot-amount") || market || (wideLotReport(o) && !o.has("--price")) || (!wantPrices(o) &&
             ((o.has("--basis") && o.command == "bal") || (o.has("lot-total") && !o.has("--basis") && !o.has("--price"))))
-        if (infer || o.has("balance-lots")) {
+        if (infer || splitMarket || o.has("balance-lots")) {
             // The parser records quantities as it reads each line. Once the
             // exchange is known, later assertions need its complete lot even
             // for a report that does not show or price any lots.
             val real = pairBasis(posts,false,prices,basisTargets)
             val virtual = pairBasis(posts,true,prices,basisTargets)
-            // Two-posting quotes already come from inferredPrices. A split
-            // purchase needs a single quote for the aggregate exchange.
-            if (market && posts.size > 2 && real != null) {
+            // The same primary commodity directs both ordinary and split
+            // exchanges. Explicit costs and annotated lots retain their path.
+            if (splitMarket) {
+                if (real == null) inferredPrices(t,posts,o,&prices)
+                else registerPrices(t,posts,real,o,styles,scales,&prices,&names)
+            } else if (market && posts.size > 2 && real != null) {
                 val rate = rounded(divide(real.cost.n,real.units),8)
                 val seq = prices.size
                 if (rate > 0L) prices.add(Quote(t.date.clone(),"00:00:00",real.source.clone(),
                     real.cost.symbol.clone(),rate,1000000000L,real.cost.style.precision,seq,false,false))
             }
-            if (real != null || virtual != null) {
+            if ((infer || o.has("balance-lots")) && (real != null || virtual != null)) {
                 val track = o.has("balance-lots")
                 if (track) revertHistory(&history,begin)
                 var at = 0
@@ -830,7 +843,7 @@ fun journal(text: String, inout o: Options): Book {
         val day = cutoff(o)
         priceLine(day+" "+before(arg,"=")+" "+after(arg,"="),o,&prices,&styles)
     }
-    val rates = normalizePrices(prices,names,registerGain(o),&styles)
+    val rates = normalizePrices(prices,names,registerGain(o) || marketRegister(o),&styles)
     // Explicit quantities can establish a smaller display scale after
     // a trade has already implied a balancing amount in this currency.
     if (o.command == "reg" && o.has("--historical") && o.has("--exchange")) {

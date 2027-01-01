@@ -63,7 +63,7 @@ fun tradeOffset(source: Posting, p: Posting, o: Options, inout styles: MutableMa
     styles[code("\0cash"+p.line.toString(),p.units.symbol)] = style
     // A carry on a posting or its running total can exceed the billionths
     // range. Accumulate all rows in the same declared report unit.
-    if (o.has("--round") && base > 0 && !o.has("--plot-total") && !o.has("--plot-amount"))
+    if (o.has("--round") && base > 0)
         styles["\0payment-scale"+p.units.symbol] = style
 }
 

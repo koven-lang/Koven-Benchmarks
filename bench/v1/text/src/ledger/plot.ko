@@ -1,0 +1,108 @@
+package ledger
+import numbers.weightedRatio
+import koven.text.*
+
+fun accountPlot(o: Options): Boolean =
+    o.command == "bal" && !o.has("--format") && (o.has("--plot-amount") || o.has("--plot-total"))
+
+// --percent replaces the total expression. An explicit display
+// expression can bypass it even when the percent option came last.
+fun plotShare(o: Options): Boolean {
+    if (!o.has("--percent")) return false
+    val display = o.opt("--display-total")
+    if (display == "amount" || display == "total") return false
+    return !optionAfter(o.flags,"--percent","--total")
+}
+
+fun plotDirect(o: Options): Boolean = directDisplay(o) && !plotShare(o)
+
+fun plotAverage(o: Options): Boolean =
+    o.has("--average") && !optionAfter(o.flags,"--average","--display-total")
+
+// The account date includes descendants outside the report window.
+// The amount column excludes children, the total includes them.
+fun plotAccount(name: String, ancestor: String, indent: Int, children: Int, data: Accounts,
+                styles: MutableMap<String,Style>, metadata: MutableMap<String,String>, o: Options): Unit {
+    val direct = o.has("--plot-amount") || plotDirect(o)
+    if (o.has("--plot-amount") && o.has("--basis") && !o.has("--amount")) plotCost(o)
+    val key = if (direct) ownKey(name) else name.clone()
+    if (o.has("--dc") && !o.has("--amount") && (direct || !o.has("--basis"))) plotPair(key,data,styles,o)
+    val value = totalField(key,data.sums,data.units,styles,o)
+    val count = amountFor(data.sums,countKey(name,false))
+    val number = if (!direct && plotShare(o)) plotPercent(name,value,data,styles,o)
+        else if (!o.has("--plot-amount") && plotAverage(o) && count > 1L && value.kind == 1)
+        weightedRatio(value.n,1L,0L,1000000000L,count,value.style.precision+6) ?: unsupported("plot average")
+        else plotNumber(value)
+    val day = get(data.sortUnits,"\0date"+name)
+    if (o.has("--prepend-format") || o.has("--append-format")) {
+        var env = accountFields(name,ancestor,indent,children,data,styles,metadata,o)
+        val lead = template(o.opt("--prepend-format"),&env)
+        val tail = template(o.opt("--append-format"),&env)
+        println(lead+shortDate(day,"%Y-%m-%d")+" "+number+tail)
+    } else plotPoint(day,number)
+}
+
+// Percent uses the parent's total, including excluded parent rows.
+// In a multi-commodity family Ledger rejects a non-scalar divisor.
+fun plotPercent(name: String, value: Value, data: Accounts, styles: MutableMap<String,Style>, o: Options): String {
+    val base = plotDivisor(name,value,data,styles,o)
+    if (value.kind == 2 || !truth(base)) return "0"
+    val count = if (plotAverage(o)) amountFor(data.sums,countKey(name,false)) else 1L
+    if (count == 0L) return "0"
+    return weightedRatio(value.n,100L,0L,count,base.n,8) ?: unsupported("plot percentage")
+}
+
+fun plotDivisor(name: String, value: Value, data: Accounts, styles: MutableMap<String,Style>, o: Options): Value {
+    val base = totalField(parent(name),data.sums,data.units,styles,o)
+    if (base.kind == 2) {
+        val raw = stringOf(base)
+        reportEvalError("While converting "+raw+" to an amount:\nWhile calling function 'percent ("+stringOf(value)+", "+raw+")':\n")
+        die("Cannot convert a balance with multiple commodities to an amount")
+    }
+    return base
+}
+
+// Cost belongs to a posting. It cannot be evaluated as an account
+// display amount, even when the account has a single posting.
+fun plotCost(o: Options): Nothing {
+    val expr = "  quantity(scrub(display_amount))\n"
+    reportEvalError("While calculating format expression:\n"+expr+"While evaluating value expression:\n"+expr+
+        "While calling function 'rounded <#EXPR cost>':\n")
+    if (o.has("--market") || o.has("--exchange"))
+        reportEvalError("While calling function 'market (<#EXPR display_amount>, <#EXPR value_date>, <#EXPR exchange>)':\n")
+    reportEvalError("While calling function 'scrub <#EXPR display_amount>':\n"+
+        "While calling function 'quantity <#EXPR scrub(display_amount)>':\n")
+    die("An account does not have a 'cost' value")
+}
+
+// A debit/credit pair cannot be plotted as a single quantity.
+fun plotPair(name: String, data: Accounts, styles: MutableMap<String,Style>, o: Options): Nothing {
+    val debit = totalField("\0\0debit"+name,data.sums,data.units,styles,o)
+    val credit = totalField("\0\0credit"+name,data.sums,data.units,styles,o)
+    val input = "("+stringOf(debit)+", "+stringOf(credit)+")"
+    if (plotShare(o)) {
+        reportEvalError("While converting "+input+":\nWhile calling function 'percent ("+input+
+            ", <#EXPR scrub((display_parent.total))>)':\n")
+        die("Cannot convert a sequence to an amount")
+    }
+    val expr = if (o.has("--plot-amount")) "quantity(scrub(display_amount))" else "quantity(scrubbed_display_total)"
+    val carets = buildString { b -> for (c in expr.toCharArray()) { b.append('^') } }
+    reportEvalError("While evaluating value expression:\n  "+expr+"\n  "+carets+"\nWhile converting "+input+
+        ":\nWhile calling function 'quantity "+input+"':\n")
+    die("Cannot convert a sequence to an amount")
+}
+
+// An adjustment can leave a single component in a different unit.
+fun plotQuantity(sums: MutableMap<String,Long>, symbols: MutableList<String>,
+                styles: MutableMap<String,Style>, o: Options): String {
+    return plotNumber(totalField("",sums,symbols,styles,o))
+}
+
+fun plotNumber(value: Value): String {
+    if (value.kind == 17) return rateNumber(value)
+    return if (value.kind == 1) decimal(value.n,0,false,false) else "0"
+}
+
+fun plotPoint(day: String, number: String): Unit {
+    println(shortDate(day,"%Y-%m-%d")+" "+number)
+}

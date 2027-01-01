@@ -161,8 +161,8 @@ fun flag(s: String): String {
     if (s == "-A") return "--average"
     if (s == "-Q") return "--quarterly"
     if (s == "-%") return "--percent"
-    if (s == "-J") return "--plot-total"
-    if (s == "-j") return "--plot-amount"
+    if (s == "-J" || s == "--total-data") return "--plot-total"
+    if (s == "-j" || s == "--amount-data") return "--plot-amount"
     if (s == "-P") return "--by-payee"
     if (s == "-R") return "--real"
     if (s == "-B" || s == "--cost") return "--basis"
@@ -451,8 +451,15 @@ fun parse(args: Array<String>, scriptLine: Boolean): Options {
     }
     normalizeRange(&flags)
     if (cmd == "bal" && flags.contains("--percent")) flags["--no-total"] = "true"
-    if (flags.contains("--plot-total") && flags.contains("--plot-total-format")) flags["--format"] = get(flags,"--plot-total-format")
-    if (flags.contains("--plot-amount") && flags.contains("--plot-amount-format")) flags["--format"] = get(flags,"--plot-amount-format")
+    if (flags.contains("--plot-total") || flags.contains("--plot-amount")) {
+        // Ledger normalizes plotting after all options. Amount takes
+        // precedence over total, and time quantities share one base.
+        flags["--base"] = "true"
+        if (flags.contains("--plot-amount")) { val ignored = flags.remove("--plot-total") }
+        val format = if (flags.contains("--plot-amount")) "--plot-amount-format" else "--plot-total-format"
+        if (flags.contains(format)) flags["--format"] = get(flags,format)
+        else { val ignored = flags.remove("--format") }
+    }
     if (flags.contains("--equity")) {
         if (cmd != "reg") unsupported("option --equity")
         for (key in arrayOf("interval","--subtotal","--by-payee","--dow","--collapse","--collapse-if-zero",
@@ -619,7 +626,7 @@ fun render(entries: MutableList<Entry>, book: Book, o: Options): Unit {
 fun report(entries: MutableList<Entry>, book: Book, o: Options): Unit {
     if (o.command == "budget" || o.command == "bal" || o.command == "equity" || o.command == "cleared") {
         var dates: MutableMap<String,String> = mutableMapOf()
-        if (sortByDate(o)) collectSortDates(book.entries,o,&dates)
+        if (needsAccountDates(o)) collectSortDates(book.entries,o,&dates)
         val displayed = balance(entries,book.styles,book.names,o,false,"",dates,book.lines)
     } else if (o.command == "reg") register(entries,book,o)
     else if (o.command == "print") printBook(entries,book.styles,o,book.lines)

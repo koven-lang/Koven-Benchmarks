@@ -5,6 +5,23 @@ import numbers.weightedRatio
 import koven.system.exitProcess
 import koven.text.*
 
+// The second null posting wins if both account names look like
+// amounts written with a missing field separator.
+fun suspiciousAccount(name: String): Boolean {
+    val chars = name.toCharArray()
+    if (chars.size == 0) return false
+    val c = chars[chars.size-1]
+    return digit(c) || c == ')' || c == '}' || c == ']'
+}
+
+fun missingPosting(current: String, previous: String, virtual: Boolean): String {
+    val prefix = "Posting with null amount's account may be misspelled:\n  \""
+    if (suspiciousAccount(current)) return prefix+current+"\""
+    if (suspiciousAccount(previous)) return prefix+previous+"\""
+    if (virtual) return "Only one balanced virtual posting with null amount allowed per transaction"
+    return "Only one posting with null amount allowed per transaction"
+}
+
 value class Location(val first: Int, val last: Int)
 
 fun excerpt(lines: Array<String>, span: Location): String = buildString { b ->

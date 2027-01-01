@@ -221,7 +221,7 @@ fun groupedReports(entries: MutableList<Entry>, book: Book, o: Options): Unit {
     // Dates span all groups. A pivot or rewrite creates new accounts,
     // so gather their dates from the projected postings before splitting.
     var dates: MutableMap<String,String> = mutableMapOf()
-    if (sortByDate(o)) {
+    if (needsAccountDates(o)) {
         if (splitTransactions(o) || book.rewrites.size > 0) {
             for (row in rows) { noteSortDate(row.post.account,postDate(row.transaction,row.post,o),&dates) }
         } else collectSortDates(book.entries,o,&dates)
