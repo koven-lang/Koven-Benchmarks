@@ -166,17 +166,21 @@ fun loadRecords(path: String, o: Options, inout binary: Boolean): Table {
     return when (input) {
         is Ok -> readRows(input.success,delim,o.cmd == "slice" || o.cmd == "fixlengths" || o.cmd == "fmt",quote,escape,deferLength)
         is Err -> {
-            if (input.error.kind == IoErrorKind.NotFound) {
+            val named = o.cmd == "slice" || o.cmd == "frequency" || o.cmd == "split" || o.cmd == "partition"
+            if (!named && o.cmd != "index" && o.cmd != "count" && o.cmd != "stats" && o.cmd != "sample")
+                die(input.error.description)
+            val message = fileError(path,input.error)
+            if (input.error.kind == IoErrorKind.NotFound || input.error.kind == IoErrorKind.PermissionDenied ||
+                input.error.reason == IoErrorReason.LinkLoop || input.error.reason == IoErrorReason.NameTooLong) {
                 // An automatic sidecar opens the data file directly, before reading its trailer.
                 if ((o.cmd == "frequency" || o.cmd == "split") && path != "-") {
                     val probe = File.readBytes(path+".idx",0)
                     if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded)
-                        die("No such file or directory (os error 2)")
+                        die(message)
                 }
-                if (o.cmd == "slice" || o.cmd == "frequency" || o.cmd == "split" || o.cmd == "partition")
-                    die("failed to open " + path + ": No such file or directory (os error 2)")
+                if (named) die("failed to open " + path + ": " + message)
             }
-            die(input.error.description)
+            die(message)
         }
     }
 }
@@ -200,8 +204,11 @@ fun writeIndex(t: Table, path: String, o: Options): Result<Unit, IoError> {
         }
         i = i + 1
     }
-    val status = File.writeBytes(o.option("--output", path + ".idx"), bytes)
-    if (bad && status is Ok) {
+    val dest = o.option("--output", path + ".idx")
+    checkOutput(path,dest,false)
+    val status = File.writeBytes(dest,bytes)
+    if (status is Err) die(fileError(dest,status.error))
+    if (bad) {
         val pos = t.offsets[last]
         val width = t.cols(0)
         val found = t.cols(last)

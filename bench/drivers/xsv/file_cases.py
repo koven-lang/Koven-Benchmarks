@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from io_cases import open_errors, output_aliases, sequential_errors
+
 
 def cases():
     rows = b"key,v\nA,1\nA,1\nB,2\n"
@@ -328,4 +330,8 @@ if __name__ == "__main__":
     split_directories(candidate, reference, output)
     index_boundaries(candidate, reference)
     print("index time boundaries and malformed split guards passed")
+    open_errors(candidate, reference)
+    output_aliases(candidate, reference)
+    sequential_errors(candidate, reference)
+    print("link errors, index directories and output aliases passed")
     sys.exit(int(failed))

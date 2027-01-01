@@ -106,6 +106,7 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         paths.add(filename(pattern,"0"))
         heads.add(-1)
     }
+    val protectIndex = writing && hasIndex(input)
     var writers: MutableList<PartitionWriter> = mutableListOf()
     var blocked = ""
     while (i < end) {
@@ -121,9 +122,11 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
             val file = filename(pattern,name)
             if (writing) {
                 val path = dir + "/" + file
+                blocked = outputProblem(input,path,protectIndex,false)
+                if (blocked != "") break
                 val opened = openPartition(path)
                 if (opened is Err) {
-                    blocked = outputError(path,opened.error)
+                    blocked = fileError(path,opened.error)
                     break
                 }
                 writers.add(PartitionWriter(opened.success,joinDelimiter(path),mutableListOf()))
@@ -163,8 +166,11 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
     if (blocked != "") die(blocked)
     // A later chunk may be another name for the input or its index.
     // Check every destination before opening the first one.
-    if (indexed && !o.has("--paths")) {
-        for (file in paths) { checkIndexedOutput(input,dir+"/"+file)? }
+    if (!byKey && !o.has("--paths")) {
+        for (file in paths) {
+            val problem = outputProblem(input,dir+"/"+file,indexed,!indexed)
+            if (problem != "") die(problem)
+        }
     }
     var j = 0
     while (!writing && j < paths.size) {
@@ -172,9 +178,10 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         if (o.has("--paths")) println(path)
         else {
             val data = group(t,heads[j],next,first,path,if (indexed) size else 0)
+            if (!indexed) checkOutput(input,path,false)
             val saved = if (byteSize(data) == data.byteLength()) File.writeText(path,data)
                 else File.writeBytes(path,asBytes(data))
-            if (saved is Err) die(outputError(path,saved.error))
+            if (saved is Err) die(fileError(path,saved.error))
         }
         j = j + 1
     }
@@ -185,23 +192,38 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
     return stdout.flush()
 }
 
+// Even an unreadable automatic index may be writable via another name.
+fun hasIndex(path: String): Boolean = path != "-" && File.metadata(path+".idx") is Ok
+
 // Identity checks follow hard and symbolic links, but cannot guard concurrent renames.
-fun checkIndexedOutput(path: String, dest: String): Result<Unit,IoError> {
-    if (dest == path) die("Output aliases input or index.")
+// Return the error to partition so it can flush earlier keys before failing.
+fun outputProblem(path: String, dest: String, indexed: Boolean, deferOpen: Boolean): String {
+    if (path == "-") return ""
+    val alias = "Output aliases input or index."
+    if (dest == path) return alias
     val info = File.metadata(dest)
     if (info is Err) {
-        if (info.error.kind == IoErrorKind.NotFound) return Ok(Unit)
-        return Err(info.error)
+        // Sequential split checks each target again just before writing.
+        // Keep looking for later aliases even when this lookup fails.
+        if (deferOpen || info.error.reason == IoErrorReason.NotFound) return ""
+        return fileError(dest,info.error)
     }
-    if (File.isSameFile(path+".idx",dest)?) die("Output aliases input or index.")
+    if (indexed) {
+        val index = File.isSameFile(path+".idx",dest)
+        if (index is Err) return fileError(path+".idx",index.error)
+        if (index.success) return alias
+    }
     val same = File.isSameFile(path,dest)
     if (same is Err) {
-        if (same.error.kind == IoErrorKind.NotFound) return Ok(Unit)
-        return Err(same.error)
+        if (same.error.reason == IoErrorReason.NotFound) return ""
+        return fileError(path,same.error)
     }
-    if (same.success)
-        die("Output aliases input or index.")
-    return Ok(Unit)
+    return if (same.success) alias else ""
+}
+
+fun checkOutput(path: String, dest: String, indexed: Boolean): Unit {
+    val problem = outputProblem(path,dest,indexed,false)
+    if (problem != "") die(problem)
 }
 
 // The test-only entry can still supply timestamps for comparison.
@@ -221,10 +243,7 @@ fun indexSeconds(nanos: Long): ULong {
 
 fun modifiedNanos(path: String): Long {
     val info = File.metadata(path)
-    if (info is Err) {
-        if (info.error.kind == IoErrorKind.NotFound) die("No such file or directory (os error 2)")
-        die(info.error.description)
-    }
+    if (info is Err) die(fileError(path,info.error))
     return info.success.modifiedTimeNanos ?: die("Cannot verify index freshness.")
 }
 
@@ -240,7 +259,7 @@ fun indexedCount(path: String, o: Options): Int {
         is Err -> {
             // An unavailable automatic index is optional, as in Config::index_files.
             if (read.error.kind != IoErrorKind.NotFound && read.error.kind != IoErrorKind.PermissionDenied)
-                die(read.error.description)
+                die(fileError(path+".idx",read.error))
             return -1
         }
         is Ok -> {
@@ -270,11 +289,6 @@ fun indexedCount(path: String, o: Options): Int {
     return -1
 }
 
-fun isDirectory(path: String): Boolean {
-    val entries = Directory.list(path,0)
-    return entries is Ok || entries.error.kind == IoErrorKind.LimitExceeded
-}
-
 // Only explicit files have an automatic sidecar. The last big-endian u64
 // counts records. Validate a seek only if the requested range is nonempty.
 fun readIndex(path: String, writing: Boolean): Array<UByte> {
@@ -285,11 +299,12 @@ fun readIndex(path: String, writing: Boolean): Array<UByte> {
             if (file.success.size < 8) die("Invalid argument (os error 22)")
             return file.success
         }
-        if (writing && file.error.kind != IoErrorKind.NotFound) {
-            if (isDirectory(path+".idx")) die("Is a directory (os error 21)")
-            die(file.error.description)
-        }
-        if (file.error.kind == IoErrorKind.LimitExceeded) die(file.error.description)
+        // Slice can fall back after a failed open. A directory opens but
+        // cannot supply a trailer, so do not suppress an unknown read error.
+        val unavailable = file.error.kind == IoErrorKind.PermissionDenied ||
+            file.error.reason == IoErrorReason.LinkLoop || file.error.reason == IoErrorReason.NameTooLong
+        if (file.error.kind != IoErrorKind.NotFound && (writing || !unavailable))
+            die(fileError(path+".idx",file.error))
     }
     return Array<UByte>(0) { i -> 0u }
 }

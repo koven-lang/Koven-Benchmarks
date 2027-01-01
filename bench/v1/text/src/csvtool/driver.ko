@@ -562,13 +562,18 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         // resolving header names and consuming rows.
         val plan = parseColumns(o.option("--select",""))
         val dest = o.option("--output","-")
-        if (dest != "-") File.writeBytes(dest,Array<UByte>(0) { i -> 0u })?
+        if (dest != "-") {
+            checkOutput(path,dest,hasIndex(path))
+            File.writeBytes(dest,Array<UByte>(0) { i -> 0u })?
+        }
         val input = load(path,o)
         val index = indexedCount(path,o)
         return writeOutput(o,frequency(input,o,plan),true)
     }
     if (cmd == "slice") {
         val index = readIndex(path,false)
+        val dest = o.option("--output","-")
+        if (dest != "-") checkOutput(path,dest,hasIndex(path))
         val input = load(path,o)
         return writeOutput(o,slice(input,o,index),true)
     }
@@ -579,8 +584,9 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         val seed = o.amount("--seed",0)
         val plan = parseColumns(o.option("--select",""))
         val dest = o.option("--output","-")
-        if (dest != "-" && path != "-" && File.metadata(path+".idx") is Ok) {
-            checkIndexedOutput(path,dest)?
+        val indexed = dest != "-" && hasIndex(path)
+        if (dest != "-") checkOutput(path,dest,indexed)
+        if (indexed) {
             val writer = File.sink(dest,false)?
             writer.write(indexedResult(path,o,plan,size,seed))?
             return writer.close()
