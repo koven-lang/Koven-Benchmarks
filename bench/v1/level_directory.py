@@ -78,6 +78,9 @@ def check(exe, report):
                 raise ValueError(('directory changed',name))
             ok = ((p.returncode, p.stdout, p.stderr) == (0,expected,b'') if expected is not None
                   else p.returncode == 1 and not p.stdout and p.stderr.startswith(b'Corruption: '))
+            if name == 'custom':
+                ok = (p.returncode, p.stdout, p.stderr) == (
+                    1, b'', b'Invalid argument: custom does not match existing comparator : leveldb.BytewiseComparator\n')
             if name == 'wrong-size':
                 ok = ok and p.stderr == b'Corruption: table length mismatch\n'
             if not ok:

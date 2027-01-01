@@ -246,8 +246,14 @@ fun edit(a: Array<UByte>, offset: Int, strict: Boolean, inout meta: Descriptor):
     }
     if (strict) {
         if (!cursor.ok) writeError("Corruption: VersionEdit: "+message)
-        if (comparator >= 0 && escaped(a,comparator,length) != "leveldb.BytewiseComparator")
-            writeError("Corruption: unsupported comparator")
+        val expected = "leveldb.BytewiseComparator"
+        if (comparator >= 0 && (length != expected.byteLength() || escaped(a,comparator,length) != expected)) {
+            // A different ordering is an argument mismatch. Name bytes may not be UTF-8.
+            val start = comparator
+            checkedWrite(stderr.write("Invalid argument: "))
+            checkedWrite(stderr.writeBytes(Array<UByte>(length) { i -> a[start+i] }))
+            writeError(" does not match existing comparator : "+expected)
+        }
         updateFiles(&meta.live,removed,added)
         return
     }
