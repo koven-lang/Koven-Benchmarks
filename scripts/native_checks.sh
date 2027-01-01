@@ -94,6 +94,7 @@ ledger)
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"
     python3 -B "$p/ledger_balance_sort.py" --register "${args[@]}" "$EVIDENCE/ledger_register.json"
+    python3 -B "$p/ledger_context_checks.py" --prices "$up/bin/ledger" "$WORK/ledger" "$EVIDENCE/ledger_quotes.json"
     python3 -B "$p/ledger_item_checks.py" "${args[@]}" "$EVIDENCE/ledger_items.json"
     mkdir -p "$WORK/previous"
     "$CLI" build --project "$previous/text/project.toml" --entry ledger.run -o "$WORK/previous/ledger"
@@ -183,7 +184,7 @@ jq)
     "$CLI" build --project "$p/text/project.toml" --entry jq.run -o "$WORK/jq"
     ref="$up/bin/jq"
     sha256sum "$ref" "$WORK/jq" > "$EVIDENCE/jq.sha256"
-    for check in jq_atom_checks jq_line_checks jq_error_checks jq_literals jq_diagnostics; do
+    for check in jq_atom_checks jq_line_checks jq_loop_checks jq_error_checks jq_literals jq_diagnostics; do
         python3 -B "$p/$check.py" "$ref" "$WORK/jq" "$EVIDENCE/$check.json"
     done
     python3 -B "$p/jq_program_name.py" "$ref" "$WORK/jq" "$EVIDENCE/jq_atom_checks.json" "$EVIDENCE/jq_program_name.json"
