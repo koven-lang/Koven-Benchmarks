@@ -35,8 +35,18 @@ def cases(work):
     yield "non-directory", ["--", "-x/child"]
     for args in ([], ["-"], ["--", "-"], ["/dev/stdin"]):
         yield "directory-stdin", args
-    for name in ("link-file/child", "INPUT/child", "e\u0301/child", "loop", "x"*257):
-        yield "host", [name]
+    for name in ("link-file/child", "INPUT/child", "e\u0301/child"):
+        yield "alias", [name]
+    yield "length", ["x"*257]
+    # stat can succeed even when the directory cannot be opened.
+    locked = work / "locked"
+    locked.mkdir(mode=0)
+    try:
+        yield "protected", ["locked"]
+    finally:
+        locked.chmod(0o700)
+    yield "host", ["loop"]
+    yield "host", ["loop/" + "x"*256]
 
 
 def directory_stdin(name, exe, cwd, args):
@@ -87,14 +97,16 @@ def check(original, candidate, report):
             code, out, err = ref
             if code not in (0, 1, 2) or (group != "input" and (code != 2 or out or not err)):
                 raise ValueError(("unexpected upstream result", group, args, ref))
+            if group == "protected" and b"Permission denied" not in err:
+                print("permission denial unavailable on this host, checking directory behavior only")
             direct = run(candidate, work, args, group)
             target = work / str(index)
             adapted = run(candidate, work, ["--bytes-to", target, *args], group)
             data = target.read_bytes() if target.is_file() else None
             if group == "host":
-                # Only tolerate the two known diagnostic fallbacks, never a
+                # Only tolerate the generic error for a symlink loop, never a
                 # process failure or a write of partial bytes on input error.
-                fallback = "No such file or directory" if "/" in args[0] else "file operation failed"
+                fallback = "file operation failed"
                 limit = (2, b"", f"tsort: fopen {args[0]}: {fallback}\n".encode())
                 if direct not in (ref, limit) or adapted != direct or data is not None:
                     raise ValueError(("unexpected host result", args, ref, direct, adapted, data))
@@ -103,7 +115,7 @@ def check(original, candidate, report):
                              adapted_ok=adapted == (code, b"", err) and data == (None if code == 2 else out)))
     if binaries != (digest(original), digest(candidate)):
         raise ValueError("executable changed during replay")
-    if len(rows) != 56:
+    if len(rows) != 58:
         raise ValueError("incomplete inventory")
     with report.open("x") as f:
         json.dump(dict(system=platform.system(), machine=platform.machine(), driver=digest(Path(__file__)),
