@@ -57,19 +57,14 @@ fun headerNote(lines: Array<String>, first: Int, last: Int): String {
     return note
 }
 
-// Passing the map separately avoids lowering a borrowed result
-// directly from the Options field.
-fun readHeader(notes: MutableMap<Int,String>, id: Int): String {
-    if (!notes.contains(id)) return ""
-    borrow val stored = notes.requireValue(id)
-    return stored.clone()
-}
-
-fun parentFields(t: Transaction, o: Options, inout env: MutableMap<String,Value>): Unit {
-    val note = readHeader(o.parentNotes,t.id)
+fun parentNoteFields(note: String, inout env: MutableMap<String,Value>): Unit {
     val separator = if (note.byteLength() > 15) "\n    ;" else "  ;"
     env["parent.note"] = text(note)
     env["parent.comment"] = text(if (note == "") "" else separator+replaceText(note,"\n","\n    ;"))
+}
+
+fun parentFields(t: Transaction, o: Options, inout env: MutableMap<String,Value>): Unit {
+    o.writeHeader(t.id,&env)
     env["parent.filename"] = text(if (o.path == "/dev/stdin") "" else o.path.clone())
 }
 

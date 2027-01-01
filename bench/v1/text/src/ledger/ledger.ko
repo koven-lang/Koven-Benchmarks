@@ -117,6 +117,12 @@ class Options(val command: String, val path: String, var flags: MutableMap<Strin
         this.facts = proof
         if (this.has("--related") || this.has("--related-all")) this.related = relatedIds(entries,this)
     }
+    borrow fun writeHeader(id: Int, inout env: MutableMap<String,Value>): Unit {
+        if (this.parentNotes.contains(id)) {
+            borrow val note = this.parentNotes.requireValue(id)
+            parentNoteFields(note,&env)
+        } else parentNoteFields("",&env)
+    }
     borrow fun opt(k: String): String = get(this.flags,k)
     borrow fun has(k: String): Boolean = this.opt(k) != ""
 }
