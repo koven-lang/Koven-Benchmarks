@@ -108,8 +108,7 @@ public fun snapshot(args: Array<String>): Result<Unit,IoError> {
             }
         }
     }
-    borrow val live = catalog.meta.live
-    replayTables(root,files,live,&state)
+    replayTables(root,files,catalog.meta.live,&state)
     emit(state.latest)
     return stdout.flush()
 }

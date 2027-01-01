@@ -33,6 +33,19 @@ def compressed(single):
     return data + meta + index + handles + single[78:]
 
 
+def zstd_table(single, tail):
+    # Single-segment frame with one raw block. A second, empty frame
+    # forces the reader off its one-frame fast path without a host codec.
+    payload = single[:27]
+    header = b"\x28\xb5\x2f\xfd\x20" + bytes([len(payload)])
+    block = ((len(payload) << 3) | 1).to_bytes(3, "little") + payload
+    data = frame(header + block + tail, 2)
+    meta = single[32:45]
+    index = frame(change(single[45:69], 15, len(data)-5))
+    handles = bytes([len(data), len(meta)-5, len(data)+len(meta), len(index)-5])
+    return data + meta + index + handles + single[78:]
+
+
 def corruptions(single):
     # Each mutation has a matching declared file size, even after truncation.
     for i, byte in enumerate(single):
@@ -136,6 +149,12 @@ def check(level_fixture, table_fixture, snapshot, dump, util, report):
         case("legacy", single, one, name="000006.sst")
         case("prefer-ldb", single, one, extra={"000006.sst": b"stale"})
         case("snappy", compressed(single), one, name="000006.sst")
+        empty_frame = bytes.fromhex("28b52ffd 20 00 010000")
+        skip_frame = bytes.fromhex("502a4d18 03000000 78797a")
+        case("zstd-single", zstd_table(single, b""), one)
+        case("zstd-empty-tail", zstd_table(single, empty_frame), one)
+        case("zstd-skip-tail", zstd_table(single, skip_frame), one)
+        case("zstd-both", zstd_table(single, skip_frame + empty_frame), one)
         case("multi", multi, many, name=bloom.name)
         # The first metaindex entry follows the filter trailer. Damage its CRC
         # after all user blocks have been decoded, checking for premature output.
@@ -156,7 +175,7 @@ def check(level_fixture, table_fixture, snapshot, dump, util, report):
         json.dump(results, f, indent=2, sort_keys=True)
     count = sum(row["match"] for row in results.values())
     print("LevelDB table checks", count, "/", len(results))
-    return int(count != 164 or len(results) != 164)
+    return int(count != 168 or len(results) != 168)
 
 
 if __name__ == "__main__":

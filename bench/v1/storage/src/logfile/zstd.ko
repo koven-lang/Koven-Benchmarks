@@ -78,9 +78,9 @@ fun sequences(a: Array<UByte>, pos: Int, end: Int, count: Int, lit: Array<UByte>
     var op = start
     while (i < count) {
         if (bits.left < 0) return -1
-        val ls = ctx.ll.entry(u)
-        val ds = ctx.distance.entry(v)
-        val ms = ctx.ml.entry(w)
+        val ls = ctx.ll.table[u]
+        val ds = ctx.distance.table[v]
+        val ms = ctx.ml.table[w]
         if (ds.symbol > 26) return -1
         val raw = (1 shl ds.symbol)+bits.read(a,ds.symbol)
         val n = lengths(a,&bits,ms.symbol,false)
@@ -172,8 +172,7 @@ fun zstd(a: Array<UByte>, start: Int, end: Int): BlockData {
         if (data.problem != "") return data
         if (data.bytes.size > 67108864-all.size) return badBlock("zstd","length")
         if (stream.pos == end && all.size == 0) return data
-        borrow val bytes = data.bytes
-        for (v in bytes) { all.add(v) }
+        for (v in data.bytes) { all.add(v) }
     }
     if (start == end) return badBlock("zstd","length")
     return BlockData(Array<UByte>(all.size) { i -> all[i] },"")

@@ -44,9 +44,7 @@ fun reverse(a: Array<UByte>, start: Int, end: Int): Reverse {
 }
 
 value class Transition(val symbol: Int, val bits: Int, val base: Int)
-class Entropy(val log: Int, val table: Array<Transition>, val next: Int) {
-    borrow fun entry(i: Int): Transition = this.table[i]
-}
+class Entropy(val log: Int, val table: Array<Transition>, val next: Int)
 
 fun absentTable(): Entropy = Entropy(-1,arrayOf<Transition>(),0)
 
