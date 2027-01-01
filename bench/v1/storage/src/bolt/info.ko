@@ -1,5 +1,6 @@
 package bolt
 import binary.*
+import koven.algorithms.*
 import koven.io.*
 import koven.system.exitProcess
 import koven.text.*
@@ -123,13 +124,18 @@ fun pageItem(a: Array<UByte>, p: Page, args: MutableList<String>, mode: String, 
     if (!key) emit(a,e.v,e.vn,mode,&raw)
 }
 
-fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String>, mode: String, all: Boolean): Unit {
+fun pageIds(db: Catalog, args: MutableList<String>): MutableList<Int> {
     var ids: MutableList<Int> = mutableListOf()
     var i = 1
     while (i < args.size) {
         if (args[i] != "") ids.add(index(db,args[i]))
         i = i+1
     }
+    return ids
+}
+
+fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String>, mode: String, all: Boolean): Unit {
+    val ids = pageIds(db,args)
     val separator = "==============================================="
     if (all) {
         if (ids.size > 0) fail("invalid args: either use '--all' or 'pageid...'")
@@ -144,7 +150,7 @@ fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String
         return
     }
     if (ids.size == 0) fail("page id required")
-    i = 0
+    var i = 0
     for (id in ids) {
         if (i > 0) pageLine(separator)
         if (cmd == "dump") dump(a,db,id,id*db.size)
@@ -200,14 +206,99 @@ fun validatePageOptions(cmd: String, size: Int, key: Boolean, value: Boolean): U
     if (key && value) fail("the --key-only or --value-only flag may be set, but not both")
 }
 
+fun pageWidth(data: Array<UByte>, at: Int, db: Catalog, id: Int, dump: Boolean, budget: Int): Int {
+    val extra = if (dump || little(data,at,8) != id.toULong()) 0 else num(data,at+12,4)
+    if (extra >= db.limit-id || extra >= budget/db.size) invalid()
+    return (extra+1)*db.size
+}
+
 // Once both meta pages have been read, skip to the selected page on
 // the same handle. Dump prints one physical page, including overflow tails.
-fun readPage(source: FileSource, db: Catalog, id: Int, dump: Boolean): Result<Array<UByte>,IoError> {
-    val header = readHeader(source,(id-2).toLong()*db.size.toLong(),16)?
-    val extra = if (dump || little(header,0,8) != id.toULong()) 0 else num(header,12,4)
-    // Bound the single logical page independently of the file size.
-    if (extra >= db.limit-id || extra >= 67108864/db.size) invalid()
-    return readMore(source,header,(extra+1)*db.size)
+fun readPage(source: FileSource, db: Catalog, next: Int, id: Int, dump: Boolean, budget: Int): Result<Array<UByte>,IoError> {
+    val header = readHeader(source,(id-next).toLong()*db.size.toLong(),16)?
+    return readMore(source,header,pageWidth(header,0,db,id,dump,budget))
+}
+
+// An overflow tail can itself contain a valid raw page header. Check all
+// requested headers in each span, read only the new suffix, then join once.
+fun readRange(source: FileSource, db: Catalog, next: Int, order: MutableList<Int>, index: Int, dump: Boolean, budget: Int): Result<Array<UByte>,IoError> {
+    val start = order[index]
+    val first = readPage(source,db,next,start,dump,budget)?
+    var end = start+first.size/db.size
+    var i = index+1
+    if (dump || i == order.size || order[i] >= end) return Ok(first)
+    var parts: MutableList<Array<UByte>> = mutableListOf()
+    parts.add(first)
+    var base = start
+    while (i < order.size && order[i] < end) {
+        var extended = end
+        while (i < order.size && order[i] < end) {
+            val id = order[i]
+            val remaining = budget-(id-start)*db.size
+            val width = pageWidth(parts[parts.size-1],(id-base)*db.size,db,id,false,remaining)
+            if (id+width/db.size > extended) extended = id+width/db.size
+            i = i+1
+        }
+        if (extended == end) break
+        val part = readMore(source,arrayOf<UByte>(),(extended-end)*db.size)?
+        parts.add(part)
+        base = end
+        end = extended
+    }
+    if (parts.size == 1) return Ok(parts.removeLast())
+    var data = Array<UByte>((end-start)*db.size) { j -> 0u }
+    var offset = 0
+    for (part in parts) {
+        transfer(part,0,part.size,&data,offset)
+        offset = offset+part.size
+    }
+    return Ok(data)
+}
+
+// FileSource only moves forward. Read each selected range once, then
+// replay in argument order, including duplicates and overflow tails.
+fun readPages(source: FileSource, db: Catalog, own meta: Array<UByte>, pos: MutableList<String>, mode: String, rawDump: Boolean): Result<Unit,IoError> {
+    val ids = pageIds(db,pos)
+    if (ids.size == 0) fail("page id required")
+    var order: MutableList<Int> = mutableListOf()
+    for (id in ids) {
+        if (id >= 2) order.add(id)
+    }
+    order.sort()
+    var ranges: MutableMap<Int,Array<UByte>> = mutableMapOf()
+    var starts: MutableMap<Int,Int> = mutableMapOf()
+    var next = 2
+    var start = 0
+    var budget = 67108864-meta.size
+    ranges[0] = meta
+    starts[0] = 0
+    starts[1] = 0
+    var index = 0
+    while (index < order.size) {
+        val id = order[index]
+        if (id >= next) {
+            val data = readRange(source,db,next,order,index,rawDump,budget)?
+            next = id+data.size/db.size
+            budget = budget-data.size
+            ranges[id] = data
+            start = id
+        }
+        starts[id] = start
+        index = index+1
+    }
+    var i = 0
+    for (id in ids) {
+        if (i > 0) pageLine("===============================================")
+        borrow val base = starts.requireValue(id)
+        borrow val data = ranges.requireValue(base)
+        val at = (id-base)*db.size
+        if (rawDump) dump(data,db,id,at)
+        else {
+            val consumed = printPage(data,db,id,at,mode)
+        }
+        i = i+1
+    }
+    return stdout.flush()
 }
 
 fun readSnapshot(cmd: String, pos: MutableList<String>, mode: String, key: Boolean, value: Boolean, inout raw: MutableList<UByte>): Result<Unit,IoError> {
@@ -228,8 +319,11 @@ fun readSnapshot(cmd: String, pos: MutableList<String>, mode: String, key: Boole
                 return stdout.flush()
             }
             validatePageOptions(cmd,size,key,value)
+            if (cmd != "page-item" && (pos.size > 2 || pos[1] == "")) {
+                return readPages(source,db,second,pos,mode,cmd == "dump")
+            }
             val id = index(db,pos[1])
-            val data = if (id < 2) second else readPage(source,db,id,cmd == "dump")?
+            val data = if (id < 2) second else readPage(source,db,2,id,cmd == "dump",67108864)?
             val at = if (id < 2) id*size else 0
             if (cmd == "dump") dump(data,db,id,at)
             else if (cmd == "page-item") pageItem(data,pageAt(data,db,id,at),pos,mode,key,value,&raw)
@@ -330,8 +424,8 @@ public fun info(args: Array<String>): Result<Unit, IoError> {
         if (output == pos[0] || mode != "bytes") fail("invalid byte destination")
         mode = "raw-file"
     }
-    val single = cmd == "page-item" || ((cmd == "page" || cmd == "dump") && !all && pos.size == 2 && pos[1] != "")
-    if ((cmd == "info" || single) && output == "" && regularSnapshot(pos[0]))
+    val selected = cmd == "page-item" || ((cmd == "page" || cmd == "dump") && !all && pos.size > 1)
+    if ((cmd == "info" || selected) && output == "" && regularSnapshot(pos[0]))
         return readSnapshot(cmd,pos,mode,key,value,&raw)
     val data = File.readBytes(pos[0],67108864)?
     if (output != "") checkDestination(output,data,true)

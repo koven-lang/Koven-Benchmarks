@@ -1,4 +1,4 @@
-"""Compare single-page reads from closed sparse bbolt snapshots."""
+"""Compare single and multi-page reads from closed sparse bbolt snapshots."""
 import argparse
 import json
 from pathlib import Path
@@ -85,10 +85,49 @@ def verify(root, size, programs):
     struct.pack_into('<Q', data, key+kn, remote)
     body = bytearray(seed[leaf*size:(leaf+extra+1)*size])
     struct.pack_into('<Q', body, 0, remote)
-    queries = cases(remote)
+    # File order differs from output order. A requested overflow tail
+    # may be inside a leaf already read, or a separate dump target.
+    top = start//size
+    queries = cases(remote) + [
+        ('page', 0, 1), ('page', 1, '', 0, 1), ('page', top, leaf, 1, top),
+        ('page', leaf, leaf+1, 0, leaf), ('page', remote, top, 0, remote, '--format-value=bytes'),
+        ('page', remote+1, remote, top, remote+1),
+    ]
     if size % 16 == 0:
-        queries += [('dump', remote)]
+        queries += [('dump', remote), ('dump', 1, 0, 1), ('dump', top, leaf, leaf+1, leaf),
+                    ('dump', remote+1, remote, 1, remote+1)]
     check('remote.db', data, size*end, queries, size*remote, body)
+    # Each explicit list must be validated before writing the first page.
+    for arg, reason in [(end, b'page out of bounds\n'), ('x', b'expected an integer\n')]:
+        args = ['page', 'remote.db', '1', str(arg)]
+        actual = execute(programs.candidate, root, args)
+        rows.append(dict(size=size, args=args, match=actual == (1, b'', reason),
+                         exit=actual[0], stderr=repr(actual[2][:120]), source='diagnostic'))
+    # This page would fit on its own. The two meta pages must count
+    # towards the 64 MiB retained by a multi-page request.
+    oversized = bytearray(data)
+    struct.pack_into('<QHHI', oversized, 2*size, 2, 0, 0, (64 << 20)//size-1)
+    check('budget.db', oversized, size*end, [('page', 1, 2)], valid=False)
+    if size == 4096:
+        # Page 4 contains an arbitrary binary value. Inside that value the
+        # raw CLI can also interpret page 5 as a page extending past page 4.
+        overlap = bytearray((root / 'old.db').read_bytes())
+        if overlap[5*size:5*size+16] not in b'old'*6:
+            raise ValueError('expected payload inside overflow leaf')
+        struct.pack_into('<QHHI', overlap, 5*size, 5, 2, 0, 3)
+        check('overlap.db', overlap, len(overlap), [
+            ('check',), ('page', 4, 5), ('page', 5, 4), ('page', 5, 4, 8), ('dump', 5, 4),
+        ])
+        # Chains can extend again through the newly read tail. Count the
+        # union, including both meta pages, exactly once at the budget limit.
+        cap = (64 << 20)//size
+        chain = reseal(data, 0, 56, end)
+        struct.pack_into('<QHHI', chain, 2*size, 2, 2, 0, 3)
+        struct.pack_into('<QHHI', chain, 3*size, 3, 2, 0, 4)
+        struct.pack_into('<QHHI', chain, 7*size, 7, 2, 0, cap-8)
+        check('chain.db', chain, size*end, [('page', 7, 3, 2, 7)])
+        struct.pack_into('<I', chain, 7*size+12, cap-7)
+        check('chain-over.db', chain, size*end, [('page', 7, 3, 2, 7)], valid=False)
     check('truncated.db', data, size*end-1, [('page', remote)], size*remote, body, False)
     check('overflow.db', reseal(data, size, 56, end-1), size*end,
           [('page', remote), ('page-item', remote, 0)], size*remote, body, False)
@@ -104,7 +143,7 @@ if __name__ == '__main__':
     for width in (4096, 3000):
         with tempfile.TemporaryDirectory() as root:
             checks.extend(verify(Path(root), width, programs))
-    if len(checks) != 40:
+    if len(checks) != 68:
         raise ValueError("incomplete page inventory")
     print(json.dumps(dict(programs={k: digest(p) for k, p in vars(programs).items()},
                           passed=sum(r['match'] for r in checks), total=len(checks), rows=checks), indent=2))
