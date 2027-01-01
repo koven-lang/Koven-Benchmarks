@@ -40,6 +40,39 @@ def file_cases():
                  '-m1 -B1 ^b$ -', '-m1 -B1 ^a$ -', '-m1 -B1 a.b -',
                  '-m1 -B1 -q ^b$ -', '-m1 -B1 -c ^b$ -', '-m1 -B1 -l ^b$ -'):
         yield args, binary, 0
+    # The decoder delivers the first three bytes before the buffered
+    # remainder. A NUL in the latter must not hide an earlier complete
+    # match, or stop reading when a second match is still required.
+    for flags in ('-m1', '-m1 -A2', '-m2', '-m2 -A2', '-m2 -B1', '-m2 -C1',
+                  '-m2 -A2 -E utf-8', '-m2 -A2 -E none'):
+        yield flags + ' ^x$ -', b'head\nx\nq\nqq\0' + b'z'*80000 + b'\nx\n', 5
+    # Without -m the standard printer still stops on a binary match or
+    # pending context. Neither an already delivered hit nor a NUL alone
+    # ends the search for the next hit.
+    for flags in ('', '-A1', '-A2', '-B1', '-C1'):
+        yield flags + ' ^x$ -', b'x\nq\nqq\0' + b'z'*80000 + b'\nx\n', 0
+        yield flags + ' ^x$ -', b'x\nq\nqq\0x\n' + b'z'*80000 + b'\nx\n', 0
+    for head in (b'x\n\0', b'xx\n', b'xxx\n', b'x\n\n', b'\xef\xbb\xbfx\n'):
+        yield '-m2 -A2 ^x+$ -', head + b'qq\0', 0
+    yield '-m1 -A1 ^x$ -', b'x\n\nqq\0', 0
+    # A stripped BOM occupies three input bytes but no line-buffer space.
+    for flags in ('', '-m2 -A2'):
+        yield flags + ' ^x$ -', b'\xef\xbb\xbf' + b'q'*8189 + b'\nx\0' + b'z'*80000, 0
+    # After-context alone retains a gap line. At 64 KiB the selected x
+    # must be delivered before the following binary block, with or without BOM.
+    for bom in (b'', b'\xef\xbb\xbf'):
+        head = bom + b'q\n' + b'q'*65531
+        for flags in ('-A1', '-A2', '-m2 -A1', ''):
+            yield flags + ' ^x$ -', head + b'\nx\nq\0', 0
+        # Check the inherited offset both when x finishes the buffer and
+        # when the preceding incomplete line forces the buffer to grow.
+        # Two free bytes after sliding the gap line still trigger an 8 KiB
+        # physical read. The remaining bytes form a later decoder block.
+        for flags in ('-A1', '-m2 -A1'):
+            yield flags + ' ^x$ -', head + b'qq\nx\nq\0x\n' + b'z'*85000 + b'\nx\n', 0
+        for at in (8190, 8192, 65533, 65536):
+            payload = bom + b'q\n' + b'q'*(at-2) + b'\nx\nq\0x\n' + b'z'*85000 + b'\nx\n'
+            yield '-A1 ^x$ -', payload, 0
     # Matches already delivered by a previous read do not turn a later
     # binary block into a match. Keep searching for the second x.
     for k in (8200, 65540):
@@ -150,7 +183,25 @@ def pipe_cases():
     yield '-m1 -A1 hit -', b'hit\n', b'other\n', True
     yield '-m2 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
     yield '-m2 -A1 ^x$ -', (b'x\nq\n', b'qq\0', b'v\n'), b'x\n', True
+    # One write hides q as binary context. In two writes the same q has
+    # already been delivered before the NUL arrives.
+    yield '-m2 -A2 ^x$ -', b'', b'x\nq\nqq\0', True
+    yield '-m2 -A2 ^x$ -', b'x\nq', b'\nqq\0', True
     yield '-m2 -A2 ^x$ -', b'x\nq\n', b'qq\0', True
+    yield '-m2 ^x$ -', b'x\nq\nqq\0', b'x\n', True
+    yield '-m1 ^x$ -', b'', b'x\nq\nqq\0', True
+    yield '-A2 ^x$ -', b'', b'x\nq\nqq\0', True
+    yield '-A2 ^x$ -', b'x\nq\n', b'qq\0', True
+    yield '^x$ -', b'x\nq\nqq\0', b'x\n', True
+    # Deliver the final five bytes in one write spanning the buffer boundary.
+    for bom in (b'', b'\xef\xbb\xbf'):
+        head = bom + b'q\n' + b'q'*65531
+        chunks = tuple(head[i:i+8192] for i in range(0, len(head), 8192))
+        for flags in ('-A1', '-A2'):
+            yield flags + ' ^x$ -', chunks, b'\nx\nq\0', True
+    # Keep the BOM skip across an incomplete first record and a later NUL.
+    yield '^x$ -', b'\xef\xbb\xbf', b'x\0', True
+    yield '-E utf-8 ^x$ -', b'\xef\xbb\xbfx', b'\0', True
     yield '-m1 -A2 ^x$ -', b'x\nq\n', b'qq\0', True
     yield '-q a.b -', b'a\0b\n', b'axb\n', True
     yield '-m1 a.b -', b'a\0b\n', b'axb\n', True
@@ -249,9 +300,9 @@ def check(candidate, reference, root):
         if want == got:
             pipes += 1
         else:
-            print('pipe', args, prefix, last, want, got)
-    print('rg stdin controls', controls, '/ 2 files', files, '/ 188 pipes', pipes, '/ 85')
-    return int(controls != 2 or files != 188 or pipes != 85)
+            print('pipe', args, repr(prefix)[:120], last, want, got)
+    print('rg stdin controls', controls, '/ 2 files', files, '/ 234 pipes', pipes, '/ 98')
+    return int(controls != 2 or files != 234 or pipes != 98)
 
 
 if __name__ == '__main__':

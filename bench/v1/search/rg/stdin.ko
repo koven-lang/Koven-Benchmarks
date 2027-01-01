@@ -13,21 +13,37 @@ fun readableStdin(): Boolean {
     return kind == StreamKind.File || kind == StreamKind.Pipe || kind == StreamKind.Socket
 }
 
+// An unlimited search without context needs only line boundaries until
+// a NUL appears. Collect these while appending instead of rescanning text.
+class PlainInput(val enabled: Boolean, var nul: Int, var lines: Int, var start: Int)
+
 // Preserve the inherited offset. Reopening /dev/stdin can start at zero.
-fun appendStdin(inout data: MutableList<UByte>, limit: Int): Result<Boolean,IoError> {
+fun appendStdin(inout data: MutableList<UByte>, limit: Int, inout plain: PlainInput): Result<Boolean,IoError> {
     val remaining = 67108864-data.size
     val chunk = stdin.readBytes(if (remaining < limit) remaining+1 else limit)?
     if (chunk == null) return Ok(false)
     if (chunk.size > remaining)
         return Err(IoError(IoErrorKind.LimitExceeded,"stdin.readBytes",null,"file is larger than maxBytes"))
-    for (b in chunk) { data.add(b) }
+    if (plain.enabled && plain.nul < 0) {
+        for (b in chunk) {
+            data.add(b)
+            if (b == 0u && plain.nul < 0) plain.nul = data.size-1
+            if (b == 10u) {
+                plain.lines = plain.lines+1
+                plain.start = data.size
+            }
+        }
+    } else {
+        for (b in chunk) { data.add(b) }
+    }
     return Ok(true)
 }
 
 fun readList(path: String): Result<String,IoError> {
     if (path != "-") return File.readText(path,67108864)
     var data: MutableList<UByte> = mutableListOf()
-    while (appendStdin(&data,65536)?) {}
+    var plain = PlainInput(false,-1,0,0)
+    while (appendStdin(&data,65536,&plain)?) {}
     val text = decodeUtf8(Array<UByte>(data.size) { i -> data[i] })
     if (text is Err) return Err(IoError(IoErrorKind.InvalidEncoding,"stdin.readBytes",null,"file is not valid UTF-8"))
     return Ok(text.success)
@@ -60,16 +76,18 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
     var left = if (first) 1 else o.num("max-count",-1)
     val before = o.num("before-context",o.num("context",0))
     val after = if (first) 0 else o.num("after-context",o.num("context",0))
+    val context = before > 0 || after > 0
     val encoding = o.get("encoding","auto")
     val utf8 = encoding == "utf-8" || encoding == "utf8"
-    var early = left > 0 && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
-        !o.has("passthru") && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
     val nul = o.has("null-data")
     val delim = if (nul) 0 else 10
     // Match the same records as convertNul() and scan(). --text keeps
     // literal NULs, while --null-data keeps embedded line feeds.
     val convert = o.detectBinary()
     val stopOnBinary = !without && !o.has("count") && !o.has("count-matches") && !o.has("stats")
+    val unlimited = left < 0 && convert && stopOnBinary && !o.has("stop-on-nonmatch")
+    var early = (left > 0 || unlimited) && !o.has("multiline") && !o.has("json") && !o.has("search-zip") &&
+        !o.has("passthru") && !o.flags.contains("max-bytes") && (encoding == "auto" || encoding == "none" || utf8)
     var complete = 0
     var trailing = 0
     val invert = o.has("invert-match")
@@ -77,27 +95,40 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
     var data: MutableList<UByte> = mutableListOf()
     var start = 0
     var pos = 0
-    // The decoder probes 8 KiB. Later untranscoded reads use the free
-    // part of a 64 KiB line buffer, retaining partial records and context.
+    // The first physical read can fetch 8 KiB, but the BOM probe delivers
+    // just three bytes to the matcher first. Process any buffered remainder
+    // separately, without reading again or losing the inherited offset.
     var limit = 8192
     var capacity = 65536
     var base = 0
     var rows = 0
-    while (appendStdin(&data,limit)?) {
+    var plain = PlainInput(early && unlimited && !context,-1,0,0)
+    // A smaller line-buffer window still prefetches 8 KiB. Deliver at
+    // most the free space now, then drain the remainder before reading again.
+    while ((pos > 0 && pos < data.size) || appendStdin(&data,if (limit < 8192) 8192 else limit,&plain)?) {
         if (!early || data.size < 3) continue
         if (pos == 0 && encoding != "none") {
             if (!utf8 && ((data[0] == 255u && data[1] == 254u) || (data[0] == 254u && data[1] == 255u))) {
                 early = false
                 continue
             }
-            if (data[0] == 239u && data[1] == 187u && data[2] == 191u) start = 3
+            if (data[0] == 239u && data[1] == 187u && data[2] == 191u) {
+                start = 3
+                base = 3
+            }
         }
-        // Binary detection suppresses the current read, not complete
-        // lines delivered before it. Only this read's match or pending
-        // trailing context can stop the printer on a binary record.
+        // Only a match in this decoder block or pending trailing context
+        // can stop the printer when a NUL is found.
+        val blockEnd = if (pos == 0) 3 else if (limit < data.size-pos) pos+limit else data.size
+        if (plain.enabled && plain.nul < 0 && blockEnd == data.size) {
+            pos = data.size
+            complete = plain.lines
+            if (plain.start > start) start = plain.start
+            base = start
+        } else if (plain.enabled && plain.nul >= 0 && plain.nul < blockEnd && binaryRow < 0) binaryRow = complete
         val prior = complete
         var matched = trailing > 0
-        while (pos < data.size) {
+        while (pos < blockEnd) {
             val end = pos
             pos = pos+1
             if (convert && data[end] == 0u) {
@@ -105,20 +136,20 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
             } else if (data[end].toInt() != delim) continue
             complete = complete+1
             var selected = false
-            if (left > 0) {
+            if (left != 0 && (!plain.enabled || binaryRow >= 0)) {
                 val stop = if (crlf && end > start && data[end-1] == 13u) end-1 else end
                 if (stdinMatches(data,start,stop,utf8,raw,o,pats) != invert) {
                     if (quiet) return Ok(SearchInput.Quiet(true))
                     matched = true
                     selected = true
-                    left = left-1
+                    if (!unlimited) left = left-1
                 }
             }
             start = pos
 
-            // The next group needs its before-context and one extra
-            // row to detect a gap. Never retain an already printed match.
-            if (before == 0 || selected || trailing > 0) {
+            // Even after-only context retains one row to detect a gap.
+            // Dropping it shifts the next read and can hide a match behind a NUL.
+            if (!context || selected || trailing > 0) {
                 base = start
                 rows = 0
             } else if (rows <= before) rows = rows+1
@@ -131,14 +162,15 @@ fun readSearchInput(path: String, o: Config, pats: MutableList<Regex>, raw: Bool
             if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) break
         }
         if ((left == 0 && trailing == 0) || (binaryRow >= 0 && matched && stopOnBinary)) {
-            // The terminal read can contain a NUL after the last hit.
-            // Earlier reads are still eligible for normal output.
+            // A NUL after the hit matters only in the same decoder block.
+            // Do not expose unread buffered bytes to binaryInfo or scan.
             if (convert && binaryRow < 0) {
-                while (pos < data.size && data[pos] != 0u) { pos = pos+1 }
-                if (pos < data.size) binaryRow = prior
+                while (pos < blockEnd && data[pos] != 0u) { pos = pos+1 }
+                if (pos < blockEnd) binaryRow = prior
             }
-            break
+            return Ok(SearchInput.Bytes(Array<UByte>(blockEnd) { i -> data[i] },binaryRow))
         }
+        // Later untranscoded reads retain partial records and context.
         if (!utf8) {
             val retained = pos-base
             if (retained == capacity) capacity = capacity*3
