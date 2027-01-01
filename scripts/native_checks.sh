@@ -235,10 +235,10 @@ rg)
     checkout ripgrep https://github.com/BurntSushi/ripgrep.git 669cb4c755db20b26c3af3d923c042ae224c7496
     (cd "$up/ripgrep" && cargo build --locked --release --bin rg --target-dir "$WORK/rg-target")
     ref="$WORK/rg-target/release/rg"
-    "$CLI" build --project "$p/project.toml" --entry rg.run -o "$WORK/rg"
+    "$CLI" build --project "$p/project.toml" --entry rg.runLinux -o "$WORK/rg"
     sha256sum "$ref" "$WORK/rg" > "$EVIDENCE/rg.sha256"
     python3 -B "$p/rg_byte_checks.py" "$WORK/rg" "$ref" "$EVIDENCE/rg_byte_checks.json"
-    for check in rg_stdin_checks rg_path_checks rg_mode_checks rg_unicode_checks; do
+    for check in rg_path_checks rg_mode_checks rg_unicode_checks rg_stdin_checks; do
         python3 -B "$p/$check.py" "$WORK/rg" "$ref" | tee "$EVIDENCE/$check.txt"
     done
     ;;
@@ -316,6 +316,13 @@ leveldb)
     python3 -B "$d/leveldb/check_reference.py" "$ref" | tee "$EVIDENCE/level_reference.txt"
     python3 -B "$p/level_overlap.py" "$ref" "$WORK/level/snapshot" "$build/leveldbutil" "$EVIDENCE/level_overlap.json"
     python3 -B "$p/level_directory.py" "$WORK/level/snapshot" "$EVIDENCE/level_directory.json"
+    clang++ -std=c++17 -O2 -fno-rtti -Wall -Wextra -Werror -I"$src" -I"$src/include" \
+        "$d/level_fixture.cc" "$build/libleveldb.a" -pthread -o "$WORK/level/fixture"
+    "$CLI" build --project "$p/storage/project.toml" --entry logfile.dump -o "$WORK/level/dump"
+    sha256sum "$WORK/level/fixture" "$WORK/level/dump" > "$EVIDENCE/level-dump.sha256"
+    python3 -B "$p/level_checks.py" "$WORK/level/dump" "$build/leveldbutil" \
+        --create "$WORK/level/fixture" --evidence "$WORK/level/dump-results" | tee "$EVIDENCE/level-dump.txt"
+    cp "$WORK/level/dump-results/"{dump-paths,stdout-errors}.json "$EVIDENCE/"
     ;;
 mapreduce)
     export TMPDIR="$WORK"
