@@ -109,7 +109,7 @@ fun replayRecord(inout q: Queue, inout order: MutableList<Long>, a: Array<UByte>
     val present = q.present(i)
     if (state == 4) {
         if (present) {
-            val tube = tubeOf(q.jobs,i)
+            val tube = q.jobs[i].tube
             q.jobs[i] = Job(emptyBytes(),tube,0L,0L,0)
             q.log.live = q.log.live-1
         }

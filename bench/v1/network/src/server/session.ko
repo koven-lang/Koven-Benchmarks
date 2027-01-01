@@ -141,7 +141,10 @@ class Client(val id: Int, val stream: TcpStream, var using: Int, var watch: Muta
             this.reply("BAD_FORMAT")
             return
         }
-        val cmd = args[0].clone()
+        this.dispatch(&q,line,args,args[0])
+    }
+
+    inout fun dispatch(inout q: Queue, line: String, args: MutableList<String>, cmd: String): Unit {
         val now = q.now()
         q.expire(now)
         q.command(cmd)
@@ -170,7 +173,7 @@ class Client(val id: Int, val stream: TcpStream, var using: Int, var watch: Muta
                 }
             }
         } else if (line == "list-tubes" || line == "list-tubes-watched") this.reply(listing(q,this.watch,line == "list-tubes"))
-        else if (line == "list-tube-used") this.reply("USING "+q.name(this.using))
+        else if (line == "list-tube-used") this.reply("USING "+q.names[this.using])
         else if (line == "peek-ready" || line == "peek-delayed" || line == "peek-buried") {
             val state = if (line == "peek-ready") 0 else if (line == "peek-delayed") 2 else 3
             val i = q.selectJob(state,this.using,this.watch,now)

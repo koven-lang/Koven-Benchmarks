@@ -13,11 +13,6 @@ value class Ticket(val state: Int, val priority: Long, val owner: Int, val until
 value class Tube(val until: Long, val pause: Long, val users: Int, val watchers: Int,
                  val waiting: Int, val total: Int, val deletes: Int, val pauses: Int)
 
-fun nameAt(a: MutableList<String>, i: Int): String = a[i].clone()
-fun tubeOf(jobs: MutableList<Job>, i: Int): Int = jobs[i].tube
-fun shortRecord(jobs: MutableList<Job>, i: Int, ticket: Ticket, origin: Long): Array<UByte> =
-    jobRecord(jobs[i],ticket,i+1,"",origin)
-fun lifetime(jobs: MutableList<Job>, i: Int): Long = jobs[i].ttr
 fun watches(tubes: MutableList<Int>, tube: Int): Boolean {
     for (id in tubes) {
         if (id == tube) return true
@@ -41,7 +36,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
     inout fun command(cmd: String): Unit {
         var i = 0
         while (i < this.commands.size) {
-            if (commandAt(this.commands,i) == cmd) {
+            if (this.commands[i] == cmd) {
                 this.calls[i] = this.calls[i]+1
                 break
             }
@@ -50,12 +45,11 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
     }
 
     borrow fun now(): Long = this.start.elapsedNow().inWholeMilliseconds
-    borrow fun name(i: Int): String = nameAt(this.names,i)
 
     borrow fun find(name: String): Int {
         var i = 0
         while (i < this.names.size) {
-            if (nameAt(this.names,i) == name) return i
+            if (this.names[i] == name) return i
             i = i+1
         }
         return -1
@@ -89,7 +83,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         val ticket = Ticket(state,pri,-1,now+delay*1000L,delay,0,0,0,0,0)
         if (this.log.capacity != 0) {
             if (this.jobs.size >= 1048576) return 0
-            val encoded = jobRecord(job,ticket,this.jobs.size+1,this.name(tube),this.log.origin)
+            val encoded = jobRecord(job,ticket,this.jobs.size+1,this.names[tube],this.log.origin)
             if (!this.log.append(encoded,1)) {
                 // The server has already assigned the id. Leave a hole.
                 this.missing()
@@ -110,7 +104,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
 
     inout fun updateLog(i: Int, t: Ticket): Boolean {
         if (this.log.capacity == 0) return true
-        val encoded = shortRecord(this.jobs,i,t,this.log.origin)
+        val encoded = jobRecord(this.jobs[i],t,i+1,"",this.log.origin)
         return this.log.append(encoded,if (t.state == 4) -1 else 0)
     }
 
@@ -150,7 +144,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         while (i < this.tickets.size) {
             val t = this.tickets[i]
             if (t.state == state) {
-                val tube = tubeOf(this.jobs,i)
+                val tube = this.jobs[i].tube
                 val info = this.tubes[tube]
                 val eligible = if (chosen >= 0) chosen == tube else info.until <= now && watches(watch,tube)
                 val key = if (state == 0) t.priority else t.until
@@ -178,7 +172,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         if (!this.present(i)) return false
         val t = this.tickets[i]
         if (t.state == 1) return false
-        val until = now+lifetime(this.jobs,i)*1000L
+        val until = now+this.jobs[i].ttr*1000L
         this.tickets[i] = transition(t,1,owner,until,t.priority,t.delay,"reserve")
         return true
     }
@@ -198,7 +192,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         val t = this.tickets[i]
         if (t.state == 1 && t.owner != owner) return "NOT_FOUND"
         if (cmd == "delete") {
-            val tube = tubeOf(this.jobs,i)
+            val tube = this.jobs[i].tube
             val next = transition(t,4,-1,0L,t.priority,t.delay,"delete")
             if (!this.updateLog(i,next)) return "INTERNAL_ERROR"
             this.tickets[i] = next
@@ -211,7 +205,7 @@ class Queue(val limit: Long, val drain: Boolean, val start: TimeMark,
         if (t.state != 1) return "NOT_FOUND"
         val now = this.now()
         if (cmd == "touch") {
-            val until = now+lifetime(this.jobs,i)*1000L
+            val until = now+this.jobs[i].ttr*1000L
             this.tickets[i] = transition(t,1,owner,until,t.priority,t.delay,"touch")
             return "TOUCHED"
         }
