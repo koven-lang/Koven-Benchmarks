@@ -120,6 +120,8 @@ csv)
     for name in chunk_cases file_cases; do
         python3 -B "$d/xsv/$name.py" "$WORK/xsv" "$WORK/partition/reference" "$EVIDENCE/$name.json"
     done
+    "$CLI" build --project "$p/text/project.toml" --entry csvtool.timedFrequency -o "$WORK/xsv-timed"
+    python3 -B "$d/xsv/frequency_errors.py" "$WORK/xsv" "$WORK/partition/reference" "$WORK/xsv-timed" "$EVIDENCE/frequency_errors.json"
     "$CLI" build --project "$previous/text/project.toml" --entry csvtool.run -o "$WORK/previous-xsv"
     python3 -B "$d/partition_costs.py" "$WORK/partition/reference" "$WORK/previous-xsv" "$WORK/xsv" "$WORK/xsv-costs"
     mkdir "$EVIDENCE/xsv-costs"
