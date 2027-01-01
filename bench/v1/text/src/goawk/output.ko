@@ -67,10 +67,9 @@ fun emptyFileKey(path: String): String {
 fun outputName(path: String): String {
     val parts = path.split("/")
     if (parts is Err) return path.clone()
-    val names = parts.success
     return buildString { b ->
         if (path.startsWith("/")) b.append('/')
-        for (part in names) {
+        for (part in parts.success) {
             if (part != "" && part != ".") {
                 b.append(part)
                 b.append('/')
