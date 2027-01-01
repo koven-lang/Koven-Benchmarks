@@ -47,9 +47,10 @@ class Config(val flags: MutableMap<String,String>, val patterns: MutableList<Str
              val paths: MutableList<String>, val globs: MutableList<String>,
              val ignores: MutableList<String>, val types: MutableList<String>) {
     borrow fun get(key: String, fallback: String): String = field(this.flags, key, fallback)
-    borrow fun has(key: String): Boolean = field(this.flags, key, "") == "1"
+    borrow fun has(key: String): Boolean = this.flags.contains(key) && this.flags.requireValue(key) == "1"
     borrow fun num(key: String, fallback: Int): Int {
-        val s = this.get(key,"")
+        if (!this.flags.contains(key)) return fallback
+        borrow val s = this.flags.requireValue(key)
         return if (s == "") fallback else count(s)
     }
 }

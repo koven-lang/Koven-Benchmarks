@@ -294,8 +294,7 @@ fun scanBlocks(text: String, filename: String, show: Boolean, previous: Boolean,
     val found = lines > 0
     val bytes = r.byte(r.size())
     if (json && emitted > 0) {
-        val elapsed = mark.elapsedNow()
-        val s = stats(elapsed.inWholeNanoseconds,1,if (found) 1 else 0,bytes.toLong(),printed,lines,n)
+        val s = stats(mark.elapsedNow().inWholeNanoseconds,1,if (found) 1 else 0,bytes.toLong(),printed,lines,n)
         val offset = if (bin.offset < 0) "null" else bin.offset.toString()
         event("end",filename,",\"binary_offset\":" + offset + ",\"stats\":" + s)
     }

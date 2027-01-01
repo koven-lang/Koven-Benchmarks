@@ -12,8 +12,7 @@ fun compileAll(o: Config): MutableList<Regex> {
     val mode = o.get("case","")
     val literal = o.has("fixed-strings")
     val table = lowerRanges()
-    borrow val patterns = o.patterns
-    for (source in patterns) {
+    for (source in o.patterns) {
         var fold = mode == "ignore-case" || mode == "smart-case"
         if (mode == "smart-case") {
             for (c in source.toCharArray()) {
@@ -45,8 +44,7 @@ fun spans(line: String, pats: MutableList<Regex>, o: Config): MutableList<Hit> {
     val offsets = o.has("column") || o.has("byte-offset") || o.has("vimgrep")
     val all = ansi(o) || o.has("stats") || o.has("json") || o.has("multiline") || o.has("only-matching") || o.has("replace-enabled") || o.has("count-matches") || o.has("vimgrep")
     if (!all && !words && !offsets && o.has("fixed-strings") && o.get("case","") == "") {
-        borrow val texts = o.patterns
-        for (text in texts) {
+        for (text in o.patterns) {
             val bytes = if (o.has("no-unicode")) asByteText(text.toBytes()) else literalBytes(text)
             if ((whole && bytes == line) || (!whole && line.contains(bytes))) {
                 hits.add(Hit(0,0))
@@ -394,13 +392,11 @@ fun visit(o: Config, pats: MutableList<Regex>, files: MutableList<Source>, show:
         }
     }
     if (o.has("json")) {
-        val elapsed = mark.elapsedNow()
-        val ns = elapsed.inWholeNanoseconds
+        val ns = mark.elapsedNow().inWholeNanoseconds
         val summary = stats(ns,searched,matched,bytes,printed,lines,total)
         output("{\"type\":\"summary\",\"data\":{\"elapsed_total\":" + duration(ns) + ",\"stats\":" + summary + "}}\n")
     } else if (o.has("stats")) {
-        val elapsed = mark.elapsedNow()
-        val seconds = elapsed.inWholeNanoseconds.toDouble() / 1000000000.0
+        val seconds = mark.elapsedNow().inWholeNanoseconds.toDouble() / 1000000000.0
         println("\n${total} matches\n${lines} matched lines\n${matched} files contained matches")
         println("${searched} files searched\n${bytes} bytes searched\n${seconds} seconds")
     }
