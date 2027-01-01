@@ -157,6 +157,56 @@ fun pageArgs(a: Array<UByte>, db: Catalog, cmd: String, args: MutableList<String
     }
 }
 
+// FileSource has no seek. Discard the gap in bounded chunks and handle
+// short reads both there and inside the 80-byte metadata header.
+fun readMeta(source: FileSource, gap: Int): Result<Array<UByte>,IoError> {
+    var skip = gap
+    while (skip > 0) {
+        val chunk = source.read(if (skip > 65536) 65536 else skip)?
+        if (chunk == null) invalid()
+        skip = skip-chunk.size
+    }
+    var header = Array<UByte>(80) { i -> 0u }
+    var n = 0
+    while (n < header.size) {
+        val chunk = source.read(header.size-n)?
+        if (chunk == null) invalid()
+        transfer(chunk,0,chunk.size,&header,n)
+        n = n+chunk.size
+    }
+    return Ok(header)
+}
+
+// A descriptor or a symlink to it may start after byte zero. Keep the
+// bounded whole-stream path when the handle length could include a prefix.
+fun regularSnapshot(path: String): Boolean {
+    val entry = File.linkMetadata(path)
+    if (entry is Err || entry.success.kind != DirectoryEntryKind.File) return false
+    val bytes = path.toBytes()
+    var i = bytes.size
+    while (i > 0 && bytes[i-1] != 47u) { i = i-1 }
+    val folder = if (i == 0) "." else slice(path,0,i)
+    val descriptors = File.isSameFile(folder,"/dev/fd")
+    return descriptors is Ok && !descriptors.success
+}
+
+fun infoSize(path: String): Result<Int,IoError> {
+    val source = File.source(path)?
+    val meta = source.metadata()?
+    val length = meta.size ?: invalid()
+    val first = readMeta(source,0)?
+    var size = firstSize(first,true,length)
+    var offset = first.size
+    while (size <= 16777216 && size.toLong() <= length/2L) {
+        val second = readMeta(source,size-offset)?
+        val db = selectCatalog(first,second,0,size,length)
+        if (db != null) return Ok(db.size)
+        offset = size+second.size
+        size = size*2
+    }
+    invalid()
+}
+
 public fun info(args: Array<String>): Result<Unit, IoError> {
     if (args.size == 0) exitProcess(2)
     val cmd = args[0].clone()
@@ -241,6 +291,11 @@ public fun info(args: Array<String>): Result<Unit, IoError> {
     if (output != "") {
         if (output == pos[0] || mode != "bytes") fail("invalid byte destination")
         mode = "raw-file"
+    }
+    if (cmd == "info" && regularSnapshot(pos[0])) {
+        val size = infoSize(pos[0])?
+        println("Page Size: ${size}")
+        return stdout.flush()
     }
     val data = File.readBytes(pos[0],67108864)?
     if (output != "") checkDestination(output,data,true)
