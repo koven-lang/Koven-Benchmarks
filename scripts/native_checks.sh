@@ -182,6 +182,7 @@ goawk|cron|countwords|bbolt)
         go -C "$up/bbolt" build -mod=readonly -buildvcs=false -o "$WORK/create-tx" "$p/fixtures/bbolt/transactions.go"
         "$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$WORK/bolt-info"
         sha256sum "$ref" "$WORK/create-tx" "$WORK/bolt-info" > "$EVIDENCE/bbolt.sha256"
+        python3 -B "$p/bolt_info_checks.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-info.json"
         python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-transactions.json"
         python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" --generations > "$EVIDENCE/bolt-generations.json"
         python3 -B "$p/bolt_upstream.py" "$up/bbolt" "$WORK/bolt-info" "$EVIDENCE/bolt-bridge.json"
@@ -338,6 +339,7 @@ gzip)
     "$CLI" build --project "$p/codec/project.toml" --entry gzip.run -o "$WORK/pigz"
     sha256sum "$up/bin/minigzip" "$up/pigz/pigz" "$WORK/minigzip" "$WORK/pigz" > "$EVIDENCE/gzip.sha256"
     python3 -B "$p/gzip_checks.py" "$WORK/minigzip" "$WORK/pigz" --upstream "$up" --require-case-sensitive | tee "$EVIDENCE/gzip.txt"
+    python3 -B "$p/gzip_stream_checks.py" "$WORK/pigz" "$WORK/minigzip" "$up" | tee "$EVIDENCE/gzip-stream.txt"
     python3 -B "$p/gzip_list_checks.py" "$WORK/pigz" "$up/pigz/pigz" | tee "$EVIDENCE/gzip-list.txt"
     sha256sum -c "$EVIDENCE/gzip.sha256" "$EVIDENCE/zlib.sha256"
     ;;
