@@ -103,6 +103,28 @@ def positioned_input(exe):
         return descriptor_input(exe, source)
 
 
+def nonblocking_pipe(exe, prefix, tail):
+    # Delay the next bytes with a live writer. Keep the parent's reader open
+    # so a child exiting during the write still yields its actual diagnostic.
+    rd, wr = os.pipe()
+    with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb", buffering=0) as writer:
+        os.set_blocking(rd, False)
+        writer.write(prefix)
+        with subprocess.Popen([exe], stdin=reader, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                try:
+                    out, err = p.communicate(timeout=0.25)
+                    return "before tail", (p.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    writer.write(tail)
+                    writer.close()
+                out, err = p.communicate(timeout=5)
+                return "after tail", (p.returncode, out, err)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+
 def open_pipe(exe, data):
     # Do not send EOF until the scanner has had time to report its error.
     with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -246,6 +268,21 @@ def check(args):
             if result != expected[1]:
                 print("Koven", result[0], result[1][:80], result[2][:80])
             failures += (phase, result) != expected
+    if args.nonblocking:
+        for name, prefix, tail, output in (
+            ("empty until EOF", b"", b"", b""),
+            ("empty until data", b"", b"A a", b"a 2\n"),
+            ("complete word", b"A ", b"a", b"a 2\n"),
+            ("split word", b"TE", b"A tea", b"tea 2\n"),
+            ("split scalar", b"\xc3", b"\x89 \xc3\xa9", b"\xc3\xa9 2\n"),
+        ):
+            expected = ("after tail", (0, output, b""))
+            observed = nonblocking_pipe(ref, prefix, tail)
+            if observed != expected:
+                raise ValueError(("unexpected Go nonblocking pipe result", name, observed))
+            actual = nonblocking_pipe(args.candidate, prefix, tail)
+            print("nonblocking pipe", name, "Go", observed, "Koven", actual)
+            failures += actual != expected
     if args.memory:
         failures += memory(ref, args.candidate)
     return int(bool(failures))
@@ -258,5 +295,6 @@ if __name__ == "__main__":
     parser.add_argument("--receipt", type=Path, help="check the previous corpus.json identities")
     parser.add_argument("--corpus", action="store_true", help="verify both programs against output.txt")
     parser.add_argument("--limits", action="store_true", help="require fd 0 parity, early rejection and >64 MiB support")
+    parser.add_argument("--nonblocking", action="store_true", help="require fd 0 to wait for delayed pipe input")
     parser.add_argument("--memory", action="store_true", help="compare regular-file results and report child peak RSS")
     sys.exit(check(parser.parse_args()))
