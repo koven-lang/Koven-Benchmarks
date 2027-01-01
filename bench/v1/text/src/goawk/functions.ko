@@ -205,13 +205,13 @@ fun bindParams(t: MutableList<Node>, n: Node, def: Int, frame: Int,
                inout vm: Machine, inout store: MutableMap<String,Value>): Unit {
     var i = 0
     while (i < arity(t,def)) {
-        val param = nameAt(t,argAt(t,def,i))
-        val key = "${frame}:"+param
+        val param = argAt(t,def,i)
+        val key = "${frame}:"+t[param].name
         var value = nil()
         if (i < count(n)) {
             val actual = arg(n,i)
-            if (kindAt(t,actual) == "var" && store.contains("?"+n.name+":"+param)) {
-                val id = arrayId(&vm,&store,nameAt(t,actual))
+            if (kindAt(t,actual) == "var" && store.contains("?"+n.name+":"+t[param].name)) {
+                val id = arrayId(&vm,&store,t[actual].name)
                 value = Value(4,0.0,id)
             } else value = eval(t,actual,&vm,&store)
         }
@@ -224,8 +224,7 @@ fun popFrame(t: MutableList<Node>, def: Int, frame: Int, inout store: MutableMap
     var i = arity(t,def)
     while (i > 0) {
         i = i-1
-        val param = nameAt(t,argAt(t,def,i))
-        val old = store.remove("${frame}:"+param)
+        val old = store.remove("${frame}:"+t[argAt(t,def,i)].name)
     }
 }
 
@@ -238,7 +237,7 @@ fun userFunction(t: MutableList<Node>, n: Node, def: Int, inout vm: Machine, ino
     val last = if (size > 0) argAt(t,body,size-1) else 0
     val tail = left(t,last)
     val lastKind = kindAt(t,last)
-    val recur = (lastKind == "expr" || lastKind == "return") && kindAt(t,tail) == "call" && nameAt(t,tail) == n.name
+    val recur = (lastKind == "expr" || lastKind == "return") && kindAt(t,tail) == "call" && t[tail].name == n.name
     var frame = vm.unique()
     bindParams(t,n,def,frame,&vm,&store)
     if (vm.flow != "") return nil()
