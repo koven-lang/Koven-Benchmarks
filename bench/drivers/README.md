@@ -112,6 +112,7 @@ python3 -B "$p/sort_representative_checks.py" "$UP/sbase/sort" "$work/sort" "$wo
 队列回放使用本机回环端口。令 `WORK` 为已有输入根目录，包含 `upstream/beanstalkd` 25085c5f 的源码和同名可执行程序、
 `extended/legacy-bin/real-1.4.6` 历史写入器。小写 `work` 为本轮新建的空结果目录。
 `crash.py` 向自己启动的临时写入进程发送 SIGKILL，重启时两端各读独立副本。
+`generations.py` 包含 [短记录和段回收](wal/updates.py)，核对未损坏的双向读取、损坏拒绝及降限重启。
 `current_costs.py` 只依赖当前 network 源码及工具链，可单独运行，不要求旧版编译器或开启套接字。
 
 ```sh
@@ -130,19 +131,21 @@ python3 -B "$p/queue_cases.py" "$WORK" '^binlog_v5$' --quoted-v5 --compiler "$CL
 ```
 
 bbolt 使用 `UP/bbolt` eeed89ec 和同一版本的 `UP/bin/bbolt`。原版夹具在临时目录中做回滚、提交和跨提交快照，
-父进程分别在提交前和提交返回后终止专用写入进程。两个 CLI 读取同一组关闭后的文件。最后一条为独立的 Go 桥接测试。
+父进程分别在提交前和提交返回后终止专用写入进程。两个 CLI 读取同一组关闭后的文件。
+`--generations` 另查第 9 至 11 代的页复用，并在已关闭的副本上模拟元页发布边界。最后一条为独立的 Go 桥接测试。
 
 ```sh
 "$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$work/info"
 go -C "$UP/bbolt" build -mod=readonly -buildvcs=false -o "$work/create-tx" "$p/fixtures/bbolt/transactions.go"
 python3 -B "$p/bolt_transactions.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" > "$work/transactions.json"
+python3 -B "$p/bolt_transactions.py" "$work/info" "$UP/bin/bbolt" "$work/create-tx" --generations > "$work/generations.json"
 python3 -B "$p/bolt_upstream.py" "$UP/bbolt" "$work/info" "$work/bridge.json"
 ```
 
 上面的 LevelDB 驱动也会执行 [两份 WAL 的重启测试](../v1/level_restart.py)，使用真实原版生成的数据库和第二份日志，
 首份日志由 Koven 生成并与原生字节比对。只合成带正确校验和的 VersionEdit，覆盖 32 位与 64 位变长整数边界。
 
-同一入口还会执行[三表重叠与清单诊断](../v1/level_overlap.py)。
+同一入口还会执行[多层表重叠与清单诊断](../v1/level_overlap.py)。19 项覆盖压缩前后、L1 与新 WAL、L1 与 L0，以及自定义比较器拒绝。
 只复跑这组时，在已构建的驱动目录外指定新的回执路径。
 
 ```sh
@@ -155,11 +158,13 @@ python3 -B "$p/level_overlap.py" "$work/level/level_ref" "$work/level/snapshot" 
 `UP` 是上游构建目录，`PREVIOUS` 和 `CURRENT` 是两版已构建的程序目录。
 流对照要求两份目录都含 `tsort`、`countwords`，上游提供 `sbase/tsort`、`bin/countwords`。
 隐式报价和重复打开文件的对照要求三方都有 `ledger` 和 `goawk`。每组 Ledger 检查 64 笔原始秒价及显示列，或等量的价格表达式，包括换算、超大单价和固定成本，另验 300 次打开、写入和关闭的中间值和最终文件内容。结果不符的旧版不计时。
+`--awk-read` 只需 `bin/goawk` 及两份同名复写可执行文件 `goawk`。复跑本批取 `9dc3ff6f1` 和当前源，编译入口见下方 GoAWK 一节。首条退出只报时间和内存。
 矩阵对照使用 clang、`plb2` 1181b3b8 和 `bin/matmul`，直接构建当前源码。
 
 ```sh
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/streams" --streams
 python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/prices" --prices
+python3 -B "$d/record_costs.py" "$p" "$UP" "$PREVIOUS" "$CURRENT" "$work/awk-read" --awk-read
 python3 -B "$d/matrix_costs.py" "$CLI" "$p" "$UP" "$work/matrix"
 ```
 
@@ -235,7 +240,7 @@ python3 -B "$d/mapreduce_costs.py" "$UP" "$work/builder" "$work/slice" "$work/ti
 
 以普通用户运行。文件用例只在临时目录内比较，刻意制造写入失败和软链别名。
 `awk_stream_checks.py` 分别要求原生和文件转接的 375 个结果与上游完全相同。
-原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
+输入对照 237 项。FIFO 与改名 49 项用命名管道握手，三方逐项核对退出、输出、路径与文件内容。原生的中止保护和失败路径继续单独核对。下例在 macOS 使用 `goawk.runDarwin`，Linux 使用 `goawk.run`。
 
 ```sh
 entry=goawk.run
