@@ -292,6 +292,9 @@ fun sliceHelp(): String =
 
 fun validateFlag(cmd: String, name: String, key: String): Unit {
     val flags = if (cmd == "slice") arrayOf("--start","--end","--len","--index","--help","--output","--no-headers","--delimiter")
+                else if (cmd == "stats") arrayOf("--select","--jobs","--everything","--mode","--cardinality",
+                        "--median","--nulls","--output","--no-headers","--delimiter")
+                else if (cmd == "sample") arrayOf("--seed","--output","--no-headers","--delimiter")
                 else if (cmd == "partition") arrayOf("--filename","--prefix-length","--help","--no-headers","--delimiter")
                 else if (cmd == "split") arrayOf("--size","--jobs","--filename","--help","--no-headers","--delimiter")
                 else if (cmd == "flatten") arrayOf("--condense","--separator","--help","--no-headers","--delimiter")
@@ -394,9 +397,13 @@ fun normalizeCount(inout flags: MutableMap<String,String>, key: String): Unit {
     if (!flags.contains(key)) return
     val raw = flag(flags,key,"")
     val text = if (raw == "") "0" else raw
+    flags[key.clone()] = unsignedCount(text,key).toString()
+}
+
+fun unsignedCount(text: String, key: String): Int {
     val n = selectorNumber(text)
     if (n is Err) die("Could not deserialize '" + text + "' to u64 for '" + key + "'.")
-    flags[key.clone()] = if (n.success > 2147483647uL) "2147483647" else "${n.success}"
+    return if (n.success > 2147483647uL) 2147483647 else n.success.toInt()
 }
 
 fun options(args: Array<String>, timed: Boolean): Options {
@@ -406,7 +413,8 @@ fun options(args: Array<String>, timed: Boolean): Options {
     var flags: MutableMap<String, String> = mutableMapOf()
     var files: MutableList<String> = mutableListOf()
     val fileCommand = cmd == "partition" || cmd == "split"
-    val strict = fileCommand || cmd == "slice" || cmd == "join" || cmd == "flatten" || cmd == "frequency"
+    val indexedOutput = cmd == "stats" || cmd == "sample"
+    val strict = indexedOutput || fileCommand || cmd == "slice" || cmd == "join" || cmd == "flatten" || cmd == "frequency"
     var active = true
     var duplicate = false
     var i = 1
@@ -476,6 +484,13 @@ fun options(args: Array<String>, timed: Boolean): Options {
             val delim = flag(flags,"--delimiter",",")
             if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
         }
+    }
+    if (indexedOutput) {
+        val required = if (cmd == "sample") 1 else 0
+        if (duplicate || files.size < required || files.size > required+1) commandUsage(cmd,"Invalid arguments.")
+        if (cmd == "stats") normalizeCount(&flags,"--jobs")
+        val delim = flag(flags,"--delimiter",",")
+        if (delim.byteLength() != 1 && delim != "\\t") die("Could not convert '" + delim + "' to a single ASCII character.")
     }
     if (fileCommand) {
         val required = if (cmd == "partition") 2 else 1
@@ -557,6 +572,21 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         val input = load(path,o)
         return writeOutput(o,slice(input,o,index),true)
     }
+    if (cmd == "stats" || cmd == "sample") {
+        // Parse arguments before opening the output. Keep one writer alive
+        // across index validation so FIFO readers do not see an early EOF.
+        val size = if (cmd == "sample") unsignedCount(o.file(0),"<sample-size>") else 0
+        val seed = o.amount("--seed",0)
+        val plan = parseColumns(o.option("--select",""))
+        val dest = o.option("--output","-")
+        if (dest != "-" && path != "-" && File.metadata(path+".idx") is Ok) {
+            checkIndexedOutput(path,dest)?
+            val writer = File.sink(dest,false)?
+            writer.write(indexedResult(path,o,plan,size,seed))?
+            return writer.close()
+        }
+        return writeOutput(o,indexedResult(path,o,plan,size,seed),false)
+    }
     if (cmd == "count") {
         val count = indexedCount(path,o)
         if (count >= 0) return printCount(count,o.first())
@@ -568,7 +598,6 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
     if (cmd == "count") return printCount(table.rows(),o.first())
     val output = when (cmd) {
         "select" -> select(table,o,binary)
-        "stats" -> stats(table, o)
         "sort" -> ordered(table, o, binary)
         "headers" -> headers(table, o)
         "table" -> showTable(table, o)
@@ -576,12 +605,19 @@ fun dispatch(args: Array<String>, timed: Boolean): Result<Unit, IoError> {
         "cat" -> catTables(table, o)
         "search" -> search(table, o, binary)
         "input" -> records(table,o)
-        "sample" -> sample(table,path,o)
         "fmt" -> records(table, o)
         "fixlengths" -> records(table, o)
         else -> die("Unknown command: " + cmd)
     }
     return writeOutput(o,output,binary)
+}
+
+fun indexedResult(path: String, o: Options, plan: ColumnPlan, size: Int, seed: Int): String {
+    val indexed = indexedCount(path,o)
+    val t = load(path,o)
+    if (indexed >= 0 && indexed != t.rows()) die("Index row count differs from input")
+    if (o.cmd == "stats") return stats(t,o,plan,indexed)
+    return sample(t,o,size,seed,indexed)
 }
 
 fun writeOutput(o: Options, output: String, binary: Boolean): Result<Unit,IoError> {

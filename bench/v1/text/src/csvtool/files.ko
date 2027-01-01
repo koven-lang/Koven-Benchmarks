@@ -7,8 +7,7 @@ import wire.asBytes
 import wire.byteSize
 import wire.markedText
 
-// The V1 Directory API lists entries but cannot make a directory. --paths
-// exposes only the computed destinations for the optional host adapter.
+// --paths exposes only the computed destinations for the optional host adapter.
 fun filename(pattern: Array<String>, name: String): String {
     val s = pattern[0] + name + pattern[1]
     if (s.startsWith("/") || ("/" + s + "/").contains("/../") || s.contains("\n") || s.contains("\r")) die("Invalid filename")
@@ -64,6 +63,11 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
     val size = o.amount("--size", 500)
     if (size == 0) die("--size must be greater than 0.")
     val first = o.first()
+    val writing = byKey && !o.has("--paths")
+    val selection = parseColumns(if (byKey) o.file(0) else "")
+    val dir = o.file(if (byKey) 1 else 0)
+    // Both commands create the output root before opening the input or index.
+    if (!o.has("--paths")) createOutputDir(dir)?
     val t = load(input,o)
     var indexed = false
     if (!byKey) {
@@ -72,11 +76,18 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
             val count = indexValue(index,index.size-8)
             if (count <= first.toULong()) return stdout.flush()
             if (count != t.rows().toULong()) die("The CSV file was modified after the index file. Please re-create the index.")
+            // Never overwrite a chunk on the strength of the trailer alone.
+            if (index.size != (t.rows()+1)*8) die("Invalid index")
+            var row = first
+            while (row < t.rows()) {
+                if (indexValue(index,row*8) != t.offsets[row].offset.toULong()) die("Index offset does not match input")
+                if (size >= t.rows()-row) break
+                row = row+size
+            }
             indexed = true
         }
     }
-    val col = if (byKey) partitionColumn(t, o.file(0), first) else 0
-    val dir = o.file(if (byKey) 1 else 0)
+    val col = if (byKey) partitionColumn(t, selection, first) else 0
     val limit = o.amount("--prefix-length", 2147483647)
     var paths: MutableList<String> = mutableListOf()
     var heads: MutableList<Int> = mutableListOf()
@@ -95,7 +106,7 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
         paths.add(filename(pattern,"0"))
         heads.add(-1)
     }
-    var regular: MutableMap<String, Int> = mutableMapOf()
+    var writers: MutableMap<String, PartitionWriter> = mutableMapOf()
     var blocked = ""
     while (i < end) {
         val k = if (byKey) prefix(t.get(i,col),limit) else "${((i-first)/size)*size}"
@@ -108,76 +119,63 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
                 suffix = suffix + 1
             }
             val file = filename(pattern,name)
-            // Probe in input order without creating later files. Both a
-            // missing destination and an ordinary file report NotFound.
-            // Preserve earlier rows if path lookup itself fails (e.g. a
-            // component exceeds the host filesystem's name limit).
-            if (byKey && !o.has("--paths")) {
+            if (writing) {
                 val path = dir + "/" + file
-                val probe = Directory.list(path,0)
-                if (probe is Ok || probe.error.kind == IoErrorKind.LimitExceeded) {
-                    blocked = "Is a directory (os error 21)"
+                val opened = openPartition(path)
+                if (opened is Err) {
+                    blocked = outputError(path,opened.error)
                     break
                 }
-                if (probe is Err && probe.error.kind != IoErrorKind.NotFound) {
-                    blocked = probe.error.description.clone()
-                    break
-                }
-                // Only list a fixed parent once, after validating the first
-                // filename. Opening a FIFO to probe access can lose its reader.
-                if (paths.size == 0 && !pattern[1].contains("/")) {
-                    val bytes = file.toBytes()
-                    var k = bytes.size
-                    while (k > 0 && bytes[k-1].toInt() != 47) { k = k-1 }
-                    val prefix = part(file,0,k)
-                    val entries = Directory.list(dir+"/"+prefix,8192)
-                    if (entries is Ok) {
-                        for (entry in entries.success) {
-                            if (entry.kind == DirectoryEntryKind.File) regular[prefix+entry.name] = 1
-                        }
-                    }
-                }
-                if (regular.contains(file)) {
-                    val access = File.writeBytesAt(path,0L,arrayOf<UByte>())
-                    if (access is Err && access.error.kind == IoErrorKind.PermissionDenied) {
-                        blocked = "Permission denied (os error 13)"
-                        break
-                    }
-                }
+                writers.put(k.clone(),PartitionWriter(opened.success,joinDelimiter(path),mutableListOf()))
             }
             used[name] = 1
             paths.add(file)
-            heads.add(i)
-            tails.add(i)
-            groups[k] = heads.size - 1
-        } else {
+            groups[k.clone()] = paths.size - 1
+            if (!writing) {
+                heads.add(i)
+                tails.add(i)
+            }
+        } else if (!writing) {
             val last = tails[groupId]
             next[last] = i
             tails[groupId] = i
         }
+        if (writing) {
+            val writer = writers.remove(k) ?: die("Missing partition writer")
+            val (sink,delim,pending) = writer
+            var buffer = pending
+            val row = partitionRow(sink,&buffer,t,i,delim,groupId < 0 && first == 1)
+            if (row is Err) {
+                blocked = row.error.description.clone()
+                break
+            }
+            writers.put(k,PartitionWriter(sink,delim,buffer))
+        }
         i = i + 1
     }
-    // No mtime in V1. Check every indexed destination before the first
-    // write, including later chunks that could otherwise be overwritten.
+    // csv::Writer flushes on drop, including after a later open failure.
+    // The failed writer has already been removed. Never retry a partial write.
+    for ((key,w) in writers) {
+        val ignored = flushPartition(w.sink,w.pending)
+    }
+    if (blocked != "") die(blocked)
+    // A later chunk may be another name for the input or its index.
+    // Check every destination before opening the first one.
     if (indexed && !o.has("--paths")) {
-        for (name in paths) {
-            val probe = File.readBytes(dir + "/" + name,0)
-            if (probe is Ok || probe.error.kind != IoErrorKind.NotFound)
-                die("Cannot verify index freshness before overwriting output.")
-        }
+        for (file in paths) { checkIndexedOutput(input,dir+"/"+file)? }
     }
     var j = 0
-    while (j < paths.size) {
+    while (!writing && j < paths.size) {
         val path = dir + "/" + paths[j]
         if (o.has("--paths")) println(path)
         else {
             val data = group(t,heads[j],next,first,path,if (indexed) size else 0)
-            if (byteSize(data) == data.byteLength()) File.writeText(path,data)?
-            else File.writeBytes(path,asBytes(data))?
+            val saved = if (byteSize(data) == data.byteLength()) File.writeText(path,data)
+                else File.writeBytes(path,asBytes(data))
+            if (saved is Err) die(outputError(path,saved.error))
         }
         j = j + 1
     }
-    if (blocked != "") die(blocked)
     if (bad && !o.has("--paths")) {
         val pos = t.offsets[lastRow]
         die(lengthMessage(lastRow,pos.line,pos.offset,t.cols(lastRow),t.cols(0)))
@@ -185,8 +183,26 @@ fun distribute(input: String, o: Options): Result<Unit, IoError> {
     return stdout.flush()
 }
 
-// csv-index stores row offsets followed by the row count as u64 big-endian.
-// mtime is absent from DirectoryEntry. A host can supply both timestamps.
+// Identity checks follow hard and symbolic links, but cannot guard concurrent renames.
+fun checkIndexedOutput(path: String, dest: String): Result<Unit,IoError> {
+    if (dest == path) die("Output aliases input or index.")
+    val info = File.metadata(dest)
+    if (info is Err) {
+        if (info.error.kind == IoErrorKind.NotFound) return Ok(Unit)
+        return Err(info.error)
+    }
+    if (File.isSameFile(path+".idx",dest)?) die("Output aliases input or index.")
+    val same = File.isSameFile(path,dest)
+    if (same is Err) {
+        if (same.error.kind == IoErrorKind.NotFound) return Ok(Unit)
+        return Err(same.error)
+    }
+    if (same.success)
+        die("Output aliases input or index.")
+    return Ok(Unit)
+}
+
+// The test-only entry can still supply timestamps for comparison.
 fun timestamp(o: Options, key: String): Long {
     val stamp = parseLong(o.option(key, "0"))
     return when (stamp) {
@@ -195,25 +211,46 @@ fun timestamp(o: Options, key: String): Long {
     }
 }
 
+// xsv uses filetime 0.1's unsigned whole seconds, including for pre-epoch files.
+fun indexSeconds(nanos: Long): ULong {
+    if (nanos >= 0L) return (nanos/1000000000L).toULong()
+    return 18446744073709551615uL-((-(nanos+1L))/1000000000L).toULong()
+}
+
+fun modifiedNanos(path: String): Long {
+    val info = File.metadata(path)
+    if (info is Err) {
+        if (info.error.kind == IoErrorKind.NotFound) die("No such file or directory (os error 2)")
+        die(info.error.description)
+    }
+    return info.success.modifiedTimeNanos ?: die("Cannot verify index freshness.")
+}
+
+fun checkIndexTime(data: Long, index: Long): Unit {
+    if (indexSeconds(data) > indexSeconds(index))
+        die("The CSV file was modified after the index file. Please re-create the index.")
+}
+
 fun indexedCount(path: String, o: Options): Int {
     if (path == "-") return -1
     val read = File.readBytes(path + ".idx", 67108864)
     when (read) {
         is Err -> {
-            if (read.error.kind != IoErrorKind.NotFound) die(read.error.description)
+            // An unavailable automatic index is optional, as in Config::index_files.
+            if (read.error.kind != IoErrorKind.NotFound && read.error.kind != IoErrorKind.PermissionDenied)
+                die(read.error.description)
             return -1
         }
         is Ok -> {
+            if (o.has("--data-time") && o.has("--index-time"))
+                checkIndexTime(timestamp(o,"--data-time"),timestamp(o,"--index-time"))
+            else checkIndexTime(modifiedNanos(path),modifiedNanos(path+".idx"))
             if (o.cmd == "frequency") {
                 // csv-index opens a sidecar by seeking to the final u64.
                 // Sequential frequency does not traverse its row offsets.
-                if (timestamp(o,"--data-time")/1000000000L > timestamp(o,"--index-time")/1000000000L) {
-                    die("The CSV file was modified after the index file. Please re-create the index.")
-                }
                 if (read.success.size < 8) die("Invalid argument (os error 22)")
                 return -1
             }
-            if (timestamp(o,"--data-time") > timestamp(o,"--index-time")) die("Index is older than input")
             val bytes = read.success
             val n = bytes.size
             if (n < 8 || n%8 != 0) die("Truncated index")
@@ -242,6 +279,7 @@ fun readIndex(path: String, writing: Boolean): Array<UByte> {
     if (path != "-") {
         val file = File.readBytes(path+".idx",67108864)
         if (file is Ok) {
+            checkIndexTime(modifiedNanos(path),modifiedNanos(path+".idx"))
             if (file.success.size < 8) die("Invalid argument (os error 22)")
             return file.success
         }

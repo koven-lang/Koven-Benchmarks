@@ -125,24 +125,8 @@ def main():
         for suite, row in suites.items():
             if not row['failed'] and not row['different_files']:
                 continue
-            if mode != 'native' or suite != 'test_partition':
-                raise ValueError(('unexpected discrepancy', mode, suite))
-            check_directory_gap(args.output, row, results['reference'][suite])
+            raise ValueError(('unexpected discrepancy', mode, suite, row['failed'], row['different_files']))
     return 0
-
-
-def check_directory_gap(root, row, ref):
-    # Require the exact two upstream failures and six absent outputs.
-    folders = ('partition_custom_filename_with_directory', 'partition_into_new_directory')
-    expected = {f'{folders[0]}/test-2/{state}/cities.csv' for state in ('TX', 'CA', 'NY')}
-    expected.update(f'{folders[1]}/test-3/out/{state}.csv' for state in ('TX', 'CA', 'NY'))
-    log = (root/'native-test_partition.log').read_text()
-    if (row['failed'] != ['test_partition::'+f for f in folders]
-            or set(row['different_files']) != expected
-            or set(ref['files']) - set(row['files']) != expected
-            or log.count('stderr: error: File.writeText: file or parent directory not found') != 2):
-        raise ValueError('native partition failure differs from the known directory gap')
-    print("known gap: two native directory cases, six missing outputs")
 
 
 if __name__ == '__main__':

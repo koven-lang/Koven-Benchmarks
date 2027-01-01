@@ -1,0 +1,66 @@
+package csvtool
+import koven.io.*
+import koven.text.*
+import wire.asBytes
+
+// Open once on the first record for each key. A permission probe would
+// open a FIFO twice, and directory listings cannot test a symlink target.
+value class PartitionWriter(val sink: FileSink, val delim: String, val pending: MutableList<UByte>)
+
+fun openPartition(path: String): Result<FileSink,IoError> {
+    val bytes = path.toBytes()
+    var end = bytes.size
+    while (end > 0 && bytes[end-1].toInt() != 47) { end = end-1 }
+    Directory.createAll(part(path,0,end-1))?
+    return File.sink(path,false)
+}
+
+// Only translate mkdir conflicts confirmed by metadata.
+fun createOutputDir(path: String): Result<Unit,IoError> {
+    val made = Directory.createAll(path)
+    if (made is Err) {
+        if (made.error.kind == IoErrorKind.PermissionDenied) die("Permission denied (os error 13)")
+        if (made.error.kind == IoErrorKind.Other) {
+            val bytes = path.toBytes()
+            var i = bytes.size
+            while (i > 0) {
+                if (i == bytes.size || bytes[i].toInt() == 47) {
+                    val entry = File.metadata(part(path,0,i))
+                    if (entry is Ok && entry.success.kind != DirectoryEntryKind.Directory) {
+                        if (i == bytes.size) die("File exists (os error 17)")
+                        die("Not a directory (os error 20)")
+                    }
+                }
+                i = i-1
+            }
+        }
+    }
+    return made
+}
+
+fun outputError(path: String, error: IoError): String {
+    if (error.kind == IoErrorKind.NotFound) return "No such file or directory (os error 2)"
+    if (error.kind == IoErrorKind.PermissionDenied) return "Permission denied (os error 13)"
+    val entry = File.metadata(path)
+    if (entry is Ok && entry.success.kind == DirectoryEntryKind.Directory) return "Is a directory (os error 21)"
+    return error.description.clone()
+}
+
+fun flushPartition(sink: FileSink, pending: MutableList<UByte>): Result<Unit,IoError> =
+    sink.writeBytes(Array<UByte>(pending.size) { j -> pending[j] })
+
+// xsv sets a 32 KiB csv::Writer buffer per key. A full buffer stays
+// pending until another byte arrives or the writer is dropped.
+fun partitionRow(sink: FileSink, inout pending: MutableList<UByte>, t: Table, i: Int, delim: String, header: Boolean): Result<Unit,IoError> {
+    val width = t.cols(0)
+    val prefix = if (header) joinRow(t,0,delim,width)+"\n" else ""
+    val bytes = asBytes(prefix+joinRow(t,i,delim,width)+"\n")
+    for (b in bytes) {
+        if (pending.size == 32768) {
+            flushPartition(sink,pending)?
+            pending.clear()
+        }
+        pending.add(b)
+    }
+    return Ok(Unit)
+}

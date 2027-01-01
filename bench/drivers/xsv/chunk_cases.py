@@ -117,14 +117,7 @@ def writers(candidate, reference):
                         or expected["files"]["B.csv"] != ("file", b"PRECIOUS".hex())):
                     raise ValueError(("unexpected upstream side effects", expected))
             protected = bool(got["stderr"]) == failed and dict(got, stderr=expected["stderr"]) == expected
-            # A no-follow probe cannot determine the target's write access.
-            # Record only the exact late-failure outcome, never count it as safe.
-            late = False
-            if kind == "readonly-link" and not protected:
-                files = dict(expected["files"])
-                files["A.csv"] = ("file", (header + b"A,1\nA,3\n").hex())
-                late = bool(got["stderr"]) and dict(got, stderr=expected["stderr"]) == dict(expected, files=files)
-            cases.append(dict(kind=kind, flags=flags, protected=protected, late=late, match=got == expected,
+            cases.append(dict(kind=kind, flags=flags, protected=protected, match=got == expected,
                               reference=expected["stderr"], direct=got["stderr"]))
     return cases
 
@@ -158,15 +151,15 @@ def limit_output():
     resource.setrlimit(resource.RLIMIT_FSIZE, (16384, 16384))
 
 
-def write_limit(app):
-    # The first row overflows the writer before the next two keys are seen.
-    # Neither an existing destination nor a new one should be touched.
+def write_limit(app, size=40009):
+    # size includes the header and the first record for key A. B and C
+    # distinguish an error during the record from one on final flush.
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         out = root/"out"
         out.mkdir()
         (out/"B.csv").write_bytes(b"PRECIOUS")
-        data = b"key,v\nA," + b"1"*40000 + b"\nB,2\nC,3\n"
+        data = b"key,v\nA," + b"1"*(size-9) + b"\nB,2\nC,3\n"
         (root/"a.csv").write_bytes(data)
         proc = subprocess.run([app, "partition", "1", "out", "a.csv"], cwd=root,
                               preexec_fn=limit_output, capture_output=True, timeout=5)
@@ -203,6 +196,14 @@ if __name__ == "__main__":
     guard = dict(reference=expected, direct=actual, match=expected == actual, protected=protected)
     output.with_name("write_limit.json").write_text(json.dumps(guard, indent=2) + "\n")
     print("write limit protected", protected, "direct match", guard["match"])
+    # xsv buffers exactly 32 KiB per key. A final flush error is ignored
+    # on drop, but one more byte must fail before B or C can be opened.
+    for size in (32768, 32769):
+        want, got = [write_limit(app, size) for app in (reference, candidate)]
+        if (want["exit"] != int(size > 32768) or not want["prefix"]
+                or want["created"] != (size == 32768) or bool(got["stderr"]) != bool(want["stderr"])
+                or dict(got, stderr=want["stderr"]) != want):
+            raise ValueError(("partition buffer boundary", size, want, got))
     fifo(reference)
     fifo(candidate)
     print("FIFO single reader", "passed")
@@ -212,7 +213,6 @@ if __name__ == "__main__":
     targets = writers(candidate, reference)
     output.with_name("writers.json").write_text(json.dumps(targets, indent=2) + "\n")
     print("writer side effects", sum(x["protected"] for x in targets), "/", len(targets))
-    print("late opens", [x["kind"] for x in targets if x["late"]])
     sys.exit(int(not protected or any(not row["match"] for row in rows)
                  or any(not x["protected"] for x in names)
-                 or any(not x["protected"] and not x["late"] for x in targets)))
+                 or any(not x["protected"] for x in targets)))

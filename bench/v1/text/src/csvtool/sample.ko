@@ -44,14 +44,10 @@ fun choose(n: Int, size: Int, indexed: Boolean, seed: Long): Array<Int> {
     return reservoir
 }
 
-fun sample(t: Table, path: String, o: Options): String {
-    val size = integer(o.file(0))
-    if (size < 0) die("Expected a non-negative sample size")
-    val indexed = indexedCount(path,o)
-    if (indexed >= 0 && indexed != t.rows()) die("Index row count differs from input")
+fun sample(t: Table, o: Options, size: Int, seed: Int, indexed: Int): String {
     if (t.rows() == 0) return ""
     val clock = systemNow()
-    val start = if (o.has("--seed")) o.amount("--seed",0).toLong() else clock.nanosecondsOfSecond.toLong()
+    val start = if (o.has("--seed")) seed.toLong() else clock.nanosecondsOfSecond.toLong()
     val first = o.first()
     val selection = choose(t.rows()-first,size,indexed >= 0,start%2147483646L+1L)
     val width = t.cols(0)
