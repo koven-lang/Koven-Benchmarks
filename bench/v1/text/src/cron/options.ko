@@ -6,9 +6,7 @@ import goawk.quoteArgument
 
 // V1 supplies the arguments after argv[0]. Diagnostics use the CLI name.
 fun usage(message: String): Nothing {
-    // A conditional String binding here currently fails native lowering.
-    var prefix = ""
-    if (message != "") prefix = message+"\n"
+    val prefix = if (message != "") message+"\n" else ""
     val written = stderr.write(prefix+"usage:\n  cronexpr [options] \"{cron expression}\"\noptions:\n"+
         "  -l string\n    \tGo-compliant time layout to use for outputting time value(s), see <http://golang.org/pkg/time/#pkg-constants> (default \"Mon, 02 Jan 2006 15:04:05 MST\")\n"+
         "  -n uint\n    \tnumber of resulting time values to output (default 1)\n"+

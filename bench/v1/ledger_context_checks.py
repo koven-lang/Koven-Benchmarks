@@ -1,5 +1,6 @@
 """Differential checks for eval paths, nested arguments and session state."""
 from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -155,17 +156,25 @@ def expressions():
         yield "chain", ["eval", "1+"*81+end]
 
 
-def main(reference, candidate, out):
+def main(reference, candidate, out, *, prices=False):
     rows = []
     for group, args in expressions():
+        if prices and group != "prices":
+            continue
         argv = ["--now=2030/06/15", *args]
         original = invoke(reference, argv)
         actual = invoke(candidate, argv)
         if original[0] not in (0, 1) or (group == "trace" and original[0] != 1):
             raise ValueError(("unexpected Ledger result", group, argv[-1][:100], original))
         rows.append(dict(group=group, argv=argv, reference=original, candidate=actual, match=original == actual))
+    # A shared launch or parsing failure must not count as quote parity.
+    empty = sha256(b"").hexdigest()
+    quotes = (row["reference"] for row in rows if row["group"] == "prices")
+    outcomes = Counter((code, stdout != empty, stderr != empty) for code, stdout, stderr in quotes)
+    if outcomes != {(0, True, False): 18, (0, False, False): 3, (1, False, True): 3}:
+        raise ValueError(("unexpected price outcomes", outcomes))
     out.write_text(json.dumps(rows, ensure_ascii=False, indent=2)+"\n")
-    if len(rows) != 577 or len({tuple(row["argv"]) for row in rows}) != 577:
+    if len(rows) != (24 if prices else 577) or len({tuple(row["argv"]) for row in rows}) != len(rows):
         raise ValueError("missing or duplicate context check")
     failed = [r["argv"][-1][:100] for r in rows if not r["match"]]
     print("Ledger context", Counter(r["group"] for r in rows), "different", len(failed))
@@ -174,4 +183,5 @@ def main(reference, candidate, out):
 
 
 if __name__ == "__main__":
-    main(*(Path(path).resolve() for path in sys.argv[1:]))
+    prices = sys.argv[1:2] == ["--prices"]
+    main(*(Path(path).resolve() for path in sys.argv[2 if prices else 1:]), prices=prices)
