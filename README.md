@@ -7,8 +7,8 @@
 ## 原生 Linux 定向验证
 
 [GitHub Actions](.github/workflows/native.yml) 对主干和拆仓分支的相关 PR 检查合并候选，记录 head、base、
-实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、cat、sort、tsort、Kilo、
-GoAWK、countwords、Lox、cronexpr、rg、jq、b2sum、FFT、矩阵乘法、Ledger、xsv、wc、PNG、LevelDB、minigrep 和 mapreduce。
+实际检出的提交和编译器版本。工作流在 x86_64 的固定工具链镜像中构建 Koven，分组运行 WAL、Mongoose、cat、sort、tsort、Kilo、Bubble Tea、bbolt、
+GoAWK、countwords、Lox、cronexpr、rg、jq、b2sum、FFT、矩阵乘法、Ledger、xsv、wc、PNG、pigz、minigzip、LevelDB、minigrep、HTTP 线程池和 mapreduce。
 矩阵、mapreduce、Ledger 和 xsv 使用本仓 `c5f6d7fea` 的旧源码作同编译器对照。PNG 与 LevelDB 复用 Ledger 步骤提取的 CMake。
 各组独立报告失败，原始回执作为短期 Actions 产物保留 7 天。
 [上游构建](scripts/build_references.sh)和[执行脚本](scripts/native_checks.sh)使用临时目录，依赖网络获取固定版本。
@@ -17,7 +17,7 @@ GoAWK、countwords、Lox、cronexpr、rg、jq、b2sum、FFT、矩阵乘法、Led
 ## 快速验证
 
 在 macOS ARM64 或 Linux x86_64 的仓库根目录运行。需要 Python 3.11 或更高版本、原生 `kovenc` 和可用的本机链接工具链。
-先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。当前工作流固定在 [Koven 08b7565c0](https://github.com/Halckon/Koven/commit/08b7565c0af6e9d5310e19cf9342d549b5771564)。
+先将 `CLI` 设为本机编译器的绝对路径。cat 和 tsort 需要 v0.108 的文件及标准流接口。jq 和 b2sum 使用 v0.109 的调用名接口。当前工作流固定在 [Koven 9bd7cdbef](https://github.com/Halckon/Koven/commit/9bd7cdbef37322d7bfa0d9d8e2221be0ea6c4ba3)。
 
 ```sh
 CLI=/path/to/kovenc

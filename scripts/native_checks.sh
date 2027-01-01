@@ -122,7 +122,7 @@ ledger)
     python3 -B "$p/ledger_price_checks.py" --range "${args[@]}" "$EVIDENCE/ledger_range.json"
     python3 -B "$p/ledger_price_checks.py" --lot-limits "${args[@]}" "$EVIDENCE/ledger_lot_limits.json"
     for name in ledger_price_checks ledger_value_lot_checks ledger_lot_inventory ledger_cash_checks ledger_balance_sort \
-                ledger_market_checks ledger_plot_checks ledger_virtual_checks; do
+                ledger_market_checks ledger_plot_checks ledger_virtual_checks ledger_account_checks; do
         python3 -B "$p/$name.py" "${args[@]}" "$EVIDENCE/$name.json"
     done
     python3 -B "$p/ledger_balance_sort.py" --upstream "${args[@]}" "$EVIDENCE/ledger_balance_original.json"
@@ -187,6 +187,7 @@ goawk|cron|countwords|bbolt)
         "$CLI" build --project "$p/storage/project.toml" --entry bolt.info -o "$WORK/bolt-info"
         sha256sum "$ref" "$WORK/create-tx" "$WORK/bolt-info" > "$EVIDENCE/bbolt.sha256"
         python3 -B "$p/bolt_info_checks.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-info.json"
+        python3 -B "$p/bolt_page_checks.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-pages.json"
         python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" > "$EVIDENCE/bolt-transactions.json"
         python3 -B "$p/bolt_transactions.py" "$WORK/bolt-info" "$ref" "$WORK/create-tx" --generations > "$EVIDENCE/bolt-generations.json"
         python3 -B "$p/bolt_upstream.py" "$up/bbolt" "$WORK/bolt-info" "$EVIDENCE/bolt-bridge.json"
